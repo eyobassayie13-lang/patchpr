@@ -1,0 +1,29 @@
+"""PatchPR: Deterministic OpenAPI 3.x Breaking Change Differ and Self-Maintaining API Engine."""
+
+from patchpr.differ import diff_openapi_specs, load_spec
+from patchpr.locator import locate_affected_targets
+from patchpr.models import (
+    BreakingChange,
+    ChangeType,
+    CodeTarget,
+    MigrationResult,
+    PatchBatch,
+    PatchEdit,
+)
+from patchpr.patcher import apply_edits_safely, generate_patches
+from patchpr.verifier import verify_in_sandbox
+
+__all__ = [
+    "BreakingChange",
+    "ChangeType",
+    "CodeTarget",
+    "MigrationResult",
+    "PatchBatch",
+    "PatchEdit",
+    "apply_edits_safely",
+    "diff_openapi_specs",
+    "generate_patches",
+    "load_spec",
+    "locate_affected_targets",
+    "verify_in_sandbox",
+]

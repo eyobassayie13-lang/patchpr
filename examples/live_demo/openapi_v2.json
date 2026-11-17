@@ -1,0 +1,68 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Payment Gateway API",
+    "version": "2.0.0",
+    "description": "Production Payment API v2"
+  },
+  "paths": {
+    "/v2/payments": {
+      "post": {
+        "operationId": "createPayment",
+        "summary": "Create a payment",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["payer_id", "amount_cents", "currency", "idempotency_key"],
+                "properties": {
+                  "payer_id": {
+                    "type": "string",
+                    "description": "Unique customer or payer ID"
+                  },
+                  "amount_cents": {
+                    "type": "integer",
+                    "description": "Payment amount in cents"
+                  },
+                  "currency": {
+                    "type": "string",
+                    "description": "Three-letter ISO currency code"
+                  },
+                  "idempotency_key": {
+                    "type": "string",
+                    "description": "Unique UUID for idempotency"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Payment processed successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["payment_id", "status"],
+                  "properties": {
+                    "payment_id": {
+                      "type": "string",
+                      "description": "Unique identifier for the payment"
+                    },
+                    "status": {
+                      "type": "string",
+                      "description": "Status of the payment"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

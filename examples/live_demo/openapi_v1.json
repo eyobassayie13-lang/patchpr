@@ -1,0 +1,64 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Payment Gateway API",
+    "version": "1.0.0",
+    "description": "Production Payment API v1"
+  },
+  "paths": {
+    "/v1/charges": {
+      "post": {
+        "operationId": "createCharge",
+        "summary": "Create a charge",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["payer", "amount", "currency"],
+                "properties": {
+                  "payer": {
+                    "type": "string",
+                    "description": "Payer identifier"
+                  },
+                  "amount": {
+                    "type": "number",
+                    "description": "Charge amount in dollars"
+                  },
+                  "currency": {
+                    "type": "string",
+                    "description": "Three-letter ISO currency code"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Charge created successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["charge_id", "status"],
+                  "properties": {
+                    "charge_id": {
+                      "type": "string",
+                      "description": "Unique identifier for the charge"
+                    },
+                    "status": {
+                      "type": "string",
+                      "description": "Status of the charge"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

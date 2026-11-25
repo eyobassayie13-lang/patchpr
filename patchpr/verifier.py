@@ -13,7 +13,59 @@ from typing import Any, Optional
 
 from patchpr.locator import locate_affected_targets
 from patchpr.models import BreakingChange, CodeTarget, MigrationResult, PatchEdit
-from patchpr.patcher import apply_edits_safely, generate_patches
+from patchpr.patcher import apply_edits_safely, generate_patches, resolve_contained_path
+
+SAFE_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "NODE_PATH",
+    "CI",
+})
+
+BLOCKED_ENV_VARS = frozenset({
+    "GROQ_API_KEY",
+    "GEMINI_API_KEY",
+    "GITHUB_TOKEN",
+    "GITHUB_APP_PRIVATE_KEY",
+    "DATABASE_URL",
+    "OPENAI_API_KEY",
+})
+
+
+def _build_sandbox_env(
+    working_dir: Path,
+    sandbox_path: Optional[Path] = None,
+    base_env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Builds a minimal, sanitized environment dictionary for verification subprocesses.
+
+    Only forwards safe runtime variables from base_env (or os.environ), explicitly stripping
+    any API keys, database credentials, or ambient host secrets.
+    """
+    source_env = base_env if base_env is not None else os.environ
+    root_path = sandbox_path or working_dir
+
+    env: dict[str, str] = {}
+    for key in SAFE_ENV_ALLOWLIST:
+        if key in source_env and key not in BLOCKED_ENV_VARS:
+            env[key] = source_env[key]
+
+    py_path = f"{working_dir}{os.pathsep}{root_path}"
+    if "PYTHONPATH" in env and env["PYTHONPATH"]:
+        env["PYTHONPATH"] = f"{py_path}{os.pathsep}{env['PYTHONPATH']}"
+    else:
+        env["PYTHONPATH"] = py_path
+
+    return env
 
 
 def _copy_repo_to_sandbox(src: Path, dst: Path) -> None:
@@ -187,11 +239,8 @@ def _get_target_subproject(file_path: str, verifier_names: list[str]) -> str:
 
 
 def _run_test(cmd: str, working_dir: Path, sandbox_path: Optional[Path] = None) -> tuple[bool, str]:
-    """Runs verification command inside sandbox with sandboxed PYTHONPATH."""
-    root_path = sandbox_path or working_dir
-    env = os.environ.copy()
-    py_path = f"{working_dir}{os.pathsep}{root_path}"
-    env["PYTHONPATH"] = py_path + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+    """Runs verification command inside sandbox with sandboxed PYTHONPATH and isolated environment."""
+    env = _build_sandbox_env(working_dir=working_dir, sandbox_path=sandbox_path)
 
     try:
         proc = subprocess.run(
@@ -220,8 +269,11 @@ def _compute_unified_diff(original_repo: Path, sandbox_repo: Path, edits: list[P
     unique_files = list(dict.fromkeys(e.file_path for e in edits))
 
     for rel_file in unique_files:
-        orig_file = (original_repo / rel_file).resolve()
-        sandbox_file = (sandbox_repo / rel_file).resolve()
+        try:
+            orig_file = resolve_contained_path(original_repo, rel_file)
+            sandbox_file = resolve_contained_path(sandbox_repo, rel_file)
+        except (ValueError, OSError):
+            continue
 
         if orig_file.is_file() and sandbox_file.is_file():
             orig_lines = orig_file.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -255,12 +307,17 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
         line_str = match.group(2)
         line_num = int(line_str) if line_str and line_str.isdigit() else None
 
-        cand_path = Path(raw_path)
-        if cand_path.is_absolute():
-            target = cand_path.resolve()
-        else:
-            cand_clean = raw_path.lstrip("./").strip("'\"")
-            target = (repo_resolved / cand_clean).resolve()
+        p = Path(raw_path)
+        try:
+            if p.is_absolute():
+                target = p.resolve()
+                if not target.is_relative_to(repo_resolved) or target == repo_resolved:
+                    continue
+            else:
+                cand_clean = raw_path.lstrip("./").strip("'\"")
+                target = resolve_contained_path(repo_dir, cand_clean)
+        except (ValueError, OSError):
+            continue
 
         if target.is_file():
             try:

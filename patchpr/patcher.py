@@ -735,6 +735,31 @@ def generate_patches(
     return _clean_edits(all_edits)
 
 
+def resolve_contained_path(workspace_root: Path, relative_path: str) -> Path:
+    """Resolves relative_path within workspace_root, rejecting path traversal,
+    absolute paths, empty paths, and symlink escapes outside workspace_root.
+    """
+    if not relative_path or not relative_path.strip():
+        raise ValueError(f"Empty path is not allowed: '{relative_path}'")
+
+    raw = relative_path.strip()
+    p = Path(raw)
+    if p.is_absolute() or raw.startswith(("/", "\\")):
+        raise ValueError(f"Absolute paths are not allowed: '{relative_path}'")
+
+    if ".." in p.parts:
+        raise ValueError(f"Path traversal ('..') is not allowed: '{relative_path}'")
+
+    root_resolved = Path(workspace_root).resolve()
+    candidate = root_resolved / p
+    resolved = candidate.resolve()
+
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        raise ValueError(f"Path escapes workspace root: '{relative_path}'")
+
+    return resolved
+
+
 def apply_edits_safely(
     work_dir: Path,
     edits: list[PatchEdit],
@@ -751,7 +776,16 @@ def apply_edits_safely(
     work_path = Path(work_dir).resolve()
 
     for edit in edits:
-        target_file = (work_path / edit.file_path).resolve()
+        try:
+            target_file = resolve_contained_path(work_path, edit.file_path)
+        except (ValueError, OSError) as err:
+            err_msg = f"Unsafe file path: {edit.file_path} ({err})"
+            if errors is not None:
+                errors.append(err_msg)
+            if strict:
+                raise ValueError(err_msg) from err
+            continue
+
         if not target_file.is_file():
             err = f"File not found: {edit.file_path}"
             if errors is not None:

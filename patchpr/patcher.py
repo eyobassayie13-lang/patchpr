@@ -5,6 +5,7 @@ import difflib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Optional
 
@@ -37,6 +38,7 @@ def _build_prompt_for_file(
     changes: list[BreakingChange],
     error_context: Optional[str] = None,
     client_diff: Optional[str] = None,
+    upstream_targets: Optional[list[CodeTarget]] = None,
 ) -> str:
     """Builds a constrained prompt for patching a specific file."""
     header = next((t.imports_header for t in targets if t.imports_header), "")
@@ -51,20 +53,39 @@ def _build_prompt_for_file(
         "3. Every search_block MUST match an exact, verbatim block in the file (including whitespace).",
         "4. Every search_block MUST be unique (exactly 1 occurrence) in the file.",
         "5. PRESERVE PUBLIC FUNCTION SIGNATURES: When an API renames fields, converts units (e.g. float dollars -> int cents), or adds new required metadata fields (e.g. idempotency_key):",
-        "   - Patch the API client (e.g. client.py) AND adapt parameters inside the immediate caller (e.g. checkout.py -> calculate round(dollar_amount * 100) or str(uuid.uuid4())), preserving public function signatures so upstream callers and test files do not break unnecessarily.",
+        "   - Patch the API client (e.g. client.py / aiClient.ts) AND adapt parameters inside the immediate caller (e.g. checkout.py / service.ts -> calculate round(dollar_amount * 100) or str(uuid.uuid4())), preserving public function signatures so upstream callers and test files do not break unnecessarily.",
         "   - Always use round(amount * 100) when converting float currency to integer cents (avoiding float precision bugs like 19.99 * 100 = 1998).",
+        "   - When fields are moved into nested objects according to target request fields (e.g. 'user' moved to 'metadata.user_id'), construct the nested object payload in the caller and client (e.g. metadata: userId ? { user_id: userId } : undefined or if (req.metadata) payload.metadata = req.metadata).",
+        "   - In TypeScript, update interface/type definitions in types files to reflect the new request and response shapes, and update response property access (e.g. output_text instead of text).",
         "   - Keep client method and function names consistent between callers and implementation.",
+        "   - When upstream service functions adapt or cast response types (e.g. converting a string back to an integer), downstream caller and test assertions (e.g. assert total == 4200) MUST be preserved as-is.",
         "6. TEST PRESERVATION: Never rewrite test assertions just to weaken a test. Only edit a test file if it directly mocks or calls the deprecated raw API schema itself.",
         "",
         "BREAKING CHANGES TO ADDRESS:",
     ]
 
+    endpoint_schemas: dict[tuple[str, str], list[str]] = defaultdict(list)
+    schema_pattern = re.compile(r"\s*(\[(?:target|available)\b[^\]]*fields:[^\]]+\])")
+
     for change in changes:
+        endpoint = (change.method.upper(), change.path)
+        found_schemas = schema_pattern.findall(change.summary)
+        cleaned_summary = schema_pattern.sub("", change.summary).strip()
+        for s in found_schemas:
+            s_clean = s.strip()
+            if s_clean not in endpoint_schemas[endpoint]:
+                endpoint_schemas[endpoint].append(s_clean)
+
         field_info = f" [field: {change.field_path}]" if change.field_path else ""
         vals = f" ({change.old_value} -> {change.new_value})" if change.old_value or change.new_value else ""
         prompt_lines.append(
-            f"- {change.change_type.value}: {change.method} {change.path}{field_info}{vals} - {change.summary}"
+            f"- {change.change_type.value}: {change.method} {change.path}{field_info}{vals} - {cleaned_summary}"
         )
+
+    if endpoint_schemas:
+        prompt_lines.extend(["", "TARGET ENDPOINT SCHEMAS:"])
+        for (m, p), schemas in endpoint_schemas.items():
+            prompt_lines.append(f"- {m} {p}: {' '.join(schemas)}")
 
     if header:
         prompt_lines.extend(["", "FILE HEADER / IMPORTS:", header])
@@ -75,6 +96,26 @@ def _build_prompt_for_file(
             "ALREADY-PATCHED CLIENT IMPLEMENTATION DIFF (for function/method signature reference):",
             client_diff,
         ])
+
+    if upstream_targets:
+        seen_targets: set[tuple[str, Optional[str]]] = set()
+        unique_upstream: list[CodeTarget] = []
+        for ut in upstream_targets:
+            key = (ut.file_path, ut.symbol_name)
+            if key not in seen_targets:
+                seen_targets.add(key)
+                unique_upstream.append(ut)
+
+        if unique_upstream:
+            prompt_lines.extend([
+                "",
+                "UPSTREAM FUNCTIONS UPDATED IN PREVIOUS TIERS (POST-PATCH CURRENT CODE):",
+                "Refer to these updated implementations to see how intermediate services adapt types, signatures, or return values:",
+            ])
+            for ut in unique_upstream:
+                sym = f" (symbol: {ut.symbol_name})" if ut.symbol_name else ""
+                prompt_lines.append(f"\n--- Upstream Function: {ut.file_path}{sym} ---")
+                prompt_lines.append(ut.snippet)
 
     prompt_lines.extend(["", "TARGET SNIPPETS TO UPDATE:"])
     for i, t in enumerate(targets, 1):
@@ -104,7 +145,10 @@ def _invoke_gemini(
     global _sticky_model
     override = os.environ.get("PATCHPR_MODEL")
     initial_model = override or _sticky_model or model or DEFAULT_MODEL
-    models_to_try = [initial_model] + [m for m in FALLBACK_MODELS if m != initial_model]
+    if initial_model == "gemini-3.5-flash-lite":
+        models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
+    else:
+        models_to_try = [initial_model] + [m for m in FALLBACK_MODELS if m != initial_model]
 
     response = None
     for model_idx, current_model in enumerate(models_to_try):
@@ -207,6 +251,67 @@ def _invoke_gemini(
     raise ValueError(f"Could not extract PatchBatch from Gemini response: {response!r}")
 
 
+def _parse_groq_retry_after(text: str) -> Optional[float]:
+    """Parse retry wait seconds from Groq 429 rate limit message.
+
+    Supports:
+    - milliseconds: 'try again in 329.999999ms' -> 0.329999999
+    - seconds: 'try again in 2.5425s' -> 2.5425
+    - minute + second: 'try again in 1m23.4s' or '1m 23.4s' -> 83.4
+    - minute only: 'try again in 2m' -> 120.0
+    """
+    if not text:
+        return None
+
+    # 1. Minute + second format: e.g. "try again in 1m23.4s" or "try again in 1m 23.5s"
+    m_min_sec = re.search(
+        r"(?:try again in|retry in|retry after|in)?\s*(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?\s*(\d+(?:\.\d+)?)\s*s",
+        text,
+        re.IGNORECASE,
+    )
+    if m_min_sec:
+        try:
+            return float(m_min_sec.group(1)) * 60.0 + float(m_min_sec.group(2))
+        except ValueError:
+            pass
+
+    # 2. Minute only format: e.g. "try again in 2m" or "try again in 2 mins"
+    m_min = re.search(
+        r"(?:try again in|retry in|retry after|in)\s*(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?!\w)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_min:
+        try:
+            return float(m_min.group(1)) * 60.0
+        except ValueError:
+            pass
+
+    # 3. Millisecond format: e.g. "try again in 329.999999ms" or "in 500ms"
+    m_ms = re.search(r"(?:try again in|retry in|retry after|in)?\s*(\d+(?:\.\d+)?)\s*ms", text, re.IGNORECASE)
+    if not m_ms and ("429" in text or "rate limit" in text.lower()):
+        m_ms = re.search(r"(\d+(?:\.\d+)?)\s*ms", text, re.IGNORECASE)
+    if m_ms:
+        try:
+            return float(m_ms.group(1)) / 1000.0
+        except ValueError:
+            pass
+
+    # 4. Second format: e.g. "try again in 2.5425s" or "try again in 15s"
+    m_sec = re.search(
+        r"(?:try again in|retry in|retry after|in)?\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?(?!\w)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_sec:
+        try:
+            return float(m_sec.group(1))
+        except ValueError:
+            pass
+
+    return None
+
+
 def _invoke_groq(
     prompt: str,
     model: Optional[str] = None,
@@ -248,75 +353,123 @@ def _invoke_groq(
 
     raw_text: Optional[str] = None
     for idx, groq_model in enumerate(models_to_try):
-        body = {
-            "model": groq_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert automated code migration assistant. "
-                        "Respond with a valid JSON object containing an 'edits' array conforming to schema: "
-                        '{"edits": [{"file_path": str, "search_block": str, "replace_block": str, "rationale": str}]}. '
-                        "Do not include any explanation or Markdown outside the JSON."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.1,
-        }
-
-        print(f"   🤖 Calling Groq ({groq_model}) for patch generation...", flush=True)
-        try:
-            with httpx.Client(timeout=90.0, transport=httpx.HTTPTransport(local_address="0.0.0.0")) as http_client:
-                resp = http_client.post(endpoint, headers=headers, json=body)
-                if getattr(resp, "status_code", 200) != 200:
-                    resp_text = getattr(resp, "text", "")
-                    print(f"   ❌ Groq API error ({resp.status_code}): {resp_text}", flush=True)
-                    resp.raise_for_status()
-                    raise httpx.HTTPStatusError(
-                        f"Unexpected status code {resp.status_code}: {resp_text}",
-                        request=getattr(resp, "request", None),
-                        response=resp,
-                    )
-                data = resp.json()
-                raw_text = data["choices"][0]["message"]["content"]
-                print(f"   ✨ Received response from Groq ({groq_model}).", flush=True)
-                _sticky_groq_model = groq_model
-                break
-        except Exception as e:
-            status_code = getattr(getattr(e, "response", None), "status_code", None)
-            err_str = str(e)
-            is_transient = (
-                status_code in (503, 504, 429, 404)
-                or any(code in err_str for code in ("503", "504", "429", "404", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "NOT_FOUND"))
-            )
-            if is_transient and idx < len(models_to_try) - 1:
-                next_model = models_to_try[idx + 1]
-                print(
-                    f"   ⚠️  Groq {groq_model} transient error ({status_code or err_str[:40]}), falling back to {next_model}...",
-                    flush=True,
-                )
-                time.sleep(1.0)
-                continue
-            elif is_transient and allow_gemini_fallback and is_primary_groq_chain and os.environ.get("GEMINI_API_KEY"):
-                print(
-                    f"   ⚠️  All Groq models exhausted on transient errors, falling back to Gemini ({DEFAULT_MODEL})...",
-                    flush=True,
-                )
-                gemini_key = os.environ["GEMINI_API_KEY"]
-                gemini_client = genai.Client(
-                    api_key=gemini_key,
-                    http_options=types.HttpOptions(
-                        timeout=90000,
-                        httpx_client=httpx.Client(
-                            timeout=90.0,
-                            transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+        model_done = False
+        for attempt_in_model in range(2):
+            body = {
+                "model": groq_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are an expert automated code migration assistant. "
+                            "Respond with a valid JSON object containing an 'edits' array conforming to schema: "
+                            '{"edits": [{"file_path": str, "search_block": str, "replace_block": str, "rationale": str}]}. '
+                            "Do not include any explanation or Markdown outside the JSON."
                         ),
-                    ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+                "max_tokens": 8192,
+            }
+
+            print(f"   🤖 Calling Groq ({groq_model}) for patch generation...", flush=True)
+            try:
+                with httpx.Client(timeout=90.0, transport=httpx.HTTPTransport(local_address="0.0.0.0")) as http_client:
+                    resp = http_client.post(endpoint, headers=headers, json=body)
+                    if getattr(resp, "status_code", 200) != 200:
+                        resp_text = getattr(resp, "text", "")
+                        print(f"   ❌ Groq API error ({resp.status_code}): {resp_text}", flush=True)
+                        resp.raise_for_status()
+                        raise httpx.HTTPStatusError(
+                            f"Unexpected status code {resp.status_code}: {resp_text}",
+                            request=getattr(resp, "request", None),
+                            response=resp,
+                        )
+                    data = resp.json()
+                    raw_text = data["choices"][0]["message"]["content"]
+                    print(f"   ✨ Received response from Groq ({groq_model}).", flush=True)
+                    _sticky_groq_model = groq_model
+                    model_done = True
+                    break
+            except Exception as e:
+                resp_obj = getattr(e, "response", None)
+                status_code = getattr(resp_obj, "status_code", None)
+                resp_text = getattr(resp_obj, "text", "") if resp_obj is not None else ""
+                err_str = str(e)
+                combined_msg = f"{resp_text} {err_str}"
+
+                is_429 = (status_code == 429 or "429" in combined_msg)
+                wait_sec = _parse_groq_retry_after(combined_msg) if is_429 else None
+
+                # Smart Groq 429 TPM pacing: if wait <= 20s, retry same model once before fallback
+                if is_429 and wait_sec is not None and wait_sec <= 20.0 and attempt_in_model == 0:
+                    sleep_time = wait_sec + 0.5
+                    print(
+                        f"   ⏳ Groq 429 rate limit hit ({groq_model}): waiting {sleep_time:.2f}s before retrying once...",
+                        flush=True,
+                    )
+                    time.sleep(sleep_time)
+                    continue
+
+                is_json_validate_failed = (
+                    (status_code == 400 or "400" in combined_msg)
+                    and "json_validate_failed" in combined_msg.lower()
+                ) or ("json_validate_failed" in combined_msg.lower())
+                if is_json_validate_failed and attempt_in_model == 0:
+                    print(
+                        f"   ⚠️  Groq {groq_model} 400 json_validate_failed error, retrying once...",
+                        flush=True,
+                    )
+                    time.sleep(1.0)
+                    continue
+
+                is_transient = (
+                    status_code in (503, 504, 429, 404)
+                    or is_json_validate_failed
+                    or any(code in err_str for code in ("503", "504", "429", "404", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "NOT_FOUND"))
                 )
-                return _invoke_gemini(gemini_client, DEFAULT_MODEL, prompt, allow_groq_fallback=False)
-            raise
+                if is_transient and idx < len(models_to_try) - 1:
+                    next_model = models_to_try[idx + 1]
+                    print(
+                        f"   ⚠️  Groq {groq_model} transient error ({status_code or err_str[:40]}), falling back to {next_model}...",
+                        flush=True,
+                    )
+                    time.sleep(1.0)
+                    break
+                elif is_transient and allow_gemini_fallback and is_primary_groq_chain and os.environ.get("GEMINI_API_KEY"):
+                    gemini_fallback_model = "gemini-3.5-flash-lite"
+                    print(
+                        f"   ⚠️  All Groq models exhausted on transient errors, falling back to Gemini ({gemini_fallback_model})...",
+                        flush=True,
+                    )
+                    gemini_key = os.environ["GEMINI_API_KEY"]
+                    http_retry_opts = (
+                        types.HttpRetryOptions(attempts=1)
+                        if hasattr(types, "HttpRetryOptions")
+                        else None
+                    )
+                    gemini_client = genai.Client(
+                        api_key=gemini_key,
+                        http_options=types.HttpOptions(
+                            timeout=35000,
+                            retry_options=http_retry_opts,
+                            httpx_client=httpx.Client(
+                                timeout=35.0,
+                                transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                            ),
+                        ),
+                    )
+                    return _invoke_gemini(
+                        gemini_client,
+                        gemini_fallback_model,
+                        prompt,
+                        allow_groq_fallback=False,
+                    )
+                raise
+        if model_done:
+            break
 
     if raw_text is None:
         raise ValueError("No response received from Groq.")
@@ -352,6 +505,98 @@ def _load_env_if_present() -> None:
                         os.environ[k] = v
 
 
+def filter_changes(
+    changes: list[BreakingChange],
+    targets: list[CodeTarget],
+) -> list[BreakingChange]:
+    """Filters breaking changes to only those referenced by the provided targets."""
+    target_changes = list(dict.fromkeys(c for t in targets for c in t.matched_changes))
+    return target_changes if target_changes else changes
+
+
+def _is_test_file(file_path: str) -> bool:
+    """Returns True if the file path indicates a test file."""
+    p = Path(file_path)
+    stem = p.stem.lower()
+    name = p.name.lower()
+    posix_path = file_path.replace("\\", "/").lower()
+    return (
+        stem.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in name
+        or ".spec." in name
+        or "/tests/" in posix_path
+        or "/test/" in posix_path
+        or posix_path.startswith("tests/")
+        or posix_path.startswith("test/")
+    )
+
+
+def _apply_edits_to_snippet(snippet: str, edits: list[PatchEdit]) -> str:
+    """Applies search/replace edits to a code snippet string for upstream reference."""
+    updated = snippet
+    for edit in edits:
+        if not edit.search_block:
+            continue
+        if edit.search_block in updated:
+            updated = updated.replace(edit.search_block, edit.replace_block, 1)
+            continue
+        sb_strip = edit.search_block.strip()
+        rb_strip = edit.replace_block.strip()
+        if sb_strip and sb_strip in updated:
+            updated = updated.replace(sb_strip, rb_strip, 1)
+            continue
+        sb_lines = [line.strip() for line in edit.search_block.splitlines() if line.strip()]
+        up_lines = [line.strip() for line in updated.splitlines() if line.strip()]
+        if sb_lines and all(line in up_lines for line in sb_lines):
+            if len(sb_lines) >= len(up_lines) * 0.5:
+                updated = edit.replace_block
+    return updated
+
+
+def _file_patching_tier(file_path: str, targets: list[CodeTarget]) -> int:
+    """Classifies file into 3 bottom-up tiers:
+    0: Type/model definition files (types.ts, models.py, or targets whose symbols are interfaces/classes)
+    1: Direct API client files (is_caller_reference=False)
+    2: Callers & test files (is_caller_reference=True)
+    """
+    if all(t.is_caller_reference for t in targets):
+        return 2
+
+    p = Path(file_path)
+    file_name = p.name.lower()
+    file_stem = p.stem.lower()
+    is_model_filename = (
+        file_name in ("types.ts", "types.tsx", "types.py", "models.py", "schema.py", "schemas.py")
+        or file_stem in ("types", "models", "schema", "schemas")
+    )
+    has_type_targets = any(getattr(t, "is_type_definition", False) for t in targets) or any(
+        t.snippet.lstrip().startswith(("interface ", "export interface ", "type ", "export type ", "class ", "export class "))
+        for t in targets
+    )
+    if is_model_filename or has_type_targets:
+        return 0
+
+    return 1
+
+
+def _clean_edits(edits: list[PatchEdit]) -> list[PatchEdit]:
+    """Filters out no-op edits and deduplicates exact repeated edits while preserving order."""
+    cleaned: list[PatchEdit] = []
+    seen: set[tuple[str, str, str]] = set()
+    for edit in edits:
+        sb = edit.search_block.strip()
+        rb = edit.replace_block.strip()
+        if not sb or sb == rb:
+            continue
+        key = (edit.file_path, edit.search_block, edit.replace_block)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(edit)
+    return cleaned
+
+
 def generate_patches(
     changes: list[BreakingChange],
     targets: list[CodeTarget],
@@ -379,12 +624,18 @@ def generate_patches(
     if client is None and not use_groq:
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY environment variable is not set.")
+        http_retry_opts = (
+            types.HttpRetryOptions(attempts=1)
+            if hasattr(types, "HttpRetryOptions")
+            else None
+        )
         client = genai.Client(
             api_key=gemini_key,
             http_options=types.HttpOptions(
-                timeout=90000,
+                timeout=35000,
+                retry_options=http_retry_opts,
                 httpx_client=httpx.Client(
-                    timeout=90.0,
+                    timeout=35.0,
                     transport=httpx.HTTPTransport(local_address="0.0.0.0"),
                 ),
             ),
@@ -394,26 +645,37 @@ def generate_patches(
     for target in targets:
         targets_by_file[target.file_path].append(target)
 
-    # Order files: direct API clients (is_caller_reference=False) BEFORE callers/tests (is_caller_reference=True)
+    # Order files bottom-up:
+    # 0) Type/model definition files (types.ts, models.py, or targets whose symbols are interfaces/classes)
+    # 1) Direct API client files (is_caller_reference=False)
+    # 2) Callers & test files (is_caller_reference=True) - sorted so non-test service callers precede test files
     sorted_files = sorted(
         targets_by_file.keys(),
-        key=lambda fp: 1 if all(t.is_caller_reference for t in targets_by_file[fp]) else 0,
+        key=lambda fp: (
+            _file_patching_tier(fp, targets_by_file[fp]),
+            1 if _is_test_file(fp) else 0,
+            fp,
+        ),
     )
 
     all_edits: list[PatchEdit] = []
-    client_diffs: list[str] = []
+    accumulated_diffs_by_lang: dict[str, list[str]] = defaultdict(list)
+    upstream_targets: list[CodeTarget] = []
     seen_edit_keys: set[tuple[str, str]] = set()
 
     for file_path in sorted_files:
         file_targets = targets_by_file[file_path]
-        is_caller_file = all(t.is_caller_reference for t in file_targets)
+        file_lang = file_targets[0].language if file_targets else ("python" if file_path.endswith(".py") else "typescript")
 
         # Get relevant changes for this file's targets (or fallback to all changes)
-        relevant = list(dict.fromkeys(c for t in file_targets for c in t.matched_changes))
-        if not relevant:
-            relevant = changes
+        relevant = filter_changes(changes, file_targets)
 
-        client_diff_context = "\n".join(client_diffs) if (is_caller_file and client_diffs) else None
+        # Pass unified diff of earlier files of the SAME language only
+        lang_diffs = accumulated_diffs_by_lang[file_lang]
+        client_diff_context = "\n".join(lang_diffs) if lang_diffs else None
+
+        # Filter upstream targets to same language only
+        same_lang_upstream = [ut for ut in upstream_targets if ut.language == file_lang]
 
         prompt = _build_prompt_for_file(
             file_path=file_path,
@@ -421,6 +683,7 @@ def generate_patches(
             changes=relevant,
             error_context=error_context,
             client_diff=client_diff_context,
+            upstream_targets=same_lang_upstream if same_lang_upstream else None,
         )
 
         active_model = (_sticky_groq_model if (use_groq and client is None) else _sticky_model) or model_name
@@ -432,7 +695,7 @@ def generate_patches(
             batch = _invoke_gemini(client, active_model, prompt)
 
         file_edits: list[PatchEdit] = []
-        for edit in batch.edits:
+        for edit in _clean_edits(batch.edits):
             # Only keep edits for this file's dedicated call
             if edit.file_path and edit.file_path != file_path:
                 continue
@@ -442,28 +705,34 @@ def generate_patches(
                 replace_block=edit.replace_block,
                 rationale=edit.rationale,
             )
-            key = (edit.file_path, edit.search_block)
+            key = (edit.file_path, edit.search_block, edit.replace_block)
             if key in seen_edit_keys:
                 continue
             seen_edit_keys.add(key)
             file_edits.append(edit)
             all_edits.append(edit)
 
-        # If this was a client file, compute its unified diff for downstream callers/tests
-        if not is_caller_file:
-            for edit in file_edits:
-                s_lines = [l if l.endswith("\n") else l + "\n" for l in edit.search_block.splitlines()]
-                r_lines = [l if l.endswith("\n") else l + "\n" for l in edit.replace_block.splitlines()]
-                diff_lines = list(difflib.unified_diff(
-                    s_lines,
-                    r_lines,
-                    fromfile=f"a/{edit.file_path}",
-                    tofile=f"b/{edit.file_path}",
-                ))
-                if diff_lines:
-                    client_diffs.append("".join(diff_lines))
+        # Update upstream targets with post-patch code snippets for downstream tiers
+        for t in file_targets:
+            post_snippet = _apply_edits_to_snippet(t.snippet, file_edits)
+            upstream_targets.append(
+                t.model_copy(update={"snippet": post_snippet})
+            )
 
-    return all_edits
+        # Compute unified diff of this file for downstream files of the same language
+        for edit in file_edits:
+            s_lines = [l if l.endswith("\n") else l + "\n" for l in edit.search_block.splitlines()]
+            r_lines = [l if l.endswith("\n") else l + "\n" for l in edit.replace_block.splitlines()]
+            diff_lines = list(difflib.unified_diff(
+                s_lines,
+                r_lines,
+                fromfile=f"a/{edit.file_path}",
+                tofile=f"b/{edit.file_path}",
+            ))
+            if diff_lines:
+                accumulated_diffs_by_lang[file_lang].append("".join(diff_lines))
+
+    return _clean_edits(all_edits)
 
 
 def apply_edits_safely(

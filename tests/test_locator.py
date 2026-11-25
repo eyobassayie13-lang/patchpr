@@ -402,3 +402,66 @@ def test_locate_transitive_callers_and_tests(tmp_path: Path):
     test_target = next(t for t in targets if t.file_path == "test_checkout.py")
     assert test_target.symbol_name == "test_process_order"
     assert test_target.is_caller_reference is True
+
+
+def test_sibling_interface_and_class_discovery(tmp_path: Path):
+    """Verify that when a schema/types file matches a type, referenced sibling interfaces/classes in that same file are included."""
+    # 1. TypeScript types.ts with CompletionResponse referencing Choice
+    ts_dir = tmp_path / "ts_repo"
+    ts_dir.mkdir()
+    (ts_dir / "types.ts").write_text(
+        "export interface Choice {\n"
+        "  text: string;\n"
+        "  index: number;\n"
+        "}\n\n"
+        "export interface CompletionResponse {\n"
+        "  id: string;\n"
+        "  choices: Choice[];\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    change = BreakingChange(
+        change_type=ChangeType.RESPONSE_FIELD_RENAMED,
+        method="POST",
+        path="/v1/completions",
+        field_path="choices",
+        old_value="choices",
+        new_value="results",
+        summary="choices renamed to results",
+    )
+
+    ts_targets = locate_affected_targets(ts_dir, [change])
+    ts_symbols = {t.symbol_name for t in ts_targets}
+    assert "CompletionResponse" in ts_symbols
+    assert "Choice" in ts_symbols  # Sibling interface included!
+
+    choice_target = next(t for t in ts_targets if t.symbol_name == "Choice")
+    assert choice_target.is_caller_reference is False
+    assert choice_target.is_type_definition is True
+    assert "text: string;" in choice_target.snippet
+
+    # 2. Python models.py with CompletionResponse referencing Choice
+    py_dir = tmp_path / "py_repo"
+    py_dir.mkdir()
+    (py_dir / "models.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Choice(BaseModel):\n"
+        "    text: str\n"
+        "    index: int\n\n"
+        "class CompletionResponse(BaseModel):\n"
+        "    id: str\n"
+        "    choices: list[Choice]\n",
+        encoding="utf-8",
+    )
+
+    py_targets = locate_affected_targets(py_dir, [change])
+    py_symbols = {t.symbol_name for t in py_targets}
+    assert "CompletionResponse" in py_symbols
+    assert "Choice" in py_symbols  # Sibling class included!
+
+    py_choice = next(t for t in py_targets if t.symbol_name == "Choice")
+    assert py_choice.is_caller_reference is False
+    assert py_choice.is_type_definition is True
+    assert "text: str" in py_choice.snippet
+

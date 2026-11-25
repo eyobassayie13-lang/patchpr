@@ -25,6 +25,7 @@ venv/
 env/
 ENV/
 .venv/
+node_modules/
 
 # Pytest / Coverage
 .pytest_cache/

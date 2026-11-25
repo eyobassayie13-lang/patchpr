@@ -1,5 +1,6 @@
 """Tests for the Constrained AI Patcher, Verification Sandbox, and CLI."""
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
@@ -567,9 +568,9 @@ def test_groq_chain_fallback_to_gemini_on_transient_errors(monkeypatch):
     assert batch.edits[0].rationale == "From Gemini fallback"
     # Both primary Groq models were tried
     assert groq_models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
-    # Fallback to Gemini occurred with allow_groq_fallback=False
+    # Fallback to Gemini occurred with allow_groq_fallback=False and fast gemini-3.5-flash-lite first
     assert len(gemini_calls) == 1
-    assert gemini_calls[0][0] == "gemini-3.8-flash"
+    assert gemini_calls[0][0] == "gemini-3.5-flash-lite"
     assert gemini_calls[0][2] is False
 
 
@@ -610,7 +611,7 @@ def test_invoke_gemini_fallback_to_groq_on_all_models_transient_failure(monkeypa
 
 
 def test_gemini_low_latency_http_options_configuration(monkeypatch):
-    """Test genai.Client is configured with 90s timeout, httpx timeout 90.0, and 0.0.0.0 local address."""
+    """Test genai.Client is configured with 35s timeout, tenacity retries disabled (attempts=1), and 0.0.0.0 local address."""
     monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_key")
     monkeypatch.setenv("PATCHPR_PROVIDER", "gemini")
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
@@ -638,8 +639,9 @@ def test_gemini_low_latency_http_options_configuration(monkeypatch):
     generate_patches([], [target], client=None)
     assert "http_options" in captured_kwargs
     http_opts = captured_kwargs["http_options"]
-    assert http_opts.timeout == 90000
-    assert http_opts.httpx_client.timeout.read == 90.0
+    assert http_opts.timeout == 35000
+    assert http_opts.retry_options.attempts == 1
+    assert http_opts.httpx_client.timeout.read == 35.0
     assert http_opts.httpx_client._transport._pool._local_address == "0.0.0.0"
 
 
@@ -1170,3 +1172,1222 @@ def test_verify_in_sandbox_unapplied_edit_retry_flow(tmp_path: Path):
     assert "return 20" in (repo_dir / "service.py").read_text(encoding="utf-8")
 
 
+def test_filter_changes_relevance():
+    """Verify filter_changes filters out unrelated breaking changes from giant OpenAPI specs."""
+    from patchpr.patcher import filter_changes
+
+    target_change = BreakingChange(
+        change_type=ChangeType.REQUEST_FIELD_RENAMED,
+        method="POST",
+        path="/v1/charge",
+        field_path="token",
+        old_value="token",
+        new_value="payment_token",
+        summary="token renamed",
+    )
+    unrelated_change_1 = BreakingChange(
+        change_type=ChangeType.ENDPOINT_REMOVED,
+        method="GET",
+        path="/v1/legacy_reports",
+        summary="legacy reports removed",
+    )
+    unrelated_change_2 = BreakingChange(
+        change_type=ChangeType.REQUEST_FIELD_REMOVED,
+        method="DELETE",
+        path="/v1/users/{id}",
+        field_path="cascade",
+        summary="cascade removed",
+    )
+
+    all_changes = [target_change, unrelated_change_1, unrelated_change_2]
+
+    target = CodeTarget(
+        file_path="charge.py",
+        language="python",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="pay(token)",
+        matched_changes=[target_change],
+    )
+
+    # 1. Target with matched_changes only receives relevant changes
+    relevant = filter_changes(all_changes, [target])
+    assert relevant == [target_change]
+
+    # 2. Target without matched_changes safely falls back to all changes
+    empty_target = CodeTarget(
+        file_path="unknown.py",
+        language="python",
+        start_line=1,
+        end_line=2,
+        imports_header="",
+        snippet="pass",
+        matched_changes=[],
+    )
+    assert filter_changes(all_changes, [empty_target]) == all_changes
+
+    # 3. generate_patches prompt only contains relevant changes
+    received_prompts = []
+
+    def mock_generator(prompt: str) -> PatchBatch:
+        received_prompts.append(prompt)
+        return PatchBatch(edits=[])
+
+    generate_patches(all_changes, [target], client=mock_generator)
+    assert len(received_prompts) == 1
+    assert "token renamed" in received_prompts[0]
+    assert "legacy reports removed" not in received_prompts[0]
+    assert "cascade removed" not in received_prompts[0]
+
+
+def test_typescript_sandbox_symlink_and_command_detection(tmp_path: Path):
+    """Verify _copy_repo_to_sandbox symlinks node_modules and detect_test_command prefers local tsc chained with npm test."""
+    import json
+    from patchpr.verifier import _copy_repo_to_sandbox, detect_test_command
+
+    repo = tmp_path / "ts_project"
+    repo.mkdir()
+
+    # Create dummy node_modules with local tsc binary
+    bin_dir = repo / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    tsc_bin = bin_dir / "tsc"
+    tsc_bin.write_text("#!/usr/bin/env node\nconsole.log('tsc');\n", encoding="utf-8")
+    tsc_bin.chmod(0o755)
+
+    (repo / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}}\n', encoding="utf-8")
+    (repo / "package.json").write_text(
+        json.dumps({
+            "name": "test-ts",
+            "scripts": {"test": "node --test tests/client.test.mjs"}
+        }),
+        encoding="utf-8",
+    )
+
+    sandbox = tmp_path / "sandbox_dest"
+    _copy_repo_to_sandbox(repo, sandbox)
+
+    # Ensure node_modules was symlinked, not deep-copied
+    assert (sandbox / "node_modules").is_symlink()
+    assert (sandbox / "node_modules").resolve() == (repo / "node_modules").resolve()
+    assert (sandbox / "node_modules" / ".bin" / "tsc").exists()
+
+    # Detect test command should chain local tsc with npm test
+    cmd = detect_test_command(sandbox)
+    assert cmd == "./node_modules/.bin/tsc --noEmit && npm test"
+
+    # Placeholder test script should only return local tsc
+    (sandbox / "package.json").write_text(
+        json.dumps({
+            "name": "test-ts",
+            "scripts": {"test": 'echo "Error: no test specified" && exit 1'}
+        }),
+        encoding="utf-8",
+    )
+    cmd_placeholder = detect_test_command(sandbox)
+    assert cmd_placeholder == "./node_modules/.bin/tsc --noEmit"
+
+
+def test_dependency_ordering_three_tiers_and_unified_diff_injection(monkeypatch):
+    """Test bottom-up 3-tier ordering: types/models -> direct clients -> callers/tests, with progressive diff injection."""
+    monkeypatch.delenv("PATCHPR_MODEL", raising=False)
+    monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
+
+    change = BreakingChange(
+        change_type=ChangeType.REQUEST_FIELD_RENAMED,
+        method="POST",
+        path="/v1/items",
+        field_path="item_id",
+        old_value="id",
+        new_value="item_id",
+        summary="id renamed to item_id",
+    )
+
+    caller_target = CodeTarget(
+        file_path="tests/test_service.py",
+        language="python",
+        symbol_name="test_get_item",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="def test_get_item():\n    get_item(id='123')\n",
+        matched_changes=[change],
+        is_caller_reference=True,
+    )
+
+    client_target = CodeTarget(
+        file_path="src/client.py",
+        language="python",
+        symbol_name="get_item",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="def get_item(id: str):\n    return http.get(f'/v1/items/{id}')\n",
+        matched_changes=[change],
+        is_caller_reference=False,
+        is_type_definition=False,
+    )
+
+    type_target = CodeTarget(
+        file_path="src/models.py",
+        language="python",
+        symbol_name="ItemRequest",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="class ItemRequest:\n    id: str\n",
+        matched_changes=[change],
+        is_caller_reference=False,
+        is_type_definition=True,
+    )
+
+    calls = []
+
+    def mock_generator(prompt: str) -> PatchBatch:
+        calls.append(prompt)
+        if "update 'src/models.py'" in prompt:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="src/models.py",
+                        search_block="id: str",
+                        replace_block="item_id: str",
+                        rationale="Update model property",
+                    )
+                ]
+            )
+        elif "update 'src/client.py'" in prompt:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="src/client.py",
+                        search_block="def get_item(id: str):",
+                        replace_block="def get_item(item_id: str):",
+                        rationale="Update client parameter",
+                    )
+                ]
+            )
+        else:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="tests/test_service.py",
+                        search_block="get_item(id='123')",
+                        replace_block="get_item(item_id='123')",
+                        rationale="Update test argument",
+                    )
+                ]
+            )
+
+    # Pass in scrambled/reverse order: caller first, then client, then types
+    edits = generate_patches([change], [caller_target, client_target, type_target], client=mock_generator)
+
+    assert len(calls) == 3
+    # 1. Tier 1: src/models.py
+    assert "update 'src/models.py'" in calls[0]
+    assert "ALREADY-PATCHED CLIENT IMPLEMENTATION DIFF" not in calls[0]
+
+    # 2. Tier 2: src/client.py (receives diff of src/models.py)
+    assert "update 'src/client.py'" in calls[1]
+    assert "ALREADY-PATCHED CLIENT IMPLEMENTATION DIFF" in calls[1]
+    assert "+item_id: str" in calls[1]
+
+    # 3. Tier 3: tests/test_service.py (receives diffs of BOTH models.py and client.py, plus upstream post-patch snippets)
+    assert "update 'tests/test_service.py'" in calls[2]
+    assert "ALREADY-PATCHED CLIENT IMPLEMENTATION DIFF" in calls[2]
+    assert "+item_id: str" in calls[2]
+    assert "+def get_item(item_id: str):" in calls[2]
+    assert "UPSTREAM FUNCTIONS UPDATED IN PREVIOUS TIERS (POST-PATCH CURRENT CODE):" in calls[2]
+    assert "--- Upstream Function: src/client.py (symbol: get_item) ---" in calls[2]
+    assert "def get_item(item_id: str):" in calls[2]
+
+    assert len(edits) == 3
+    assert edits[0].file_path == "src/models.py"
+    assert edits[1].file_path == "src/client.py"
+    assert edits[2].file_path == "tests/test_service.py"
+
+
+def test_upstream_target_snippets_passed_to_callers_and_tests():
+    """Verify that when intermediate service methods normalize/cast a response type,
+    downstream caller and test prompts receive the post-patch upstream function snippet."""
+    from patchpr.patcher import generate_patches
+
+    change = BreakingChange(
+        change_type=ChangeType.RESPONSE_FIELD_TYPE_CHANGED,
+        method="GET",
+        path="/v1/invoices/{invoice}",
+        field_path="total",
+        old_value="integer",
+        new_value="string",
+        summary="total changed from integer to string",
+    )
+
+    client_target = CodeTarget(
+        file_path="client.py",
+        language="python",
+        symbol_name="get_invoice",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="def get_invoice(id: str) -> dict:\n    return {'total': '4200'}\n",
+        matched_changes=[change],
+        is_caller_reference=False,
+    )
+
+    service_target = CodeTarget(
+        file_path="billing_service.py",
+        language="python",
+        symbol_name="fetch_invoice_amount",
+        start_line=10,
+        end_line=15,
+        imports_header="",
+        snippet="def fetch_invoice_amount(id: str) -> int:\n    inv = client.get_invoice(id)\n    return inv['total']\n",
+        matched_changes=[change],
+        is_caller_reference=True,
+    )
+
+    test_target = CodeTarget(
+        file_path="test_billing.py",
+        language="python",
+        symbol_name="test_fetch_amount",
+        start_line=20,
+        end_line=25,
+        imports_header="",
+        snippet="def test_fetch_amount():\n    assert service.fetch_invoice_amount('inv_1') == 4200\n",
+        matched_changes=[change],
+        is_caller_reference=True,
+    )
+
+    captured_prompts: dict[str, str] = {}
+
+    def mock_patcher(prompt: str) -> PatchBatch:
+        for fname in ("client.py", "billing_service.py", "test_billing.py"):
+            if f"'{fname}'" in prompt:
+                captured_prompts[fname] = prompt
+
+        if "'billing_service.py'" in prompt:
+            # Service adapts string to int
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="billing_service.py",
+                        search_block="    return inv['total']",
+                        replace_block="    return int(inv['total'])",
+                        rationale="Normalize string total to integer",
+                    )
+                ]
+            )
+        return PatchBatch(edits=[])
+
+    generate_patches([change], [test_target, service_target, client_target], client=mock_patcher)
+
+    # test_billing.py must receive the post-patch implementation of fetch_invoice_amount
+    assert "test_billing.py" in captured_prompts
+    test_prompt = captured_prompts["test_billing.py"]
+    assert "UPSTREAM FUNCTIONS UPDATED IN PREVIOUS TIERS (POST-PATCH CURRENT CODE):" in test_prompt
+    assert "--- Upstream Function: billing_service.py (symbol: fetch_invoice_amount) ---" in test_prompt
+    assert "return int(inv['total'])" in test_prompt
+    assert "When upstream service functions adapt or cast response types" in test_prompt
+
+
+def test_verify_in_sandbox_retry_clean_state_non_stacking(tmp_path: Path):
+    """Test retry accumulation does not stack Attempt 1 + Attempt 2 edits and attaches compiler-guided file context."""
+    repo_dir = tmp_path / "mock_stacking_repo"
+    repo_dir.mkdir()
+
+    (repo_dir / "client.py").write_text(
+        "def compute(a: int, b: int) -> int:\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_calc.py").write_text(
+        "from client import compute\n\n"
+        "def test_compute():\n"
+        "    assert compute(2, 3) == 50\n",
+        encoding="utf-8",
+    )
+
+    change = BreakingChange(
+        change_type=ChangeType.RESPONSE_FIELD_RENAMED,
+        method="GET",
+        path="/compute",
+        summary="compute multiplier updated",
+    )
+    target = CodeTarget(
+        file_path="client.py",
+        language="python",
+        symbol_name="compute",
+        start_line=1,
+        end_line=2,
+        imports_header="",
+        snippet="def compute(a: int, b: int) -> int:\n    return a + b\n",
+        matched_changes=[change],
+    )
+
+    call_prompts = []
+
+    def mock_generator(prompt: str) -> PatchBatch:
+        call_prompts.append(prompt)
+        # Attempt 2 retry returns 2 winning edits
+        return PatchBatch(
+            edits=[
+                PatchEdit(
+                    file_path="client.py",
+                    search_block="    return a + b",
+                    replace_block="    return (a + b) * 10",
+                    rationale="Winning edit 1",
+                ),
+                PatchEdit(
+                    file_path="client.py",
+                    search_block="def compute(a: int, b: int) -> int:",
+                    replace_block="def compute(a: int, b: int) -> int:  # scale 10",
+                    rationale="Winning edit 2",
+                ),
+            ]
+        )
+
+    # Attempt 1 initially had 3 failing edits
+    attempt1_edits = [
+        PatchEdit(file_path="client.py", search_block="return a + b", replace_block="return a + b + 1"),
+        PatchEdit(file_path="client.py", search_block="def compute", replace_block="def compute_v1"),
+        PatchEdit(file_path="client.py", search_block="a: int", replace_block="a: int = 0"),
+    ]
+
+    result = verify_in_sandbox(
+        repo_path=repo_dir,
+        edits=attempt1_edits,
+        client=mock_generator,
+        changes=[change],
+        targets=[target],
+        max_retries=1,
+        apply_to_repo=True,
+    )
+
+    assert result.verification_passed is True
+    # Crucial assertion: edits_applied reflects ONLY winning attempt 2 edits (2 edits, not 3 + 2 = 5)
+    assert len(result.edits_applied) == 2
+    assert [e.rationale for e in result.edits_applied] == ["Winning edit 1", "Winning edit 2"]
+
+    # Verify compiler-guided context attached the contents of the referenced failure file
+    assert len(call_prompts) >= 1
+    retry_prompt = call_prompts[-1]
+    assert "REFERENCED REPOSITORY SOURCE FILES" in retry_prompt
+    assert "test_calc.py" in retry_prompt or "client.py" in retry_prompt
+
+
+def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
+    """Test parsing Groq 429 wait seconds (including ms, s, m...s) and pacing retry on <= 15s before falling back."""
+    from patchpr.patcher import _parse_groq_retry_after, _invoke_groq
+    import httpx
+
+    # 1. Regex parsing unit checks
+    assert _parse_groq_retry_after("Please try again in 329.999999ms.") == 0.329999999
+    assert _parse_groq_retry_after("Rate limit reached. Please try again in 329.999999ms") == 0.329999999
+    assert _parse_groq_retry_after("Try again in 500ms") == 0.5
+    assert _parse_groq_retry_after("Please try again in 2.5425s.") == 2.5425
+    assert _parse_groq_retry_after("Rate limit reached. Please try again in 8.5s") == 8.5
+    assert _parse_groq_retry_after("Try again in 15.0s, tokens per minute exceeded") == 15.0
+    assert _parse_groq_retry_after("Please try again in 1m23.4s.") == 83.4
+    assert _parse_groq_retry_after("Please try again in 1m 23.4s.") == 83.4
+    assert _parse_groq_retry_after("Please try again in 2m.") == 120.0
+    assert _parse_groq_retry_after("Please try again in 2 mins.") == 120.0
+    assert _parse_groq_retry_after("Generic internal error") is None
+
+    # 2. Pacing retry execution: wait <= 15s retries 120b once with sleep(wait + 0.5)
+    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.delenv("PATCHPR_MODEL", raising=False)
+    monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
+
+    sleep_calls = []
+    monkeypatch.setattr("time.sleep", lambda s: sleep_calls.append(s))
+
+    class Mock429Response:
+        status_code = 429
+        text = '{"error": {"message": "Rate limit exceeded. Please try again in 2.5425s."}}'
+        request = MagicMock()
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(429, request=req, text=self.text)
+            raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    class MockSuccessResponse:
+        status_code = 200
+        text = '{"choices": [{"message": {"content": "{\\"edits\\": []}"}}]}'
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"edits": []}'}}]}
+
+    models_called = []
+    call_count = 0
+
+    def mock_post_pacing(self, url, headers=None, json=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        model = json.get("model")
+        models_called.append(model)
+        if call_count == 1:
+            # First attempt on 120b returns 429 (2.5425s wait)
+            return Mock429Response()
+        # Second attempt succeeds!
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_pacing)
+
+    batch = _invoke_groq("test pacing prompt")
+    assert batch.edits == []
+    # Both calls were made to 120b (retried once instead of falling back to 20b!)
+    assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
+    # Pacing sleep was called with wait + 0.5 (2.5425 + 0.5 = 3.0425)
+    assert len(sleep_calls) == 1
+    assert round(sleep_calls[0], 4) == 3.0425
+
+    # 2b. Test pacing with 329.999999ms: sleeps (0.329999999 + 0.5) = 0.83s and retries 120b
+    sleep_calls.clear()
+    models_called.clear()
+    call_count = 0
+
+    class Mock429MsResponse:
+        status_code = 429
+        text = '{"error": {"message": "Rate limit exceeded. Please try again in 329.999999ms."}}'
+        request = MagicMock()
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(429, request=req, text=self.text)
+            raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    def mock_post_ms_pacing(self, url, headers=None, json=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        model = json.get("model")
+        models_called.append(model)
+        if call_count == 1:
+            return Mock429MsResponse()
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_ms_pacing)
+    batch_ms = _invoke_groq("test ms prompt")
+    assert batch_ms.edits == []
+    assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
+    assert len(sleep_calls) == 1
+    assert round(sleep_calls[0], 4) == round(0.329999999 + 0.5, 4)
+
+    # 3. Pacing with 18.5s (<= 20s): sleeps (18.5 + 0.5) = 19.0s and retries 120b
+    sleep_calls.clear()
+    models_called.clear()
+    call_count = 0
+
+    class Mock429Pacing18sResponse:
+        status_code = 429
+        text = '{"error": {"message": "Rate limit exceeded. Please try again in 18.5s."}}'
+        request = MagicMock()
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(429, request=req, text=self.text)
+            raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    def mock_post_18s_pacing(self, url, headers=None, json=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        model = json.get("model")
+        models_called.append(model)
+        if call_count == 1:
+            return Mock429Pacing18sResponse()
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_18s_pacing)
+    batch_18s = _invoke_groq("test 18.5s prompt")
+    assert batch_18s.edits == []
+    assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
+    assert len(sleep_calls) == 1
+    assert round(sleep_calls[0], 1) == 19.0
+
+    # 4. When wait > 20s: does not sleep wait+0.5, falls back immediately to 20b
+    sleep_calls.clear()
+    models_called.clear()
+
+    class Mock429LongWaitResponse:
+        status_code = 429
+        text = '{"error": {"message": "Rate limit exceeded. Please try again in 22.5s."}}'
+        request = MagicMock()
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(429, request=req, text=self.text)
+            raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    def mock_post_long_wait(self, url, headers=None, json=None, **kwargs):
+        model = json.get("model")
+        models_called.append(model)
+        if model == "openai/gpt-oss-120b":
+            return Mock429LongWaitResponse()
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_long_wait)
+
+    batch_long = _invoke_groq("test long wait prompt")
+    assert batch_long.edits == []
+    # Fell back to 20b because 22.5s > 20s
+    assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    # The sleep for fallback model is 1.0s, NOT 19.0s
+    assert sleep_calls == [1.0]
+
+
+def test_groq_400_json_validate_failed_recovery(monkeypatch):
+    """Test recovery from Groq HTTP 400 json_validate_failed: retries once on same model, then falls back."""
+    from patchpr.patcher import _invoke_groq, reset_sticky_model
+    import httpx
+
+    reset_sticky_model()
+    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.delenv("PATCHPR_MODEL", raising=False)
+    monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
+
+    sleep_calls = []
+    monkeypatch.setattr("time.sleep", lambda s: sleep_calls.append(s))
+
+    class Mock400JsonFailedResponse:
+        status_code = 400
+        text = '{"error": {"message": "Failed to generate JSON: json_validate_failed: failed_generation: \\"\\"", "code": "json_validate_failed"}}'
+        request = MagicMock()
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(400, request=req, text=self.text)
+            raise httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+
+    class MockSuccessResponse:
+        status_code = 200
+        text = '{"choices": [{"message": {"content": "{\\"edits\\": []}"}}]}'
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"edits": []}'}}]}
+
+    # 1. First attempt fails with 400 json_validate_failed, second attempt on 120b succeeds!
+    models_called = []
+    call_count = 0
+
+    def mock_post_retry_same_model(self, url, headers=None, json=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        model = json.get("model")
+        models_called.append(model)
+        if call_count == 1:
+            return Mock400JsonFailedResponse()
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_retry_same_model)
+
+    batch1 = _invoke_groq("test prompt json retry")
+    assert batch1.edits == []
+    assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
+    assert sleep_calls == [1.0]
+
+    # 2. Both attempts on 120b fail with 400 json_validate_failed -> falls back to 20b
+    sleep_calls.clear()
+    models_called.clear()
+
+    def mock_post_fallback_to_20b(self, url, headers=None, json=None, **kwargs):
+        model = json.get("model")
+        models_called.append(model)
+        if model == "openai/gpt-oss-120b":
+            return Mock400JsonFailedResponse()
+        return MockSuccessResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post_fallback_to_20b)
+
+    batch2 = _invoke_groq("test prompt json fallback")
+    assert batch2.edits == []
+    # 2 calls on 120b, then 1 call on 20b
+    assert models_called == [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ]
+    # Sleep 1.0s between attempts and 1.0s before fallback
+    assert sleep_calls == [1.0, 1.0]
+
+
+def test_extract_referenced_repo_files_mjs_file_uri_and_snippet(tmp_path: Path):
+    """Test recognizing file:/// URIs, .mjs/.js files and extracting +/-15 line snippets around failing lines."""
+    from patchpr.verifier import _extract_referenced_repo_files
+
+    repo_dir = tmp_path / "mock_ts_repo"
+    repo_dir.mkdir()
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir()
+
+    # Generate 40 lines in tests/client.test.mjs
+    lines = [f"// line {i}" for i in range(1, 41)]
+    lines[19] = "    assert.strictEqual(res.output_text, 'success');"  # line 20
+    test_file = tests_dir / "client.test.mjs"
+    test_file.write_text("\n".join(lines), encoding="utf-8")
+
+    abs_path = test_file.resolve().as_posix()
+    error_text = (
+        "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n"
+        f"    at TestContext.<anonymous> (file://{abs_path}:20:12)\n"
+        "    at Test.run (node:internal/test_runner/test:888:25)"
+    )
+
+    extracted = _extract_referenced_repo_files(error_text, repo_dir)
+    assert "tests/client.test.mjs" in extracted
+
+    content = extracted["tests/client.test.mjs"]
+    assert "[Failing Line 20 (lines 5-35)]:" in content
+    assert ">>>   20 |     assert.strictEqual(res.output_text, 'success');" in content
+    # Verify +/-15 lines bounds (line 5 to line 35)
+    assert "   5 | // line 5" in content
+    assert "  35 | // line 35" in content
+    assert "// line 4" not in content
+    assert "// line 36" not in content
+
+
+def test_typescript_pipeline_end_to_end_verification_and_protection(tmp_path: Path):
+    """Integration test verifying TypeScript pipeline end-to-end:
+    - Differ discovers 3 contract changes
+    - Locator finds 5 targets across types.ts, aiClient.ts, service.ts
+    - Sandbox verification runs './node_modules/.bin/tsc --noEmit && npm test'
+    - Failing patch leaves original repo untouched
+    - Valid patch passes sandbox verification
+    - With apply=True, customer repo is updated and passes compilation & contract test directly
+    """
+    import subprocess
+    import shutil
+    from patchpr.cli import run_pipeline
+
+    demo_repo = Path("examples/ts_demo/client_repo").resolve()
+    if not (demo_repo / "node_modules").is_dir():
+        pytest.skip("client_repo node_modules not installed")
+
+    # 1. Test failing patch: customer repo must remain untouched
+    failing_repo = tmp_path / "failing_repo"
+    shutil.copytree(demo_repo, failing_repo, ignore=shutil.ignore_patterns("node_modules"), symlinks=True)
+    os.symlink(demo_repo / "node_modules", failing_repo / "node_modules")
+
+    orig_types = (failing_repo / "src/types.ts").read_text(encoding="utf-8")
+
+    def mock_failing_patcher(prompt: str) -> PatchBatch:
+        return PatchBatch(
+            edits=[
+                PatchEdit(
+                    file_path="src/types.ts",
+                    search_block="  max_tokens?: number;",
+                    replace_block="  invalid_syntax: ;;;;",
+                    rationale="Broken edit causing tsc error",
+                )
+            ]
+        )
+
+    fail_res = run_pipeline(
+        old_spec_source="examples/ts_demo/openapi_v1.json",
+        new_spec_source="examples/ts_demo/openapi_v2.json",
+        repo_path=failing_repo,
+        apply=True,  # Even with apply=True, failure MUST NOT touch the repo!
+        client=mock_failing_patcher,
+    )
+    assert fail_res.verification_passed is False
+    # Original repo untouched!
+    assert (failing_repo / "src/types.ts").read_text(encoding="utf-8") == orig_types
+
+    # 2. Test valid patch with apply=True
+    working_repo = tmp_path / "working_repo"
+    shutil.copytree(demo_repo, working_repo, ignore=shutil.ignore_patterns("node_modules"), symlinks=True)
+    os.symlink(demo_repo / "node_modules", working_repo / "node_modules")
+
+    valid_edits = [
+        PatchEdit(
+            file_path="src/types.ts",
+            search_block=(
+                "export interface CompletionRequest {\n"
+                "  model: string;\n"
+                "  prompt: string;\n"
+                "  max_tokens?: number;\n"
+                "  user?: string | null;\n"
+                "}\n\n"
+                "export interface Choice {\n"
+                "  text: string;\n"
+                "  index: number;\n"
+                "}"
+            ),
+            replace_block=(
+                "export interface CompletionRequest {\n"
+                "  model: string;\n"
+                "  prompt: string;\n"
+                "  max_output_tokens?: number;\n"
+                "  metadata?: {\n"
+                "    user_id?: string;\n"
+                "  };\n"
+                "}\n\n"
+                "export interface Choice {\n"
+                "  output_text: string;\n"
+                "  index: number;\n"
+                "}"
+            ),
+            rationale="Update types to v2 contract",
+        ),
+        PatchEdit(
+            file_path="src/aiClient.ts",
+            search_block=(
+                "    if (req.max_tokens !== undefined) {\n"
+                "      payload.max_tokens = req.max_tokens;\n"
+                "    }\n"
+                "    if (req.user) {\n"
+                "      payload.user = req.user;\n"
+                "    }"
+            ),
+            replace_block=(
+                "    if (req.max_output_tokens !== undefined) {\n"
+                "      payload.max_output_tokens = req.max_output_tokens;\n"
+                "    }\n"
+                "    if (req.metadata?.user_id) {\n"
+                "      payload.metadata = { user_id: req.metadata.user_id };\n"
+                "    }"
+            ),
+            rationale="Update aiClient payload to v2 contract",
+        ),
+        PatchEdit(
+            file_path="src/service.ts",
+            search_block=(
+                "    const response = await this.client.createCompletion({\n"
+                '      model: "gpt-4o",\n'
+                "      prompt,\n"
+                "      max_tokens: 150,\n"
+                "      user: userId,\n"
+                "    });\n\n"
+                '    return response.choices[0]?.text ?? "";'
+            ),
+            replace_block=(
+                "    const response = await this.client.createCompletion({\n"
+                '      model: "gpt-4o",\n'
+                "      prompt,\n"
+                "      max_output_tokens: 150,\n"
+                "      metadata: userId ? { user_id: userId } : undefined,\n"
+                "    });\n\n"
+                '    return response.choices[0]?.output_text ?? "";'
+            ),
+            rationale="Update service caller to v2 contract",
+        ),
+    ]
+
+    def mock_valid_patcher(prompt: str) -> PatchBatch:
+        return PatchBatch(edits=valid_edits)
+
+    pass_res = run_pipeline(
+        old_spec_source="examples/ts_demo/openapi_v1.json",
+        new_spec_source="examples/ts_demo/openapi_v2.json",
+        repo_path=working_repo,
+        apply=True,
+        client=mock_valid_patcher,
+    )
+    assert pass_res.verification_passed is True
+    assert len(pass_res.edits_applied) == 3
+    assert pass_res.targets_found == 5
+
+    # Run tsc and npm test directly on the applied repository
+    tsc_proc = subprocess.run(
+        "./node_modules/.bin/tsc --noEmit",
+        shell=True,
+        cwd=working_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert tsc_proc.returncode == 0, f"tsc failed: {tsc_proc.stderr}"
+
+    test_proc = subprocess.run(
+        "npm test",
+        shell=True,
+        cwd=working_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert test_proc.returncode == 0, f"npm test failed: {test_proc.stderr}\n{test_proc.stdout}"
+
+
+def test_same_language_context_scoping_and_prompt_dedup():
+    """Verify that prior file diffs and upstream post-patch snippets are strictly scoped
+    to files of the same language (no cross-contamination between Python backend and TS web),
+    and repeated target schema summaries are deduplicated once per endpoint in the prompt."""
+    from patchpr.patcher import generate_patches
+
+    # Endpoint with repeated target request schema summary across multiple changes
+    change1 = BreakingChange(
+        change_type=ChangeType.REQUIRED_REQUEST_FIELD_ADDED,
+        method="POST",
+        path="/v1/users",
+        field_path="metadata.user_id",
+        old_value=None,
+        new_value="required",
+        summary="Required request field 'metadata.user_id' was added [target request fields: {name: str, metadata: {user_id: str}}]",
+    )
+    change2 = BreakingChange(
+        change_type=ChangeType.REQUEST_FIELD_REMOVED,
+        method="POST",
+        path="/v1/users",
+        field_path="user_id",
+        old_value="str",
+        new_value=None,
+        summary="Request field 'user_id' was removed [target request fields: {name: str, metadata: {user_id: str}}]",
+    )
+
+    py_model = CodeTarget(
+        file_path="backend/models.py",
+        language="python",
+        symbol_name="UserModel",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="class UserModel:\n    user_id: str\n",
+        matched_changes=[change1, change2],
+        is_type_definition=True,
+    )
+
+    ts_type = CodeTarget(
+        file_path="web/types.ts",
+        language="typescript",
+        symbol_name="UserType",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="export interface UserType {\n  user_id: string;\n}\n",
+        matched_changes=[change1, change2],
+        is_type_definition=True,
+    )
+
+    py_client = CodeTarget(
+        file_path="backend/client.py",
+        language="python",
+        symbol_name="create_user",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="def create_user(uid: str):\n    return http.post('/v1/users', json={'user_id': uid})\n",
+        matched_changes=[change1, change2],
+        is_caller_reference=False,
+    )
+
+    ts_client = CodeTarget(
+        file_path="web/api.ts",
+        language="typescript",
+        symbol_name="createUser",
+        start_line=1,
+        end_line=5,
+        imports_header="",
+        snippet="export function createUser(uid: string) {\n  return fetch('/v1/users', { body: JSON.stringify({ user_id: uid }) });\n}\n",
+        matched_changes=[change1, change2],
+        is_caller_reference=False,
+    )
+
+    captured_prompts: dict[str, str] = {}
+
+    def mock_patcher(prompt: str) -> PatchBatch:
+        for f in ("backend/models.py", "web/types.ts", "backend/client.py", "web/api.ts"):
+            if f"update '{f}'" in prompt:
+                captured_prompts[f] = prompt
+
+        if "backend/models.py" in prompt:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="backend/models.py",
+                        search_block="user_id: str",
+                        replace_block="metadata: dict",
+                        rationale="Update python model",
+                    )
+                ]
+            )
+        elif "web/types.ts" in prompt:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="web/types.ts",
+                        search_block="user_id: string;",
+                        replace_block="metadata: { user_id: string };",
+                        rationale="Update typescript interface",
+                    )
+                ]
+            )
+        return PatchBatch(edits=[])
+
+    generate_patches(
+        [change1, change2],
+        [py_model, ts_type, py_client, ts_client],
+        client=mock_patcher,
+    )
+
+    # 1. Verify prompt deduplication:
+    # Under BREAKING CHANGES TO ADDRESS, the individual lines should NOT repeat [target request fields: ...]
+    # Instead, TARGET ENDPOINT SCHEMAS should contain it once.
+    py_model_prompt = captured_prompts["backend/models.py"]
+    assert "TARGET ENDPOINT SCHEMAS:" in py_model_prompt
+    assert "- POST /v1/users: [target request fields: {name: str, metadata: {user_id: str}}]" in py_model_prompt
+    # Count occurrences of the bracketed schema summary in the prompt - should be exactly 1!
+    assert py_model_prompt.count("[target request fields: {name: str, metadata: {user_id: str}}]") == 1
+
+    # 2. Verify language-scoping:
+    # backend/client.py is Python: it MUST receive backend/models.py diff and snippet, but NEVER web/types.ts
+    py_client_prompt = captured_prompts["backend/client.py"]
+    assert "+metadata: dict" in py_client_prompt
+    assert "backend/models.py" in py_client_prompt
+    assert "web/types.ts" not in py_client_prompt
+    assert "metadata: { user_id: string };" not in py_client_prompt
+
+    # web/api.ts is TypeScript: it MUST receive web/types.ts diff and snippet, but NEVER backend/models.py
+    ts_client_prompt = captured_prompts["web/api.ts"]
+    assert "+metadata: { user_id: string };" in ts_client_prompt
+    assert "web/types.ts" in ts_client_prompt
+    assert "backend/models.py" not in ts_client_prompt
+    assert "+metadata: dict" not in ts_client_prompt
+
+
+def test_scoped_monorepo_retry_passing_subproject_preserved(tmp_path: Path):
+    """Verify that in a monorepo when one subproject passes (backend/) and another fails (web/),
+    scoped retry keeps backend edits untouched and only retries web/ targets, logging per-verifier progress."""
+    import json
+    import sys
+    from patchpr.verifier import verify_in_sandbox, detect_verifiers
+    import patchpr.verifier as verifier_mod
+
+    repo = tmp_path / "monorepo"
+    repo.mkdir()
+
+    backend_dir = repo / "backend"
+    backend_dir.mkdir()
+    (backend_dir / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (backend_dir / "service.py").write_text("def run():\n    return 'old_backend'\n", encoding="utf-8")
+    (backend_dir / "test_backend.py").write_text(
+        "import service\ndef test_backend():\n    assert service.run() == 'new_backend'\n",
+        encoding="utf-8",
+    )
+
+    web_dir = repo / "web"
+    web_dir.mkdir()
+    (web_dir / "package.json").write_text(
+        json.dumps({
+            "name": "web",
+            "scripts": {"test": f"{sys.executable} test_web.py"}
+        }),
+        encoding="utf-8",
+    )
+    (web_dir / "api.js").write_text("exports.run = () => 'old_web';\n", encoding="utf-8")
+    (web_dir / "test_web.py").write_text(
+        "content = open('api.js').read()\nassert 'new_web_fixed' in content\n",
+        encoding="utf-8",
+    )
+
+    verifiers = detect_verifiers(repo)
+    v_names = [v[0] for v in verifiers]
+    assert "backend" in v_names
+    assert "web" in v_names
+
+    change = BreakingChange(
+        change_type=ChangeType.ENDPOINT_METHOD_CHANGED,
+        method="GET",
+        path="/v1/data",
+        old_value="GET",
+        new_value="POST",
+        summary="Method changed",
+    )
+
+    backend_target = CodeTarget(
+        file_path="backend/service.py",
+        language="python",
+        symbol_name="run",
+        start_line=1,
+        end_line=2,
+        imports_header="",
+        snippet="def run():\n    return 'old_backend'\n",
+        matched_changes=[change],
+    )
+    web_target = CodeTarget(
+        file_path="web/api.js",
+        language="typescript",
+        symbol_name="run",
+        start_line=1,
+        end_line=1,
+        imports_header="",
+        snippet="exports.run = () => 'old_web';\n",
+        matched_changes=[change],
+    )
+
+    initial_backend_edit = PatchEdit(
+        file_path="backend/service.py",
+        search_block="    return 'old_backend'",
+        replace_block="    return 'new_backend'",
+        rationale="Update backend to new return value",
+    )
+    initial_web_edit = PatchEdit(
+        file_path="web/api.js",
+        search_block="'old_web'",
+        replace_block="'wrong_web'",
+        rationale="Incorrect web update that fails test",
+    )
+
+    retry_calls: list[list[CodeTarget]] = []
+
+    def mock_patcher_retry(prompt: str) -> PatchBatch:
+        return PatchBatch(
+            edits=[
+                PatchEdit(
+                    file_path="web/api.js",
+                    search_block="'old_web'",
+                    replace_block="'new_web_fixed'",
+                    rationale="Corrected web update on retry",
+                )
+            ]
+        )
+
+    orig_gen = verifier_mod.generate_patches
+
+    def tracked_generate_patches(changes, targets, client=None, error_context=None):
+        retry_calls.append(list(targets))
+        return mock_patcher_retry(error_context or "").edits
+
+    try:
+        verifier_mod.generate_patches = tracked_generate_patches
+
+        res = verify_in_sandbox(
+            repo_path=repo,
+            edits=[initial_backend_edit, initial_web_edit],
+            client=mock_patcher_retry,
+            changes=[change],
+            targets=[backend_target, web_target],
+            max_retries=1,
+        )
+
+        assert res.verification_passed is True
+        # Verify that retry was ONLY called for web_target, NOT backend_target!
+        assert len(retry_calls) == 1
+        retried_targets = retry_calls[0]
+        assert len(retried_targets) == 1
+        assert retried_targets[0].file_path == "web/api.js"
+        # Passing backend target was NOT regenerated!
+        assert all(t.file_path != "backend/service.py" for t in retried_targets)
+
+        # Verify that the passing backend edit was KEPT untouched in edits_applied
+        applied_files = {e.file_path: e.replace_block for e in res.edits_applied}
+        assert applied_files["backend/service.py"] == "    return 'new_backend'"
+        assert applied_files["web/api.js"] == "'new_web_fixed'"
+    finally:
+        verifier_mod.generate_patches = orig_gen
+
+
+def test_clean_edits_strips_no_ops_and_duplicates_preserving_order():
+    """Verify _clean_edits drops no-op edits and exact duplicate edits while preserving order."""
+    from patchpr.patcher import _clean_edits, generate_patches
+
+    e1 = PatchEdit(file_path="a.py", search_block="x = 1", replace_block="x = 2", rationale="valid edit 1")
+    e_noop_identical = PatchEdit(file_path="a.py", search_block="y = 10", replace_block="y = 10", rationale="noop identical")
+    e_noop_whitespace = PatchEdit(file_path="a.py", search_block="  z = 20\n", replace_block="z = 20", rationale="noop whitespace")
+    e_noop_empty = PatchEdit(file_path="a.py", search_block="   \n", replace_block="foo = 1", rationale="noop empty search")
+    e2 = PatchEdit(file_path="b.py", search_block="bar = 1", replace_block="bar = 2", rationale="valid edit 2")
+    e_duplicate_e1 = PatchEdit(file_path="a.py", search_block="x = 1", replace_block="x = 2", rationale="exact duplicate of e1")
+    e3 = PatchEdit(file_path="a.py", search_block="w = 3", replace_block="w = 4", rationale="valid edit 3")
+
+    raw_edits = [e1, e_noop_identical, e_noop_whitespace, e_noop_empty, e2, e_duplicate_e1, e3]
+    cleaned = _clean_edits(raw_edits)
+
+    assert len(cleaned) == 3
+    assert cleaned[0] == e1
+    assert cleaned[1] == e2
+    assert cleaned[2] == e3
+
+    # Also test generate_patches filters no-op edits returned by the model
+    change = BreakingChange(
+        change_type=ChangeType.REQUEST_FIELD_RENAMED,
+        method="POST",
+        path="/v1/test",
+        old_value="old",
+        new_value="new",
+        summary="renamed",
+    )
+    target = CodeTarget(
+        file_path="a.py",
+        language="python",
+        start_line=1,
+        end_line=2,
+        imports_header="",
+        snippet="x = 1\n",
+    )
+
+    def mock_generator(prompt: str) -> PatchBatch:
+        return PatchBatch(edits=[e1, e_noop_identical, e_duplicate_e1])
+
+    result_edits = generate_patches([change], [target], client=mock_generator)
+    assert len(result_edits) == 1
+    assert result_edits[0] == e1
+
+
+def test_verifier_unapplied_edit_warning_when_tests_pass(tmp_path: Path, capsys):
+    """Verify that verifier prints explicit warning when tests pass but an unapplied edit triggers retry."""
+    from patchpr.verifier import verify_in_sandbox
+
+    repo = tmp_path / "warn_repo"
+    repo.mkdir()
+    (repo / "service.py").write_text("def run():\n    return 'initial'\n", encoding="utf-8")
+    (repo / "test_service.py").write_text("def test_always_pass():\n    assert True\n", encoding="utf-8")
+
+    change = BreakingChange(
+        change_type=ChangeType.ENDPOINT_METHOD_CHANGED,
+        method="GET",
+        path="/v1/test",
+        old_value="GET",
+        new_value="POST",
+        summary="Method changed",
+    )
+    target = CodeTarget(
+        file_path="service.py",
+        language="python",
+        symbol_name="run",
+        start_line=1,
+        end_line=2,
+        imports_header="",
+        snippet="def run():\n    return 'initial'\n",
+        matched_changes=[change],
+    )
+
+    # Initial edit with non-existent search block so it fails to apply despite test_always_pass passing
+    bad_edit = PatchEdit(
+        file_path="service.py",
+        search_block="non_existent_search_block()",
+        replace_block="return 'fixed'",
+        rationale="Initial wrong search block",
+    )
+
+    def mock_patcher(prompt: str) -> PatchBatch:
+        if "Unapplied Edit Errors" in prompt:
+            return PatchBatch(
+                edits=[
+                    PatchEdit(
+                        file_path="service.py",
+                        search_block="    return 'initial'",
+                        replace_block="    return 'fixed'",
+                        rationale="Corrected search block on retry",
+                    )
+                ]
+            )
+        return PatchBatch(edits=[bad_edit])
+
+    res = verify_in_sandbox(
+        repo_path=repo,
+        edits=[bad_edit],
+        client=mock_patcher,
+        changes=[change],
+        targets=[target],
+        max_retries=1,
+    )
+
+    assert res.verification_passed is True
+    assert len(res.edits_applied) == 1
+    assert res.edits_applied[0].replace_block == "    return 'fixed'"
+
+    captured = capsys.readouterr().out
+    assert "⚠️  Attempt 1 had 1 unapplied edit(s) despite tests; retrying affected file(s)..." in captured
+    assert "Affected file(s): service.py" in captured

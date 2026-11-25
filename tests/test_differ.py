@@ -1,6 +1,7 @@
 """Tests for OpenAPI 3.x breaking change detection."""
 
 from pathlib import Path
+import time
 import pytest
 import yaml
 
@@ -661,3 +662,612 @@ def test_moved_endpoint_response_field_renamed():
     assert renamed.new_value == "payment_id"
 
 
+def test_allof_schema_merging_and_renames():
+    """Verify allOf schema merging combines properties from multiple subschemas and refs."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "AI API", "version": "1.0"},
+        "paths": {
+            "/v1/chat": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "allOf": [
+                                        {"$ref": "#/components/schemas/BaseParams"},
+                                        {
+                                            "type": "object",
+                                            "properties": {
+                                                "prompt": {"type": "string"},
+                                                "max_tokens": {"type": "integer"},
+                                            },
+                                            "required": ["prompt"],
+                                        },
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "BaseParams": {
+                    "type": "object",
+                    "properties": {
+                        "model": {"type": "string"},
+                        "user": {"type": ["string", "null"]},
+                    },
+                    "required": ["model"],
+                }
+            }
+        },
+    }
+
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "AI API", "version": "2.0"},
+        "paths": {
+            "/v1/chat": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "allOf": [
+                                        {"$ref": "#/components/schemas/BaseParams"},
+                                        {
+                                            "type": "object",
+                                            "properties": {
+                                                "prompt": {"type": "string"},
+                                                "max_output_tokens": {"type": "integer"},
+                                            },
+                                            "required": ["prompt"],
+                                        },
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "BaseParams": {
+                    "type": "object",
+                    "properties": {
+                        "model": {"type": "string"},
+                    },
+                    "required": ["model"],
+                }
+            }
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    assert len(changes) == 2
+    renamed = next(c for c in changes if c.change_type == ChangeType.REQUEST_FIELD_RENAMED)
+    assert renamed.old_value == "max_tokens"
+    assert renamed.new_value == "max_output_tokens"
+
+    removed = next(c for c in changes if c.change_type == ChangeType.REQUEST_FIELD_REMOVED)
+    assert removed.field_path == "user"
+    assert removed.old_value == "string"
+
+
+def test_openapi_31_nullable_no_false_positive_type_changed():
+    """Verify adding/reordering nullability in OpenAPI 3.1 does not produce false-positive TYPE_CHANGED."""
+    # 1. string -> ["string", "null"] (relaxing to nullable) -> NO change
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test", "version": "1.0"},
+        "paths": {
+            "/item": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "description": {"type": ["string", "null"]},
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test", "version": "1.1"},
+        "paths": {
+            "/item": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        # name becomes nullable via type array
+                                        "name": {"type": ["string", "null"]},
+                                        # description order swapped ["null", "string"]
+                                        "description": {"type": ["null", "string"]},
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    assert diff_openapi_specs(old_spec, new_spec) == []
+
+    # 2. anyOf [{"type": "string"}, {"type": "null"}] -> NO change
+    anyof_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test", "version": "1.2"},
+        "paths": {
+            "/item": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                                        "description": {"type": "string"},
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    assert diff_openapi_specs(old_spec, anyof_spec) == []
+
+    # 3. Real type change (string -> integer) still caught!
+    type_change_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test", "version": "2.0"},
+        "paths": {
+            "/item": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": ["integer", "null"]},
+                                        "description": {"type": "string"},
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    changes = diff_openapi_specs(old_spec, type_change_spec)
+    assert len(changes) == 1
+    assert changes[0].change_type == ChangeType.REQUEST_FIELD_TYPE_CHANGED
+    assert changes[0].field_path == "name"
+    assert changes[0].old_value == "string"
+    assert changes[0].new_value == "integer"
+
+
+def test_request_field_removed_attaches_target_request_schema_with_nested_objects():
+    """Verify that removing 'user' while adding nested optional 'metadata.user_id' includes 'metadata' and 'user_id' in context."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test API", "version": "1.0"},
+        "paths": {
+            "/v1/completions": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "model": {"type": "string"},
+                                        "prompt": {"type": "string"},
+                                        "user": {"type": "string"},
+                                    },
+                                    "required": ["model", "prompt"],
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test API", "version": "2.0"},
+        "paths": {
+            "/v1/completions": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "model": {"type": "string"},
+                                        "prompt": {"type": "string"},
+                                        "metadata": {
+                                            "type": "object",
+                                            "properties": {
+                                                "user_id": {"type": "string"},
+                                            },
+                                        },
+                                    },
+                                    "required": ["model", "prompt"],
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    changes = diff_openapi_specs(old_spec, new_spec)
+    removed = next(c for c in changes if c.change_type == ChangeType.REQUEST_FIELD_REMOVED and c.field_path == "user")
+    assert "metadata" in removed.summary
+    assert "user_id" in removed.summary
+    assert "target request fields:" in removed.summary
+
+
+def test_standalone_component_schema_breaking_change():
+    """Test standalone components.schemas breaking change (LiveAudioUsage.seconds: number -> integer)."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Realtime Audio API", "version": "1.0"},
+        "components": {
+            "schemas": {
+                "LiveAudioUsage": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "number"},
+                    },
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Realtime Audio API", "version": "1.1"},
+        "components": {
+            "schemas": {
+                "LiveAudioUsage": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "integer"},
+                    },
+                }
+            }
+        },
+    }
+    changes = diff_openapi_specs(old_spec, new_spec)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.change_type == ChangeType.SCHEMA_FIELD_TYPE_CHANGED
+    assert ch.method == "SCHEMA"
+    assert ch.path == "components.schemas.LiveAudioUsage"
+    assert ch.field_path == "seconds"
+    assert ch.old_value == "number"
+    assert ch.new_value == "integer"
+
+
+def test_single_value_enum_to_const_non_breaking():
+    """Test single-value enum: ['session.usage.updated'] -> const: 'session.usage.updated' returns []."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Realtime Event API", "version": "1.0"},
+        "components": {
+            "schemas": {
+                "SessionUsageUpdatedEvent": {
+                    "type": "object",
+                    "description": "Old event description",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": ["session.usage.updated"],
+                            "description": "The event identifier",
+                        },
+                    },
+                },
+                "StandaloneType": {
+                    "enum": ["session.usage.updated"],
+                    "description": "Standalone enum type",
+                },
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Realtime Event API", "version": "1.1"},
+        "components": {
+            "schemas": {
+                "SessionUsageUpdatedEvent": {
+                    "type": "object",
+                    "description": "Updated event description",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "const": "session.usage.updated",
+                            "description": "Updated event identifier description",
+                        },
+                    },
+                },
+                "StandaloneType": {
+                    "const": "session.usage.updated",
+                    "description": "Updated standalone const type",
+                },
+            }
+        },
+    }
+    changes = diff_openapi_specs(old_spec, new_spec)
+    assert changes == []
+
+
+def test_component_schema_referenced_by_path_not_duplicated():
+    """Test a schema referenced by a REST path is NOT duplicated as a separate components.schemas change."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Audio Processing API", "version": "1.0"},
+        "paths": {
+            "/v1/audio": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AudioRequest",
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AudioRequest": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "number"},
+                    },
+                },
+                "LiveAudioUsage": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "number"},
+                    },
+                },
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Audio Processing API", "version": "1.1"},
+        "paths": {
+            "/v1/audio": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AudioRequest",
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AudioRequest": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "integer"},
+                    },
+                },
+                "LiveAudioUsage": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {"type": "integer"},
+                    },
+                },
+            }
+        },
+    }
+    changes = diff_openapi_specs(old_spec, new_spec)
+    # AudioRequest is referenced in /v1/audio POST, so its change is reported under /v1/audio
+    # LiveAudioUsage is standalone, so its change is reported under components.schemas.LiveAudioUsage
+    # There should NOT be a duplicate method="SCHEMA" change for AudioRequest!
+    assert len(changes) == 2
+
+    rest_change = next(c for c in changes if c.path == "/v1/audio")
+    assert rest_change.method == "POST"
+    assert rest_change.change_type == ChangeType.REQUEST_FIELD_TYPE_CHANGED
+    assert rest_change.field_path == "seconds"
+
+    schema_change = next(c for c in changes if c.path == "components.schemas.LiveAudioUsage")
+    assert schema_change.method == "SCHEMA"
+    assert schema_change.change_type == ChangeType.SCHEMA_FIELD_TYPE_CHANGED
+    assert schema_change.field_path == "seconds"
+
+    # Confirm AudioRequest was NOT duplicated as a SCHEMA change
+    assert not any(c.path == "components.schemas.AudioRequest" for c in changes)
+
+
+def test_performance_cyclic_graph_50_endpoints():
+    """Verify heavily cyclic specs (Customer <-> Subscription <-> Invoice) across 50 endpoints finish < 0.5s."""
+    schemas = {
+        "Customer": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "subscription": {"$ref": "#/components/schemas/Subscription"},
+            },
+        },
+        "Subscription": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "customer": {"$ref": "#/components/schemas/Customer"},
+                "invoice": {"$ref": "#/components/schemas/Invoice"},
+            },
+        },
+        "Invoice": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "customer": {"$ref": "#/components/schemas/Customer"},
+                "subscription": {"$ref": "#/components/schemas/Subscription"},
+                "total": {"type": "number"},
+            },
+        },
+        "Plan": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+            },
+        },
+    }
+
+    schemas_v2 = {
+        **schemas,
+        "Invoice": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "customer": {"$ref": "#/components/schemas/Customer"},
+                "subscription": {"$ref": "#/components/schemas/Subscription"},
+                "total": {"type": "string"},
+            },
+        },
+    }
+
+    paths = {}
+    for i in range(50):
+        paths[f"/v1/subscriptions/{i}"] = {
+            "get": {
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/Customer"}
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/Subscription"}
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/Invoice"}
+                            }
+                        }
+                    }
+                },
+            },
+        }
+
+    old_spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "Heavily Cyclic Stripe-like API", "version": "1.0"},
+        "paths": paths,
+        "components": {"schemas": schemas},
+    }
+    new_spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "Heavily Cyclic Stripe-like API", "version": "2.0"},
+        "paths": paths,
+        "components": {"schemas": schemas_v2},
+    }
+
+    t0 = time.perf_counter()
+    changes = diff_openapi_specs(old_spec, new_spec)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"Expected diff to finish in < 0.5s, took {elapsed:.4f}s"
+    assert len(changes) == 150
+
+    # Verify changes caught on endpoint 0
+    get_change = next(c for c in changes if c.path == "/v1/subscriptions/0" and c.method == "GET")
+    assert get_change.change_type == ChangeType.RESPONSE_FIELD_TYPE_CHANGED
+    assert get_change.field_path == "subscription.invoice.total"
+    assert get_change.old_value == "number"
+    assert get_change.new_value == "string"
+
+    post_req_change = next(
+        c
+        for c in changes
+        if c.path == "/v1/subscriptions/0"
+        and c.method == "POST"
+        and c.change_type == ChangeType.REQUEST_FIELD_TYPE_CHANGED
+    )
+    assert post_req_change.field_path == "invoice.total"
+    assert post_req_change.old_value == "number"
+    assert post_req_change.new_value == "string"
+
+    post_resp_change = next(
+        c
+        for c in changes
+        if c.path == "/v1/subscriptions/0"
+        and c.method == "POST"
+        and c.change_type == ChangeType.RESPONSE_FIELD_TYPE_CHANGED
+    )
+    assert post_resp_change.field_path == "total"
+    assert post_resp_change.old_value == "number"
+    assert post_resp_change.new_value == "string"
+
+
+def test_request_field_removed_attaches_target_request_schema_with_refs():
+    """Verify that removing a field from a $ref-based requestBody attaches target request property summary."""
+    old_spec = load_spec("examples/ts_demo/openapi_v1.json")
+    new_spec = load_spec("examples/ts_demo/openapi_v2.json")
+    changes = diff_openapi_specs(old_spec, new_spec)
+
+    user_removed = next(c for c in changes if c.field_path == "user")
+    assert user_removed.change_type == ChangeType.REQUEST_FIELD_REMOVED
+    assert "target request fields:" in user_removed.summary
+    assert "metadata: {user_id: string}" in user_removed.summary
+    assert "max_output_tokens: integer" in user_removed.summary

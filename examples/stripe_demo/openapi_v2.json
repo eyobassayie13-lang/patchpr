@@ -1,0 +1,659 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Stripe API",
+    "version": "2024-09-30.acacia",
+    "description": "The Stripe REST API with breaking updates."
+  },
+  "servers": [
+    {
+      "url": "https://api.stripe.com"
+    }
+  ],
+  "paths": {
+    "/v1/payment_intents": {
+      "post": {
+        "operationId": "createPaymentIntent",
+        "summary": "Create a PaymentIntent",
+        "description": "Creates a PaymentIntent object for driving payments.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["amount", "currency"],
+                "properties": {
+                  "amount": { "type": "integer", "description": "Amount in cents" },
+                  "currency": { "type": "string", "description": "Three-letter ISO currency code" },
+                  "payment_method": { "type": "string", "description": "PaymentMethod identifier" },
+                  "customer": { "type": "string", "description": "ID of Customer" },
+                  "description": { "type": "string" },
+                  "return_url": { "type": "string", "description": "Optional URL to redirect after authentication" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "PaymentIntent created successfully",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentIntent" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listPaymentIntents",
+        "summary": "List all PaymentIntents",
+        "responses": {
+          "200": {
+            "description": "List of PaymentIntents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/PaymentIntent" }
+                    },
+                    "has_more": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payment_intents/{intent}": {
+      "get": {
+        "operationId": "retrievePaymentIntent",
+        "summary": "Retrieve a PaymentIntent",
+        "responses": {
+          "200": {
+            "description": "Retrieved PaymentIntent",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentIntent" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "updatePaymentIntent",
+        "summary": "Update a PaymentIntent",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "amount": { "type": "integer" },
+                  "currency": { "type": "string" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated PaymentIntent",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentIntent" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payment_intents/{intent}/confirm": {
+      "post": {
+        "operationId": "confirmPaymentIntent",
+        "summary": "Confirm a PaymentIntent",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "payment_method": { "type": "string" },
+                  "receipt_email": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed PaymentIntent",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentIntent" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/customers": {
+      "post": {
+        "operationId": "createCustomer",
+        "summary": "Create a Customer",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": { "type": "string" },
+                  "name": { "type": "string" },
+                  "payment_method": { "type": "string" },
+                  "description": { "type": "string" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Customer created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Customer" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listCustomers",
+        "summary": "List customers",
+        "responses": {
+          "200": {
+            "description": "List of customers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/Customer" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/customers/{customer}": {
+      "get": {
+        "operationId": "retrieveCustomer",
+        "summary": "Retrieve a customer",
+        "responses": {
+          "200": {
+            "description": "Retrieved customer",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Customer" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/subscriptions": {
+      "post": {
+        "operationId": "createSubscription",
+        "summary": "Create a subscription",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["customer", "items"],
+                "properties": {
+                  "customer": { "type": "string" },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["price"],
+                      "properties": {
+                        "price": { "type": "string" },
+                        "quantity": { "type": "integer" }
+                      }
+                    }
+                  },
+                  "trial_period_days": {
+                    "type": "integer",
+                    "description": "Number of days in trial period"
+                  },
+                  "description": { "type": "string" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created subscription",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Subscription" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listSubscriptions",
+        "summary": "List subscriptions",
+        "responses": {
+          "200": {
+            "description": "List of subscriptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/Subscription" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/subscriptions/{subscription_exposed_id}": {
+      "get": {
+        "operationId": "retrieveSubscription",
+        "summary": "Retrieve a subscription",
+        "responses": {
+          "200": {
+            "description": "Retrieved subscription",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Subscription" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/invoices": {
+      "post": {
+        "operationId": "createInvoice",
+        "summary": "Create an invoice",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["customer"],
+                "properties": {
+                  "customer": { "type": "string" },
+                  "subscription": { "type": "string" },
+                  "auto_advance": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created invoice",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Invoice" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/invoices/{invoice}": {
+      "get": {
+        "operationId": "retrieveInvoice",
+        "summary": "Retrieve an invoice",
+        "responses": {
+          "200": {
+            "description": "Retrieved invoice",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Invoice" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/charges": {
+      "post": {
+        "operationId": "createCharge",
+        "summary": "Create a charge",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["amount", "currency"],
+                "properties": {
+                  "amount": { "type": "integer" },
+                  "currency": { "type": "string" },
+                  "payment_method": { "type": "string" },
+                  "customer": { "type": "string" },
+                  "description": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Charge created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Charge" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/charges/{charge}": {
+      "get": {
+        "operationId": "retrieveCharge",
+        "summary": "Retrieve a charge",
+        "responses": {
+          "200": {
+            "description": "Retrieved charge",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Charge" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/refunds": {
+      "post": {
+        "operationId": "createRefund",
+        "summary": "Create a refund",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "charge": { "type": "string" },
+                  "amount": { "type": "integer" },
+                  "reason": { "type": "string", "enum": ["duplicate", "fraudulent", "requested_by_customer"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refund created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Refund" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Customer": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "customer" },
+          "name": { "type": "string", "nullable": true },
+          "email": { "type": "string", "nullable": true },
+          "currency": { "type": "string", "nullable": true },
+          "preferred_locales": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Preferred languages for communication"
+          },
+          "subscriptions": {
+            "type": "object",
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/Subscription" }
+              }
+            }
+          },
+          "invoices": {
+            "type": "object",
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/Invoice" }
+              }
+            }
+          },
+          "discount": { "$ref": "#/components/schemas/Discount" },
+          "default_source": { "type": "string", "nullable": true }
+        }
+      },
+      "Subscription": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "subscription" },
+          "customer": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Customer" }
+            ]
+          },
+          "latest_invoice": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Invoice" }
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SubscriptionItem" }
+          },
+          "status": {
+            "type": "string",
+            "enum": ["active", "trialing", "canceled", "incomplete", "past_due"]
+          },
+          "trial_end": { "type": "integer", "nullable": true }
+        }
+      },
+      "SubscriptionItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "subscription": { "type": "string" },
+          "price": { "$ref": "#/components/schemas/Price" },
+          "quantity": { "type": "integer" }
+        }
+      },
+      "Price": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "unit_amount": { "type": "integer" },
+          "currency": { "type": "string" },
+          "product": { "type": "string" },
+          "recurring": {
+            "type": "object",
+            "properties": {
+              "interval": { "type": "string", "enum": ["day", "week", "month", "year"] }
+            }
+          }
+        }
+      },
+      "Invoice": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "invoice" },
+          "customer": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Customer" }
+            ]
+          },
+          "subscription": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Subscription" }
+            ]
+          },
+          "payment_intent": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/PaymentIntent" }
+            ]
+          },
+          "charge": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Charge" }
+            ]
+          },
+          "amount_due": { "type": "integer" },
+          "total": { "type": "string" },
+          "currency": { "type": "string" },
+          "status": { "type": "string", "enum": ["draft", "open", "paid", "uncollectible", "void"] }
+        }
+      },
+      "PaymentIntent": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "payment_intent" },
+          "amount": { "type": "integer" },
+          "currency": { "type": "string" },
+          "customer": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Customer" }
+            ]
+          },
+          "invoice": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Invoice" }
+            ]
+          },
+          "latest_charge": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Charge" }
+            ]
+          },
+          "payment_method": { "$ref": "#/components/schemas/PaymentMethod" },
+          "status": {
+            "type": "string",
+            "enum": ["requires_payment_method", "requires_confirmation", "requires_action", "processing", "succeeded", "canceled"]
+          }
+        }
+      },
+      "Charge": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "charge" },
+          "amount": { "type": "integer" },
+          "currency": { "type": "string" },
+          "customer": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Customer" }
+            ]
+          },
+          "invoice": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/Invoice" }
+            ]
+          },
+          "payment_intent": {
+            "anyOf": [
+              { "type": "string" },
+              { "$ref": "#/components/schemas/PaymentIntent" }
+            ]
+          },
+          "status": { "type": "string" }
+        }
+      },
+      "PaymentMethod": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string" },
+          "card": {
+            "type": "object",
+            "properties": {
+              "brand": { "type": "string" },
+              "last4": { "type": "string" },
+              "exp_month": { "type": "integer" },
+              "exp_year": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "Discount": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "coupon": { "$ref": "#/components/schemas/Coupon" },
+          "customer": { "type": "string" },
+          "subscription": { "type": "string" }
+        }
+      },
+      "Coupon": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "percent_off": { "type": "number", "nullable": true },
+          "amount_off": { "type": "integer", "nullable": true },
+          "currency": { "type": "string", "nullable": true }
+        }
+      },
+      "Refund": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "amount": { "type": "integer" },
+          "charge": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      }
+    }
+  }
+}

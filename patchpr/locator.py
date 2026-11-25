@@ -272,6 +272,7 @@ def _make_target(
     source_bytes: bytes,
     matched_changes: list[BreakingChange],
     is_caller_reference: bool = False,
+    is_type_definition: bool = False,
 ) -> CodeTarget:
     """Create a CodeTarget model with 1-indexed line spans and source snippet."""
     start_line = enclosing_node.start_point.row + 1
@@ -291,6 +292,7 @@ def _make_target(
         snippet=snippet,
         matched_changes=list(dict.fromkeys(matched_changes)),
         is_caller_reference=is_caller_reference,
+        is_type_definition=is_type_definition,
     )
 
 
@@ -319,7 +321,20 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             field_to_changes[ch.field_path].append(ch)
             if "." in ch.field_path:
                 field_to_changes[ch.field_path.split(".")[-1]].append(ch)
-        if ch.old_value and ch.change_type == ChangeType.REQUEST_FIELD_RENAMED:
+            if "[" in ch.field_path:
+                top_field = ch.field_path.split("[")[0]
+                if top_field:
+                    field_to_changes[top_field].append(ch)
+        if ch.path.startswith("components.schemas."):
+            schema_name = ch.path[len("components.schemas."):]
+            field_to_changes[schema_name].append(ch)
+        if ch.old_value and ch.change_type in (
+            ChangeType.REQUEST_FIELD_RENAMED,
+            ChangeType.RESPONSE_FIELD_RENAMED,
+            ChangeType.RESPONSE_FIELD_REMOVED,
+            ChangeType.REQUEST_FIELD_REMOVED,
+            ChangeType.SCHEMA_FIELD_REMOVED,
+        ):
             field_to_changes[ch.old_value].append(ch)
             if "." in ch.old_value:
                 field_to_changes[ch.old_value.split(".")[-1]].append(ch)
@@ -407,6 +422,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                                 source_bytes,
                                 matched_model_changes,
                                 is_caller_reference=False,
+                                is_type_definition=True,
                             )
                         )
             else:  # typescript
@@ -452,8 +468,75 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                                 source_bytes,
                                 matched_model_changes,
                                 is_caller_reference=False,
+                                is_type_definition=True,
                             )
                         )
+
+        # Include referenced sibling types/interfaces in the same file
+        sibling_defs: dict[str, tuple[Any, Any]] = {}
+        for n in _walk_tree(tree.root_node):
+            if lang == "python":
+                if n.type == "class_definition":
+                    name_n = n.child_by_field_name("name")
+                    if name_n:
+                        s_name = name_n.text.decode("utf-8", errors="replace")
+                        enc = n.parent if (n.parent and n.parent.type == "decorated_definition") else n
+                        sibling_defs[s_name] = (n, enc)
+            else:
+                if n.type in ("interface_declaration", "type_alias_declaration", "class_declaration"):
+                    name_n = n.child_by_field_name("name")
+                    if name_n:
+                        s_name = name_n.text.decode("utf-8", errors="replace")
+                        enc = n.parent if (n.parent and n.parent.type == "export_statement") else n
+                        sibling_defs[s_name] = (n, enc)
+
+        sibling_refs: dict[str, set[str]] = defaultdict(set)
+        for s_name, (decl_n, _) in sibling_defs.items():
+            for ref_n in _walk_tree(decl_n):
+                if (lang == "python" and ref_n.type == "identifier") or (
+                    lang != "python" and ref_n.type in ("identifier", "type_identifier")
+                ):
+                    ident = ref_n.text.decode("utf-8", errors="replace")
+                    if ident in sibling_defs and ident != s_name:
+                        sibling_refs[s_name].add(ident)
+
+        matched_syms = [
+            t.symbol_name
+            for t in targets
+            if t.file_path == rel_path and t.is_type_definition and t.symbol_name in sibling_defs
+        ]
+        queue = list(matched_syms)
+        referenced_syms: set[str] = set()
+        while queue:
+            curr = queue.pop(0)
+            for r in sibling_refs.get(curr, ()):
+                if r not in referenced_syms:
+                    referenced_syms.add(r)
+                    queue.append(r)
+
+        existing_syms = {t.symbol_name for t in targets if t.file_path == rel_path}
+        for ref_sym in referenced_syms:
+            if ref_sym not in existing_syms and ref_sym in sibling_defs:
+                decl_node, enc_node = sibling_defs[ref_sym]
+                parent_changes = [
+                    c
+                    for t in targets
+                    if t.file_path == rel_path and t.is_type_definition
+                    for c in t.matched_changes
+                ]
+                targets.append(
+                    _make_target(
+                        rel_path,
+                        lang,
+                        enc_node,
+                        ref_sym,
+                        imports_header,
+                        source_bytes,
+                        parent_changes or changes,
+                        is_caller_reference=False,
+                        is_type_definition=True,
+                    )
+                )
 
     # Pass 2: Caller & Test Reference Tracing (transitive fixed-point search)
     symbol_to_changes: dict[str, list[BreakingChange]] = defaultdict(list)
@@ -527,6 +610,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             merged_changes = list(dict.fromkeys(existing.matched_changes + t.matched_changes))
             # Direct site takes precedence over caller reference
             is_caller = existing.is_caller_reference and t.is_caller_reference
+            is_type = existing.is_type_definition or t.is_type_definition
             sym = existing.symbol_name or t.symbol_name
             target_map[key] = CodeTarget(
                 file_path=existing.file_path,
@@ -538,6 +622,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                 snippet=existing.snippet,
                 matched_changes=merged_changes,
                 is_caller_reference=is_caller,
+                is_type_definition=is_type,
             )
 
     return sorted(target_map.values(), key=lambda x: (x.file_path, x.start_line, x.end_line))

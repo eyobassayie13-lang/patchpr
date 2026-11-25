@@ -10,7 +10,7 @@ from patchpr.models import (
     PatchBatch,
     PatchEdit,
 )
-from patchpr.patcher import apply_edits_safely, generate_patches
+from patchpr.patcher import apply_edits_safely, filter_changes, generate_patches
 from patchpr.verifier import verify_in_sandbox
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "PatchEdit",
     "apply_edits_safely",
     "diff_openapi_specs",
+    "filter_changes",
     "generate_patches",
     "load_spec",
     "locate_affected_targets",

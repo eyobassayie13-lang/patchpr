@@ -18,6 +18,9 @@ class ChangeType(str, Enum):
     RESPONSE_FIELD_REMOVED = "RESPONSE_FIELD_REMOVED"
     RESPONSE_FIELD_RENAMED = "RESPONSE_FIELD_RENAMED"
     RESPONSE_FIELD_TYPE_CHANGED = "RESPONSE_FIELD_TYPE_CHANGED"
+    SCHEMA_FIELD_REMOVED = "SCHEMA_FIELD_REMOVED"
+    SCHEMA_FIELD_TYPE_CHANGED = "SCHEMA_FIELD_TYPE_CHANGED"
+    SCHEMA_REQUIRED_FIELD_ADDED = "SCHEMA_REQUIRED_FIELD_ADDED"
 
 
 class BreakingChange(BaseModel):
@@ -46,6 +49,7 @@ class CodeTarget(BaseModel):
     snippet: str
     matched_changes: list[BreakingChange] = Field(default_factory=list)
     is_caller_reference: bool = False
+    is_type_definition: bool = False
 
 
 class PatchEdit(BaseModel):

@@ -79,3 +79,30 @@ class MigrationResult(BaseModel):
     verification_output: str = ""
     unified_diff: str = ""
 
+
+class GitHubRunStatus(str, Enum):
+    """Execution status for GitHub PR automation runs."""
+
+    NO_CHANGES = "NO_CHANGES"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+    VERIFIED_DRY_RUN = "VERIFIED_DRY_RUN"
+    VERIFIED_PUSH_FAILED = "VERIFIED_PUSH_FAILED"
+    PUSHED_PR_FAILED = "PUSHED_PR_FAILED"
+    PR_CREATED = "PR_CREATED"
+
+
+class GitHubMigrationResult(BaseModel):
+    """Result of full GitHub automation run: clone -> migrate -> verify -> push -> PR."""
+
+    repo_slug: str
+    base_branch: str
+    base_commit_sha: Optional[str] = None
+    migration_branch: Optional[str] = None
+    status: GitHubRunStatus
+    pr_url: Optional[str] = None
+    pr_number: Optional[int] = None
+    error_stage: Optional[str] = None
+    error_message: Optional[str] = None
+    migration_result: Optional[MigrationResult] = None
+
+

@@ -1,13 +1,20 @@
 """CLI entry point for PatchPR self-maintaining API engine."""
 
 import argparse
-from pathlib import Path
 import sys
 from typing import Optional
 
+from dotenv import find_dotenv, load_dotenv
+
+from patchpr.integrations.github.client import redact_secret, resolve_github_token
+from patchpr.integrations.github.runner import run_github_pr_migration
+from patchpr.models import GitHubMigrationResult, GitHubRunStatus
 from patchpr.pipeline import run_pipeline
 
+GREEN = "\033[92m"
 RED = "\033[91m"
+YELLOW = "\033[93m"
+CYAN = "\033[96m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -15,14 +22,15 @@ __all__ = ["run_pipeline", "build_parser", "main"]
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Builds CLI argument parser."""
+    """Builds CLI argument parser supporting both local and GitHub workflows."""
     parser = argparse.ArgumentParser(
         prog="patchpr",
         description="Self-maintaining API engine: OpenAPI diff, AST call-site locator, and verified patching.",
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    run_parser = subparsers.add_parser("run", help="Run full OpenAPI migration pipeline")
+    # Local migration engine run subcommand
+    run_parser = subparsers.add_parser("run", help="Run local OpenAPI migration pipeline")
     for p in (parser, run_parser):
         p.add_argument("--old", required=False, help="Path or YAML/JSON string for baseline OpenAPI spec")
         p.add_argument("--new", required=False, help="Path or YAML/JSON string for updated OpenAPI spec")
@@ -30,7 +38,31 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--test-cmd", default=None, help="Custom test/typecheck verification command")
         p.add_argument("--apply", action="store_true", help="Apply verified patches to repo (default: dry-run sandbox only)")
 
+    # GitHub PR Automator subcommand (Milestone 2B)
+    gh_parser = subparsers.add_parser("github-pr", help="Automate GitHub clone, verified migration, push, and PR creation")
+    gh_parser.add_argument("--old", required=True, help="Path or URL to baseline OpenAPI spec")
+    gh_parser.add_argument("--new", required=True, help="Path or URL to updated OpenAPI spec")
+    gh_parser.add_argument("--repo", required=True, help="GitHub repository slug (owner/repo)")
+    gh_parser.add_argument("--branch", default=None, help="Target base branch (default: remote default branch)")
+    gh_parser.add_argument("--test-cmd", default=None, help="Custom test/typecheck verification command")
+    gh_parser.add_argument("--dry-run", action="store_true", help="Clone, migrate, and verify without pushing or creating PR")
+    gh_parser.add_argument("--allow-dep-install", action="store_true", help="Allow running npm install if node_modules missing (ADR-002 opt-in)")
+
     return parser
+
+
+def _resolve_github_token() -> Optional[str]:
+    """Resolves GitHub token from GITHUB_TOKEN or exchanges GitHub App credentials."""
+    cwd_dotenv = find_dotenv(usecwd=True)
+    if cwd_dotenv:
+        load_dotenv(cwd_dotenv)
+    else:
+        load_dotenv()
+
+    token, source = resolve_github_token(allow_missing=True)
+    if source == "github_app":
+        print("🔑 Authenticated via GitHub App installation", flush=True)
+    return token
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -38,6 +70,58 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "github-pr":
+        try:
+            token = _resolve_github_token()
+        except Exception as exc:
+            result = GitHubMigrationResult(
+                repo_slug=args.repo,
+                base_branch=args.branch or "HEAD",
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                error_stage="auth",
+                error_message=redact_secret(str(exc)),
+            )
+        else:
+            result = run_github_pr_migration(
+                old_spec_source=args.old,
+                new_spec_source=args.new,
+                repo_slug=args.repo,
+                token=token,
+                base_branch=args.branch,
+                test_cmd=args.test_cmd,
+                dry_run=args.dry_run,
+                allow_dependency_install=args.allow_dep_install,
+            )
+
+        status_color = GREEN if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else RED
+
+        print(f"\n{BOLD}{'=' * 60}{RESET}")
+        print(f"{BOLD}             PATCHPR GITHUB PR REPORT{RESET}")
+        print(f"{BOLD}{'=' * 60}{RESET}")
+        print(f"Repository:        {result.repo_slug}")
+        print(f"Base Branch:       {result.base_branch}")
+        print(f"Base Commit SHA:   {result.base_commit_sha or 'N/A'}")
+        print(f"Migration Branch:  {result.migration_branch or 'N/A'}")
+        print(f"Run Status:        {status_color}{BOLD}{result.status.value}{RESET}")
+
+        if result.pr_url:
+            print(f"Pull Request:      {GREEN}{result.pr_url} (#{result.pr_number}){RESET}")
+
+        if result.error_stage:
+            print(f"Failure Stage:     {RED}{result.error_stage}{RESET}")
+        if result.error_message:
+            print(f"Error Message:     {RED}{result.error_message}{RESET}")
+
+        if result.migration_result:
+            v_passed = result.migration_result.verification_passed
+            v_color = GREEN if v_passed else RED
+            print(f"Sandbox Verified:  {v_color}{'YES' if v_passed else 'NO'}{RESET}")
+            print(f"Edits Applied:     {len(result.migration_result.edits_applied)}")
+        print(f"{BOLD}{'=' * 60}{RESET}")
+
+        return 0 if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else 1
+
+    # Default / 'run' command
     if not args.old or not args.new or not args.repo:
         parser.print_help()
         return 2

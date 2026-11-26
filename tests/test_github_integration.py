@@ -1,0 +1,829 @@
+"""Offline integration and security tests for GitHub PR Automator (Milestone 2B)."""
+
+import base64
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+import httpx
+import jwt
+import pytest
+
+from patchpr.integrations.github.client import (
+    GitHubAppAuth,
+    GitHubClient,
+    redact_secret,
+)
+from patchpr.integrations.github.clone import clone_workspace
+from patchpr.integrations.github.runner import run_github_pr_migration
+from patchpr.models import GitHubMigrationResult, GitHubRunStatus, PatchEdit
+from patchpr.verifier import _build_sandbox_env, verify_in_sandbox
+
+OLD_SPEC = """
+openapi: 3.0.3
+info:
+  title: Test API
+  version: 1.0.0
+paths:
+  /v1/users:
+    get:
+      responses:
+        '200':
+          description: OK
+"""
+
+NEW_SPEC = """
+openapi: 3.0.3
+info:
+  title: Test API
+  version: 2.0.0
+paths:
+  /v2/users:
+    get:
+      responses:
+        '200':
+          description: OK
+"""
+
+
+def generate_rsa_key_pem() -> tuple[bytes, bytes]:
+    """Generates an ephemeral RSA private key and public key in PEM format."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_pem = key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return priv_pem, pub_pem
+
+
+def create_test_git_repo(tmp_path: Path, test_passes: bool = True) -> tuple[Path, Path, str]:
+    """Creates a local bare git repo and seeds it with an initial commit.
+
+    Returns:
+        (bare_repo_path, seed_worktree_path, seed_head_sha)
+    """
+    bare_path = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_path)], check=True, capture_output=True)
+
+    seed_path = tmp_path / "seed"
+    seed_path.mkdir()
+    subprocess.run(["git", "init", str(seed_path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_path), "config", "user.name", "Seeder"], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "config", "user.email", "seed@example.com"], check=True)
+
+    client_file = seed_path / "client.py"
+    client_file.write_text(
+        'import requests\n\ndef get_users():\n    return requests.get("https://api.example.com/v1/users")\n',
+        encoding="utf-8",
+    )
+
+    test_file = seed_path / "test_client.py"
+    if test_passes:
+        test_file.write_text(
+            'from client import get_users\n\ndef test_users():\n    assert callable(get_users)\n',
+            encoding="utf-8",
+        )
+    else:
+        test_file.write_text(
+            'from client import get_users\n\ndef test_users():\n    assert False, "Verification deliberately failed"\n',
+            encoding="utf-8",
+        )
+
+    subprocess.run(["git", "-C", str(seed_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "commit", "-m", "Initial commit"], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "branch", "-M", "master"], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "remote", "add", "origin", str(bare_path)], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "push", "-u", "origin", "master"], check=True, capture_output=True)
+
+    res = subprocess.run(["git", "-C", str(seed_path), "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+    seed_head_sha = res.stdout.strip()
+
+    return bare_path, seed_path, seed_head_sha
+
+
+def test_github_app_jwt_generation_and_token_exchange():
+    """Verifies RS256 JWT claims (iss, iat, exp) and installation token exchange."""
+    priv_pem, pub_pem = generate_rsa_key_pem()
+    app_id = 98765
+    installation_id = 123456
+
+    auth = GitHubAppAuth(app_id=app_id, private_key_pem=priv_pem)
+    jwt_token = auth.create_jwt(expiration_seconds=300)
+
+    # Decode without verification to inspect claims
+    payload = jwt.decode(jwt_token, options={"verify_signature": False})
+    assert payload["iss"] == "98765"
+    assert payload["exp"] - payload["iat"] == 360  # 300s + 60s iat drift margin
+
+    # Verify signature with the public key
+    decoded_verified = jwt.decode(jwt_token, pub_pem, algorithms=["RS256"])
+    assert decoded_verified["iss"] == "98765"
+
+    # Mock token exchange HTTP request
+    mock_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        mock_requests.append(request)
+        if request.url.path == f"/app/installations/{installation_id}/access_tokens":
+            assert request.headers["Authorization"].startswith("Bearer ey")
+            assert request.headers["Accept"] == "application/vnd.github+json"
+            assert request.headers["X-GitHub-Api-Version"] == "2022-11-28"
+            return httpx.Response(
+                201,
+                json={"token": "ghs_mocked_installation_token_xyz", "expires_at": "2026-11-26T02:00:00Z"},
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    token = auth.get_installation_access_token(installation_id=installation_id, client=mock_client)
+    assert token == "ghs_mocked_installation_token_xyz"
+    assert len(mock_requests) == 1
+
+
+def test_end_to_end_verified_pr_creation(tmp_path: Path):
+    """Verifies clone, base SHA recording, run_pipeline() verification, branch push
+
+    to bare repo (asserting base branch untouched and migration branch pushed!),
+    .git/config contains NO token, and exact PR creation payload.
+    """
+    bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=True)
+
+    pr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/sample-repo/pulls":
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            if request.method == "POST":
+                payload = json.loads(request.content.decode("utf-8"))
+                pr_calls.append(payload)
+                return httpx.Response(
+                    201,
+                    json={"number": 42, "html_url": "https://github.com/acme/sample-repo/pull/42"},
+                )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    mock_client = GitHubClient(
+        token="ghs_super_secret_token_12345",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return requests.get("https://api.example.com/v1/users")',
+            replace_block='    return requests.get("https://api.example.com/v2/users")',
+        )
+    ]
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        result = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/sample-repo",
+            token="ghs_super_secret_token_12345",
+            base_branch="master",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client,
+        )
+
+    # 1. Assert overall result status and data
+    assert result.status == GitHubRunStatus.PR_CREATED
+    assert result.pr_url == "https://github.com/acme/sample-repo/pull/42"
+    assert result.pr_number == 42
+    assert result.base_commit_sha == seed_head_sha
+    assert result.migration_branch is not None
+    assert result.migration_branch.startswith("patchpr/api-migration-")
+
+    # 2. Inspect the bare repository: master must be UNTOUCHED, migration branch pushed
+    master_sha = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", "master"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert master_sha == seed_head_sha
+
+    mig_sha = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", result.migration_branch],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert mig_sha != seed_head_sha
+
+    # 3. Assert PR creation payload details
+    assert len(pr_calls) == 1
+    pr_payload = pr_calls[0]
+    assert pr_payload["head"] == result.migration_branch
+    assert pr_payload["base"] == "master"
+    assert "Detected Breaking Changes" in pr_payload["body"]
+    assert "client.py" in pr_payload["body"]
+    assert "Passed ✅" in pr_payload["body"]
+    assert "ghs_super_secret_token_12345" not in pr_payload["body"]
+
+
+def test_failed_verification_prevents_push_and_pr(tmp_path: Path):
+    """Asserts status is NEEDS_REVIEW, zero branches pushed, and zero PR API calls
+
+    when verification fails in the sandbox.
+    """
+    bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=False)
+
+    pr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/failing-repo/pulls":
+            if request.method == "POST":
+                pr_calls.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(201, json={"number": 1, "html_url": "url"})
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    mock_client = GitHubClient(
+        token="ghs_secret_tok",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return requests.get("https://api.example.com/v1/users")',
+            replace_block='    return requests.get("https://api.example.com/v2/users")',
+        )
+    ]
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        result = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/failing-repo",
+            token="ghs_secret_tok",
+            base_branch="master",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client,
+        )
+
+    # 1. Status is NEEDS_REVIEW
+    assert result.status == GitHubRunStatus.NEEDS_REVIEW
+    assert result.error_stage == "verification"
+    assert result.pr_url is None
+
+    # 2. Assert zero migration branches were pushed to bare repo
+    branches_proc = subprocess.run(
+        ["git", "-C", str(bare_path), "branch", "--list", "patchpr/*"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert branches_proc.stdout.strip() == ""
+
+    # 3. Assert zero PR API calls were made
+    assert len(pr_calls) == 0
+
+
+def test_push_failure_and_pr_failure_are_distinct_states(tmp_path: Path):
+    """Tests VERIFIED_PUSH_FAILED and PUSHED_PR_FAILED independently per ADR-003."""
+    bare_path, _, _ = create_test_git_repo(tmp_path, test_passes=True)
+
+    # Case 1: VERIFIED_PUSH_FAILED (push fails, e.g. pre-receive rejection)
+    hooks_dir = bare_path / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    pre_receive = hooks_dir / "pre-receive"
+    pre_receive.write_text("#!/bin/sh\necho 'Pre-receive hook rejected push' >&2\nexit 1\n", encoding="utf-8")
+    pre_receive.chmod(0o755)
+
+    pr_calls: list[dict] = []
+
+    def handler_push_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/repo/pulls" and request.method == "POST":
+            pr_calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"number": 1, "html_url": "url"})
+        return httpx.Response(200, json=[])
+
+    mock_client = GitHubClient(
+        token="ghs_token",
+        client=httpx.Client(transport=httpx.MockTransport(handler_push_fail)),
+    )
+
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return requests.get("https://api.example.com/v1/users")',
+            replace_block='    return requests.get("https://api.example.com/v2/users")',
+        )
+    ]
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        result_push_fail = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/repo",
+            token="ghs_token",
+            base_branch="master",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client,
+        )
+
+    assert result_push_fail.status == GitHubRunStatus.VERIFIED_PUSH_FAILED
+    assert result_push_fail.error_stage == "push"
+    assert len(pr_calls) == 0  # Zero PR calls made!
+
+    # Clean up pre-receive hook so push succeeds for Case 2
+    pre_receive.unlink()
+
+    # Case 2: PUSHED_PR_FAILED (push succeeds, but PR creation API returns 422 Unprocessable)
+    def handler_pr_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/repo/pulls":
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            if request.method == "POST":
+                return httpx.Response(422, json={"message": "Validation Failed", "errors": ["No commits between master and branch"]})
+        return httpx.Response(404)
+
+    mock_client_pr_fail = GitHubClient(
+        token="ghs_token",
+        client=httpx.Client(transport=httpx.MockTransport(handler_pr_fail)),
+    )
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        result_pr_fail = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/repo",
+            token="ghs_token",
+            base_branch="master",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client_pr_fail,
+        )
+
+    assert result_pr_fail.status == GitHubRunStatus.PUSHED_PR_FAILED
+    assert result_pr_fail.error_stage == "pull_request"
+    assert result_pr_fail.migration_branch is not None
+
+    # Assert branch was pushed to bare repo despite PR API error
+    pushed_branch = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", result_pr_fail.migration_branch],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert pushed_branch.returncode == 0
+
+
+def test_token_redaction_and_verifier_env_isolation(tmp_path: Path):
+    """Asserts GitHub token never appears in error messages, logs, .git/config,
+
+    or verifier subprocess os.environ.
+    """
+    secret_token = "ghs_my_ultra_secret_github_token_9999"
+
+    # 1. Test redact_secret helper directly
+    err_text = f"git push failed for https://github.com/org/repo with AUTHORIZATION: basic {base64.b64encode(b'x-access-token:' + secret_token.encode()).decode()} and token {secret_token}"
+    redacted = redact_secret(err_text, [secret_token])
+    assert secret_token not in redacted
+    assert "basic" in redacted
+    assert "[REDACTED]" in redacted
+
+    # 2. Test clone_workspace leaves NO token in .git/config
+    bare_path, _, _ = create_test_git_repo(tmp_path)
+    temp_dir, _, _ = clone_workspace(
+        repo_slug="acme/repo",
+        token=secret_token,
+        clone_url_override=str(bare_path),
+    )
+    with temp_dir:
+        git_config_content = (Path(temp_dir.name) / "repo" / ".git" / "config").read_text(encoding="utf-8")
+        assert secret_token not in git_config_content
+
+    # 3. Test verifier environment isolation: GITHUB_TOKEN stripped from sandbox
+    isolated_env = _build_sandbox_env(working_dir=tmp_path, base_env={"GITHUB_TOKEN": secret_token, "PATH": "/usr/bin"})
+    assert "GITHUB_TOKEN" not in isolated_env
+    assert "PATH" in isolated_env
+
+
+def test_github_pr_cli_parsing_and_dispatch(monkeypatch: pytest.MonkeyPatch):
+    """Verifies CLI correctly parses github-pr flags and invokes run_github_pr_migration."""
+    from patchpr.cli import main
+    from patchpr.models import GitHubMigrationResult, GitHubRunStatus
+
+    called_kwargs = {}
+
+    def mock_runner(**kwargs):
+        called_kwargs.update(kwargs)
+        return GitHubMigrationResult(
+            repo_slug=kwargs["repo_slug"],
+            base_branch=kwargs.get("base_branch") or "master",
+            status=GitHubRunStatus.VERIFIED_DRY_RUN,
+        )
+
+    monkeypatch.setattr("patchpr.cli.run_github_pr_migration", mock_runner)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_mock_token_123")
+
+    exit_code = main([
+        "github-pr",
+        "--old", "openapi.yaml",
+        "--new", "openapi_v2.yaml",
+        "--repo", "myorg/myrepo",
+        "--branch", "develop",
+        "--test-cmd", "pytest",
+        "--dry-run",
+        "--allow-dep-install",
+    ])
+
+    assert exit_code == 0
+    assert called_kwargs["repo_slug"] == "myorg/myrepo"
+    assert called_kwargs["token"] == "ghp_mock_token_123"
+    assert called_kwargs["base_branch"] == "develop"
+    assert called_kwargs["test_cmd"] == "pytest"
+    assert called_kwargs["dry_run"] is True
+    assert called_kwargs["allow_dependency_install"] is True
+
+
+def test_dotenv_loading_and_tilde_key_path_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Verifies load_dotenv() runs before reading GITHUB_APP_* vars and expands ~ in key path."""
+    from patchpr.cli import _resolve_github_token
+    from patchpr.integrations.github.client import resolve_github_token
+
+    priv_pem, _ = generate_rsa_key_pem()
+    fake_home = tmp_path / "home"
+    key_dir = fake_home / ".secrets"
+    key_dir.mkdir(parents=True)
+    key_file = key_dir / "patchpr-app.pem"
+    key_file.write_bytes(priv_pem)
+
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    (work_dir / ".env").write_text(
+        "GITHUB_APP_ID=554433\n"
+        "GITHUB_APP_INSTALLATION_ID=998877\n"
+        "GITHUB_APP_PRIVATE_KEY_PATH=~/.secrets/patchpr-app.pem\n",
+        encoding="utf-8",
+    )
+
+    for var in (
+        "GITHUB_TOKEN",
+        "GITHUB_APP_ID",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "PYTHON_DOTENV_DISABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.chdir(work_dir)
+
+    seen: dict[str, object] = {}
+
+    def fake_exchange(self, installation_id, client=None):
+        seen["app_id"] = self.app_id
+        seen["private_key_pem"] = self.private_key_pem
+        seen["installation_id"] = installation_id
+        return "ghs_minted_from_dotenv_token"
+
+    monkeypatch.setattr(GitHubAppAuth, "get_installation_access_token", fake_exchange)
+
+    try:
+        token, source = resolve_github_token()
+        assert token == "ghs_minted_from_dotenv_token"
+        assert source == "github_app"
+        assert seen["app_id"] == "554433"
+        assert seen["installation_id"] == "998877"
+        assert seen["private_key_pem"] == priv_pem
+
+        # Also verify CLI helper resolves via .env and ~ expansion and prints progress line
+        for var in (
+            "GITHUB_TOKEN",
+            "GITHUB_APP_ID",
+            "GITHUB_APP_INSTALLATION_ID",
+            "GITHUB_APP_PRIVATE_KEY",
+            "GITHUB_APP_PRIVATE_KEY_PATH",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        cli_token = _resolve_github_token()
+        assert cli_token == "ghs_minted_from_dotenv_token"
+        assert "🔑 Authenticated via GitHub App installation" in capsys.readouterr().out
+    finally:
+        import os
+
+        for var in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
+            os.environ.pop(var, None)
+
+
+def test_dry_run_mints_installation_token_before_cloning_and_skips_push_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Verifies dry_run=True still mints GitHub App token before cloning while skipping push/PR."""
+    bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=True)
+    priv_pem, _ = generate_rsa_key_pem()
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / "app.pem").write_bytes(priv_pem)
+
+    for var in ("GITHUB_TOKEN", "GITHUB_APP_PRIVATE_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("GITHUB_APP_ID", "112233")
+    monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "445566")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "~/app.pem")
+
+    minted_token = "ghs_ephemeral_private_clone_token_123"
+    monkeypatch.setattr(
+        GitHubAppAuth,
+        "get_installation_access_token",
+        lambda self, installation_id, client=None: minted_token,
+    )
+
+    clone_tokens: list[str | None] = []
+    real_clone = clone_workspace
+
+    def spy_clone_workspace(**kwargs):
+        clone_tokens.append(kwargs.get("token"))
+        return real_clone(**kwargs)
+
+    monkeypatch.setattr("patchpr.integrations.github.runner.clone_workspace", spy_clone_workspace)
+
+    def fail_if_pushed(*args, **kwargs):
+        raise AssertionError("prepare_and_push_migration_branch must not run during dry_run=True")
+
+    def fail_if_pr_created(*args, **kwargs):
+        raise AssertionError("create_or_find_pull_request must not run during dry_run=True")
+
+    monkeypatch.setattr("patchpr.integrations.github.runner.prepare_and_push_migration_branch", fail_if_pushed)
+    monkeypatch.setattr("patchpr.integrations.github.runner.create_or_find_pull_request", fail_if_pr_created)
+
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return requests.get("https://api.example.com/v1/users")',
+            replace_block='    return requests.get("https://api.example.com/v2/users")',
+        )
+    ]
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        result = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/private-repo",
+            token=None,
+            base_branch="master",
+            test_cmd=f"{sys.executable} -m pytest",
+            dry_run=True,
+            clone_url_override=str(bare_path),
+        )
+
+    assert result.status == GitHubRunStatus.VERIFIED_DRY_RUN
+    assert result.base_commit_sha == seed_head_sha
+    assert result.migration_branch is None
+    assert result.pr_url is None
+    assert clone_tokens == [minted_token]
+
+    out = capsys.readouterr().out
+    assert "🔑 Authenticated via GitHub App installation" in out
+    assert minted_token not in out
+
+
+def test_runner_fails_fast_when_github_app_credentials_missing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verifies run_github_pr_migration fails fast with a clear message if GITHUB_APP_* vars are missing."""
+    for var in (
+        "GITHUB_TOKEN",
+        "GITHUB_APP_ID",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    def fail_if_cloned(**kwargs):
+        raise AssertionError("clone_workspace should not be called when credentials are missing")
+
+    monkeypatch.setattr("patchpr.integrations.github.runner.clone_workspace", fail_if_cloned)
+
+    result = run_github_pr_migration(
+        old_spec_source=OLD_SPEC,
+        new_spec_source=NEW_SPEC,
+        repo_slug="acme/private-repo",
+        token=None,
+        dry_run=True,
+    )
+
+    assert result.status == GitHubRunStatus.NEEDS_REVIEW
+    assert result.error_stage == "auth"
+    assert result.error_message is not None
+    assert "GITHUB_APP_ID" in result.error_message
+
+
+def test_git_auth_header_non_interactive_and_full_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verifies GIT_TERMINAL_PROMPT=0, scoped github.com extraheader, and raw+base64 redaction."""
+    from patchpr.integrations.github.branches import prepare_and_push_migration_branch
+
+    secret_token = "ghs_private_clone_secret_987654"
+    expected_b64 = base64.b64encode(f"x-access-token:{secret_token}".encode("utf-8")).decode("ascii")
+    expected_header = f"http.https://github.com/.extraheader=AUTHORIZATION: basic {expected_b64}"
+
+    # 1. Verify clone_workspace passes GIT_TERMINAL_PROMPT=0 and exact extraheader, and redacts both forms
+    captured_clone: dict[str, object] = {}
+
+    def fake_clone_run(cmd, env=None, **kwargs):
+        captured_clone["cmd"] = cmd
+        captured_clone["env"] = env
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=128,
+            stdout="",
+            stderr=(
+                f"fatal: Authentication failed with -c {expected_header} "
+                f"and raw token {secret_token}"
+            ),
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr("patchpr.integrations.github.clone.subprocess.run", fake_clone_run)
+        with pytest.raises(RuntimeError) as clone_exc_info:
+            clone_workspace(repo_slug="acme/private-repo", token=secret_token)
+
+    clone_cmd = captured_clone["cmd"]
+    clone_env = captured_clone["env"]
+    assert isinstance(clone_cmd, list)
+    assert isinstance(clone_env, dict)
+    assert clone_env.get("GIT_TERMINAL_PROMPT") == "0"
+    idx = clone_cmd.index("-c")
+    assert clone_cmd[idx + 1] == expected_header
+
+    clone_err = str(clone_exc_info.value)
+    assert secret_token not in clone_err
+    assert expected_b64 not in clone_err
+    assert "[REDACTED]" in clone_err
+
+    # 2. Verify prepare_and_push_migration_branch also sets GIT_TERMINAL_PROMPT=0, scoped header, and redacts
+    bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=True)
+    ws_dir = tmp_path / "ws"
+    subprocess.run(["git", "clone", str(bare_path), str(ws_dir)], check=True, capture_output=True)
+
+    edit = PatchEdit(
+        file_path="client.py",
+        search_block='    return requests.get("https://api.example.com/v1/users")',
+        replace_block='    return requests.get("https://api.example.com/v2/users")',
+    )
+
+    real_run = subprocess.run
+    captured_push: dict[str, object] = {}
+
+    def spy_push_run(cmd, env=None, **kwargs):
+        if "push" in cmd:
+            captured_push["cmd"] = cmd
+            captured_push["env"] = env
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout="",
+                stderr=f"error: failed push with {expected_header} and {secret_token}",
+            )
+        return real_run(cmd, env=env, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr("patchpr.integrations.github.branches.subprocess.run", spy_push_run)
+        with pytest.raises(RuntimeError) as push_exc_info:
+            prepare_and_push_migration_branch(
+                workspace_path=ws_dir,
+                base_commit_sha=seed_head_sha,
+                edits=[edit],
+                repo_slug="acme/private-repo",
+                token=secret_token,
+            )
+
+    push_cmd = captured_push["cmd"]
+    push_env = captured_push["env"]
+    assert isinstance(push_cmd, list)
+    assert isinstance(push_env, dict)
+    assert push_env.get("GIT_TERMINAL_PROMPT") == "0"
+    p_idx = push_cmd.index("-c")
+    assert push_cmd[p_idx + 1] == expected_header
+
+    push_err = str(push_exc_info.value)
+    assert secret_token not in push_err
+    assert expected_b64 not in push_err
+    assert "[REDACTED]" in push_err
+
+
+def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Verifies CLI github-pr --dry-run loads .env, expands ~, and fails fast on missing key file."""
+    from patchpr.cli import main
+
+    priv_pem, _ = generate_rsa_key_pem()
+    fake_home = tmp_path / "home"
+    (fake_home / ".keys").mkdir(parents=True)
+    (fake_home / ".keys" / "app.pem").write_bytes(priv_pem)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / ".env").write_text(
+        "GITHUB_APP_ID=778899\n"
+        "GITHUB_APP_INSTALLATION_ID=334455\n"
+        "GITHUB_APP_PRIVATE_KEY_PATH=~/.keys/app.pem\n",
+        encoding="utf-8",
+    )
+
+    for var in (
+        "GITHUB_TOKEN",
+        "GITHUB_APP_ID",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "PYTHON_DOTENV_DISABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.chdir(work_dir)
+
+    minted_token = "ghs_cli_dotenv_token_555"
+    monkeypatch.setattr(
+        GitHubAppAuth,
+        "get_installation_access_token",
+        lambda self, installation_id, client=None: minted_token,
+    )
+
+    called_kwargs: dict[str, object] = {}
+
+    def mock_runner(**kwargs):
+        called_kwargs.update(kwargs)
+        return GitHubMigrationResult(
+            repo_slug=kwargs["repo_slug"],
+            base_branch=kwargs.get("base_branch") or "main",
+            status=GitHubRunStatus.VERIFIED_DRY_RUN,
+        )
+
+    monkeypatch.setattr("patchpr.cli.run_github_pr_migration", mock_runner)
+
+    try:
+        exit_code = main([
+            "github-pr",
+            "--old", "old.yaml",
+            "--new", "new.yaml",
+            "--repo", "acme/private-repo",
+            "--dry-run",
+        ])
+
+        assert exit_code == 0
+        assert called_kwargs["token"] == minted_token
+        assert called_kwargs["dry_run"] is True
+        out = capsys.readouterr().out
+        assert "🔑 Authenticated via GitHub App installation" in out
+        assert minted_token not in out
+
+        # Missing expanded key path fails fast cleanly without traceback
+        monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "~/.keys/nonexistent.pem")
+        err_exit = main([
+            "github-pr",
+            "--old", "old.yaml",
+            "--new", "new.yaml",
+            "--repo", "acme/private-repo",
+            "--dry-run",
+        ])
+        assert err_exit == 1
+        err_out = capsys.readouterr().out
+        assert "NEEDS_REVIEW" in err_out
+        assert str(fake_home / ".keys" / "nonexistent.pem") in err_out
+    finally:
+        import os
+
+        for var in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
+            os.environ.pop(var, None)
+
+
+

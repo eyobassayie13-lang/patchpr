@@ -1,0 +1,209 @@
+"""Orchestration runner for GitHub PR Automator (Milestone 2B)."""
+
+from pathlib import Path
+from typing import Any, Optional
+
+from patchpr.differ import diff_openapi_specs, load_spec
+from patchpr.integrations.github.branches import prepare_and_push_migration_branch
+from patchpr.integrations.github.client import (
+    GitHubClient,
+    redact_secret,
+    resolve_github_token,
+    secrets_for_redaction,
+)
+from patchpr.integrations.github.clone import clone_workspace
+from patchpr.integrations.github.pull_requests import create_or_find_pull_request
+from patchpr.models import GitHubMigrationResult, GitHubRunStatus
+from patchpr.pipeline import run_pipeline
+
+
+def run_github_pr_migration(
+    old_spec_source: str,
+    new_spec_source: str,
+    repo_slug: str,
+    token: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    test_cmd: Optional[str] = None,
+    dry_run: bool = False,
+    allow_dependency_install: bool = False,
+    clone_url_override: Optional[str] = None,
+    client: Optional[GitHubClient] = None,
+    patcher_client: Any = None,
+    branch_name_override: Optional[str] = None,
+) -> GitHubMigrationResult:
+    """Executes the full GitHub PR Automator lifecycle:
+
+    1. Fetch & diff specs (if 0 changes, returns NO_CHANGES without cloning).
+    2. Clone repository into a disposable workspace.
+    3. Run PatchPR engine via programmatic pipeline (run_pipeline).
+    4. Enforce strict verification gate (NEEDS_REVIEW if failed).
+    5. Push migration branch (VERIFIED_PUSH_FAILED on push error).
+    6. Open pull request (PUSHED_PR_FAILED on PR API error).
+    7. Return PR_CREATED.
+    """
+    resolved_token = token
+    if not resolved_token and client is not None and client.token:
+        resolved_token = client.token
+
+    if not resolved_token:
+        try:
+            resolved_token, auth_source = resolve_github_token(allow_missing=False)
+            if auth_source == "github_app":
+                print("🔑 Authenticated via GitHub App installation", flush=True)
+        except Exception as exc:
+            err_msg = redact_secret(str(exc))
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=base_branch or "HEAD",
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                error_stage="auth",
+                error_message=err_msg,
+            )
+
+    secrets_to_redact = secrets_for_redaction(resolved_token)
+    gh_client = client or GitHubClient(token=resolved_token)
+    try:
+        # Step 1: Fetch & diff specs
+        old_spec_text = gh_client.fetch_spec(old_spec_source)
+        new_spec_text = gh_client.fetch_spec(new_spec_source)
+        old_spec = load_spec(old_spec_text)
+        new_spec = load_spec(new_spec_text)
+        changes = diff_openapi_specs(old_spec, new_spec)
+    except Exception as exc:
+        err_msg = redact_secret(str(exc), secrets_to_redact)
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="spec_diff",
+            error_message=err_msg,
+        )
+
+    if not changes:
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NO_CHANGES,
+        )
+
+    # Step 2: Clone repository into disposable workspace
+    try:
+        temp_dir, resolved_base_branch, base_commit_sha = clone_workspace(
+            repo_slug=repo_slug,
+            base_branch=base_branch,
+            token=resolved_token,
+            clone_url_override=clone_url_override,
+            allow_dependency_install=allow_dependency_install,
+        )
+    except Exception as exc:
+        err_msg = redact_secret(str(exc), secrets_to_redact)
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="clone",
+            error_message=err_msg,
+        )
+
+    with temp_dir:
+        repo_path = Path(temp_dir.name) / "repo"
+
+        # Step 3: Run programmatic migration pipeline in workspace
+        try:
+            migration_res = run_pipeline(
+                old_spec_source=old_spec_text,
+                new_spec_source=new_spec_text,
+                repo_path=repo_path,
+                test_cmd=test_cmd,
+                apply=False,
+                client=patcher_client,
+            )
+        except Exception as exc:
+            err_msg = redact_secret(str(exc), secrets_to_redact)
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                error_stage="migration",
+                error_message=err_msg,
+            )
+
+        # Step 4: Strict safety gate (ADR-002 & ADR-003)
+        if not migration_res.verification_passed or not migration_res.edits_applied:
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                migration_result=migration_res,
+                error_stage="verification",
+                error_message="Verification failed or no edits were applied.",
+            )
+
+        # Step 5: Dry-run check
+        if dry_run:
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.VERIFIED_DRY_RUN,
+                migration_result=migration_res,
+            )
+
+        # Step 6: Commit and push migration branch
+        try:
+            migration_branch = prepare_and_push_migration_branch(
+                workspace_path=repo_path,
+                base_commit_sha=base_commit_sha,
+                edits=migration_res.edits_applied,
+                repo_slug=repo_slug,
+                token=resolved_token,
+                branch_name_override=branch_name_override,
+            )
+        except Exception as exc:
+            err_msg = redact_secret(str(exc), secrets_to_redact)
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.VERIFIED_PUSH_FAILED,
+                migration_result=migration_res,
+                error_stage="push",
+                error_message=err_msg,
+            )
+
+        # Step 7: Create pull request on GitHub
+        try:
+            pr_number, pr_url = create_or_find_pull_request(
+                client=gh_client,
+                repo_slug=repo_slug,
+                migration_branch=migration_branch,
+                base_branch=resolved_base_branch,
+                changes=migration_res.changes,
+                edits=migration_res.edits_applied,
+                test_cmd=test_cmd,
+            )
+        except Exception as exc:
+            err_msg = redact_secret(str(exc), secrets_to_redact)
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                migration_branch=migration_branch,
+                status=GitHubRunStatus.PUSHED_PR_FAILED,
+                migration_result=migration_res,
+                error_stage="pull_request",
+                error_message=err_msg,
+            )
+
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=resolved_base_branch,
+            base_commit_sha=base_commit_sha,
+            migration_branch=migration_branch,
+            status=GitHubRunStatus.PR_CREATED,
+            pr_url=pr_url,
+            pr_number=pr_number,
+            migration_result=migration_res,
+        )

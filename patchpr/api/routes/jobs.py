@@ -1,0 +1,136 @@
+"""Job inspection and manual enqueue endpoints for PatchPR (Milestone 2C-2)."""
+
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field, field_validator
+
+from patchpr.api.routes import resolve_job_manager
+from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
+from patchpr.storage.repositories import sanitize_details, sanitize_text
+
+router = APIRouter(prefix="/jobs", tags=["jobs"])
+
+
+class CreateJobRequest(BaseModel):
+    """Request payload for explicitly enqueueing a migration job."""
+
+    repo_slug: str
+    old_spec_source: str
+    new_spec_source: str
+    base_branch: Optional[str] = None
+    commit_sha: Optional[str] = None
+    delivery_id: Optional[str] = None
+
+    @field_validator("repo_slug", "old_spec_source", "new_spec_source")
+    @classmethod
+    def _require_non_blank(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("Field must be a non-empty string")
+        return value.strip()
+
+    @field_validator("delivery_id")
+    @classmethod
+    def _validate_optional_delivery_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            raise ValueError("delivery_id cannot be blank when provided")
+        return value.strip() if value is not None else None
+
+
+class JobListResponse(BaseModel):
+    """Response envelope for listing migration jobs."""
+
+    jobs: list[MigrationJob] = Field(default_factory=list)
+    count: int
+
+
+class JobDetailResponse(BaseModel):
+    """Detailed migration job view including append-only events and PR metadata."""
+
+    job: MigrationJob
+    events: list[JobEvent] = Field(default_factory=list)
+    pull_request: Optional[PullRequestRecord] = None
+
+
+def _sanitize_job(job: MigrationJob) -> MigrationJob:
+    return job.model_copy(
+        update={
+            "old_spec_source": sanitize_text(job.old_spec_source) or "",
+            "new_spec_source": sanitize_text(job.new_spec_source) or "",
+            "error_message": sanitize_text(job.error_message),
+        }
+    )
+
+
+def _sanitize_event(event: JobEvent) -> JobEvent:
+    return event.model_copy(update={"details": sanitize_details(event.details)})
+
+
+def _sanitize_pr(pr: Optional[PullRequestRecord]) -> Optional[PullRequestRecord]:
+    if pr is None:
+        return None
+    return pr.model_copy(
+        update={
+            "branch_name": sanitize_text(pr.branch_name) or "",
+            "github_pr_url": sanitize_text(pr.github_pr_url) or "",
+        }
+    )
+
+
+@router.get("", response_model=JobListResponse)
+def list_jobs(
+    request: Request,
+    status_filter: Optional[JobStatus] = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> JobListResponse:
+    """Lists recent migration jobs, optionally filtered by status and limit."""
+    manager = resolve_job_manager(request)
+    jobs = [_sanitize_job(j) for j in manager.list_jobs(status=status_filter, limit=limit)]
+    return JobListResponse(jobs=jobs, count=len(jobs))
+
+
+@router.get("/{job_id}", response_model=JobDetailResponse)
+def get_job_detail(request: Request, job_id: str) -> JobDetailResponse:
+    """Returns a migration job, its append-only events, and any pull request record."""
+    manager = resolve_job_manager(request)
+    job = manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Migration job '{job_id}' not found",
+        )
+    events = [_sanitize_event(e) for e in manager.get_job_events(job_id)]
+    pr = _sanitize_pr(manager.get_pull_request(job_id))
+    return JobDetailResponse(job=_sanitize_job(job), events=events, pull_request=pr)
+
+
+@router.post("", response_model=MigrationJob, status_code=status.HTTP_202_ACCEPTED)
+def create_job(
+    request: Request,
+    body: CreateJobRequest,
+    response: Response,
+) -> MigrationJob:
+    """Explicitly enqueues a migration job without executing it in the HTTP request."""
+    manager = resolve_job_manager(request)
+    try:
+        job, is_duplicate = manager.enqueue_job(
+            repo_slug=body.repo_slug,
+            old_spec_source=body.old_spec_source,
+            new_spec_source=body.new_spec_source,
+            base_branch=body.base_branch,
+            commit_sha=body.commit_sha,
+            delivery_id=body.delivery_id,
+            event_type="manual",
+            payload_summary={"source": "api", "repo_slug": body.repo_slug},
+            outcome="accepted",
+            record_delivery=body.delivery_id is not None,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_text(str(exc)) or "Invalid job payload",
+        ) from exc
+
+    if is_duplicate:
+        response.status_code = status.HTTP_200_OK
+    return _sanitize_job(job)

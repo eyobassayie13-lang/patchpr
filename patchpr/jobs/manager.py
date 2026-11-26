@@ -1,0 +1,180 @@
+"""Job lifecycle manager enforcing ADR-004 state transitions and audit history."""
+
+from typing import Any, Optional
+
+from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
+from patchpr.storage.database import Database
+from patchpr.storage.repositories import JobRepository, resolve_repository
+
+
+class JobManager:
+    """Manages job creation, lookup, and explicit ADR-004 state transitions."""
+
+    def __init__(self, repository: JobRepository | Database) -> None:
+        self.repository = resolve_repository(repository)
+
+    def enqueue_job(
+        self,
+        repo_slug: str,
+        old_spec_source: str,
+        new_spec_source: str,
+        base_branch: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        delivery_id: Optional[str] = None,
+        event_type: str = "push",
+        payload_summary: str | dict[str, Any] = "",
+        outcome: str = "accepted",
+        record_delivery: bool = True,
+    ) -> tuple[MigrationJob, bool]:
+        """Creates and enqueues a job with optional webhook delivery deduplication."""
+        return self.repository.enqueue_job(
+            repo_slug=repo_slug,
+            old_spec_source=old_spec_source,
+            new_spec_source=new_spec_source,
+            base_branch=base_branch,
+            commit_sha=commit_sha,
+            delivery_id=delivery_id,
+            event_type=event_type,
+            payload_summary=payload_summary,
+            outcome=outcome,
+            record_delivery=record_delivery,
+        )
+
+    def get_job(self, job_id: str) -> Optional[MigrationJob]:
+        """Fetches a migration job by UUID."""
+        return self.repository.get_job(job_id)
+
+    def get_job_by_delivery_id(self, delivery_id: str) -> Optional[MigrationJob]:
+        """Fetches a migration job by webhook delivery ID."""
+        return self.repository.get_job_by_delivery_id(delivery_id)
+
+    def list_jobs(
+        self, status: Optional[JobStatus] = None, limit: int = 100
+    ) -> list[MigrationJob]:
+        """Lists migration jobs, optionally filtered by status."""
+        return self.repository.list_jobs(status=status, limit=limit)
+
+    def get_job_events(self, job_id: str) -> list[JobEvent]:
+        """Returns chronological append-only job events."""
+        return self.repository.list_job_events(job_id)
+
+    def get_pull_request(self, job_id: str) -> Optional[PullRequestRecord]:
+        """Returns the persisted pull request record for a job, if any."""
+        return self.repository.get_pull_request_by_job_id(job_id)
+
+    def mark_verified(
+        self,
+        job_id: str,
+        commit_sha: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> MigrationJob:
+        """Transitions a running job to verified and appends an audit event."""
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=JobStatus.VERIFIED,
+            allowed_from={JobStatus.RUNNING},
+            event_type="job_verified",
+            event_details=details,
+            commit_sha=commit_sha,
+            expected_claimed_by=expected_claimed_by,
+        )
+
+    def mark_pr_created(
+        self,
+        job_id: str,
+        pr_url: str,
+        pr_number: Optional[int],
+        branch_name: str,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> MigrationJob:
+        """Records pull request metadata and transitions a verified job to pr_created."""
+        if not pr_url or not pr_url.strip():
+            raise ValueError("pr_url must be a non-empty string")
+        if not branch_name or not branch_name.strip():
+            raise ValueError("branch_name must be a non-empty string")
+
+        merged_details = dict(details or {})
+        merged_details.update(
+            {
+                "github_pr_url": pr_url,
+                "pr_number": pr_number,
+                "branch_name": branch_name,
+            }
+        )
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=JobStatus.PR_CREATED,
+            allowed_from={JobStatus.VERIFIED},
+            event_type="pr_created",
+            event_details=merged_details,
+            pull_request={
+                "branch_name": branch_name,
+                "github_pr_url": pr_url,
+                "pr_number": pr_number,
+                "status": "open",
+            },
+            expected_claimed_by=expected_claimed_by,
+        )
+
+    def mark_needs_review(
+        self,
+        job_id: str,
+        reason: str,
+        stage: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> MigrationJob:
+        """Transitions a job to needs_review without creating a PR."""
+        merged_details = dict(details or {})
+        merged_details["reason"] = reason
+        if stage:
+            merged_details["stage"] = stage
+
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=JobStatus.NEEDS_REVIEW,
+            allowed_from={JobStatus.RUNNING, JobStatus.VERIFIED},
+            event_type="job_needs_review",
+            event_details=merged_details,
+            error_stage=stage,
+            error_message=reason,
+            commit_sha=commit_sha,
+            expected_claimed_by=expected_claimed_by,
+        )
+
+    def mark_failed(
+        self,
+        job_id: str,
+        stage: str,
+        error_message: str,
+        commit_sha: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> MigrationJob:
+        """Transitions a job to failed while preserving prior append-only events."""
+        merged_details = dict(details or {})
+        merged_details.update(
+            {
+                "error_stage": stage,
+                "error_message": error_message,
+            }
+        )
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=JobStatus.FAILED,
+            allowed_from={
+                JobStatus.PENDING,
+                JobStatus.QUEUED,
+                JobStatus.RUNNING,
+                JobStatus.VERIFIED,
+            },
+            event_type="job_failed",
+            event_details=merged_details,
+            error_stage=stage,
+            error_message=error_message,
+            commit_sha=commit_sha,
+            expected_claimed_by=expected_claimed_by,
+        )

@@ -1,7 +1,8 @@
 """Data models for OpenAPI breaking change detection and AST locator."""
 
+from datetime import datetime
 from enum import Enum
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -104,5 +105,58 @@ class GitHubMigrationResult(BaseModel):
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
     migration_result: Optional[MigrationResult] = None
+
+
+class JobStatus(str, Enum):
+    """Persistent migration job lifecycle states (ADR-004)."""
+
+    PENDING = "pending"
+    QUEUED = "queued"
+    RUNNING = "running"
+    VERIFIED = "verified"
+    PR_CREATED = "pr_created"
+    NEEDS_REVIEW = "needs_review"
+    FAILED = "failed"
+
+
+class MigrationJob(BaseModel):
+    """Persistent migration job record tracked across webhook, queue, and worker."""
+
+    id: str
+    delivery_id: Optional[str] = None
+    repo_slug: str
+    base_branch: Optional[str] = None
+    old_spec_source: str
+    new_spec_source: str
+    commit_sha: Optional[str] = None
+    status: JobStatus = JobStatus.PENDING
+    error_stage: Optional[str] = None
+    error_message: Optional[str] = None
+    claimed_by: Optional[str] = None
+    lease_expires_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class JobEvent(BaseModel):
+    """Append-only audit event recording a migration job state transition."""
+
+    id: str
+    job_id: str
+    event_type: str
+    details: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class PullRequestRecord(BaseModel):
+    """Pull request metadata linked to a verified migration job."""
+
+    id: str
+    job_id: str
+    branch_name: str
+    github_pr_url: str
+    pr_number: Optional[int] = None
+    status: str = "open"
+    created_at: datetime
 
 

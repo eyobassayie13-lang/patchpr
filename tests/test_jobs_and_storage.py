@@ -856,3 +856,46 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             MigrationWorker(queue=queue, poll_interval=-0.5)
     finally:
         db.close()
+
+
+def test_worker_cli_loads_dotenv_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Worker CLI calls load_dotenv() so .env credentials load automatically without manual export."""
+    import os
+
+    db_file = tmp_path / "dotenv_worker.db"
+    (tmp_path / ".env").write_text(
+        f"DATABASE_URL=sqlite:///{db_file}\n"
+        "GROQ_API_KEY=gsk_worker_dotenv_test_key_123\n"
+        "GITHUB_APP_ID=654321\n"
+        "GITHUB_APP_INSTALLATION_ID=987654\n"
+        "GITHUB_APP_PRIVATE_KEY_PATH=~/.secrets/worker-app.pem\n",
+        encoding="utf-8",
+    )
+
+    dotenv_keys = (
+        "DATABASE_URL",
+        "PATCHPR_DB_PATH",
+        "GROQ_API_KEY",
+        "GITHUB_APP_ID",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "PYTHON_DOTENV_DISABLED",
+    )
+    for var in dotenv_keys:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        assert worker_main(["--once", "--poll-interval", "0.1"]) == 0
+        assert db_file.is_file()
+        assert os.environ.get("DATABASE_URL") == f"sqlite:///{db_file}"
+        assert os.environ.get("GROQ_API_KEY") == "gsk_worker_dotenv_test_key_123"
+        assert os.environ.get("GITHUB_APP_ID") == "654321"
+        assert os.environ.get("GITHUB_APP_INSTALLATION_ID") == "987654"
+        assert os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH") == "~/.secrets/worker-app.pem"
+    finally:
+        for var in dotenv_keys:
+            os.environ.pop(var, None)

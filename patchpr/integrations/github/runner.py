@@ -61,7 +61,47 @@ def run_github_pr_migration(
             )
 
     secrets_to_redact = secrets_for_redaction(resolved_token)
+    owns_client = client is None
+    if client is not None and not getattr(client, "token", None) and resolved_token:
+        client.token = resolved_token
     gh_client = client or GitHubClient(token=resolved_token)
+    try:
+        return _execute_github_pr_migration(
+            gh_client=gh_client,
+            old_spec_source=old_spec_source,
+            new_spec_source=new_spec_source,
+            repo_slug=repo_slug,
+            resolved_token=resolved_token,
+            secrets_to_redact=secrets_to_redact,
+            base_branch=base_branch,
+            test_cmd=test_cmd,
+            dry_run=dry_run,
+            allow_dependency_install=allow_dependency_install,
+            clone_url_override=clone_url_override,
+            patcher_client=patcher_client,
+            branch_name_override=branch_name_override,
+        )
+    finally:
+        if owns_client:
+            gh_client.close()
+
+
+def _execute_github_pr_migration(
+    gh_client: GitHubClient,
+    old_spec_source: str,
+    new_spec_source: str,
+    repo_slug: str,
+    resolved_token: Optional[str],
+    secrets_to_redact: list[Optional[str]],
+    base_branch: Optional[str],
+    test_cmd: Optional[str],
+    dry_run: bool,
+    allow_dependency_install: bool,
+    clone_url_override: Optional[str],
+    patcher_client: Any,
+    branch_name_override: Optional[str],
+) -> GitHubMigrationResult:
+    """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
         # Step 1: Fetch & diff specs
         old_spec_text = gh_client.fetch_spec(old_spec_source)

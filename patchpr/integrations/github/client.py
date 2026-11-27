@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Optional
+from urllib.parse import ParseResult, unquote, urlparse
 
 from dotenv import find_dotenv, load_dotenv
 import httpx
@@ -217,11 +218,61 @@ class GitHubClient:
     def __exit__(self, *args: Any) -> None:
         self.close()
 
+    @staticmethod
+    def _parse_raw_github_url(parsed: ParseResult) -> Optional[tuple[str, str, str, str]]:
+        """Extracts (owner, repo, ref, path) from raw.githubusercontent.com URLs."""
+        if (
+            parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() != "raw.githubusercontent.com"
+            or parsed.username
+            or parsed.password
+        ):
+            return None
+        parts = parsed.path.lstrip("/").split("/", 3)
+        if (
+            len(parts) != 4
+            or not all(parts)
+            or parts[0] in (".", "..")
+            or parts[1] in (".", "..")
+        ):
+            return None
+        return parts[0], parts[1], unquote(parts[2]), parts[3]
+
     def fetch_spec(self, source: str) -> str:
         """Fetches OpenAPI spec from HTTP(S) URL, reads from local file, or returns raw content."""
-        if source.startswith(("http://", "https://")):
+        stripped = source.strip()
+        if stripped.lower().startswith(("http://", "https://")):
+            parsed = urlparse(stripped)
+            host = (parsed.hostname or "").lower()
+            api_host = (urlparse(self.api_base).hostname or "").lower()
             try:
-                resp = self._client.get(source)
+                raw_match = self._parse_raw_github_url(parsed) if self.token else None
+                if raw_match is not None:
+                    owner, repo, ref, file_path = raw_match
+                    api_url = f"{self.api_base}/repos/{owner}/{repo}/contents/{file_path}"
+                    headers = {"Accept": "application/vnd.github.raw+json"}
+                    if "Authorization" not in self._client.headers:
+                        headers["Authorization"] = f"Bearer {self.token}"
+                    resp = self._client.get(api_url, params={"ref": ref}, headers=headers)
+                elif (
+                    host
+                    and host in {api_host, "api.github.com"}
+                    and not parsed.username
+                    and not parsed.password
+                ):
+                    headers = {}
+                    if parsed.path.startswith("/repos/") and "/contents/" in parsed.path:
+                        headers["Accept"] = "application/vnd.github.raw+json"
+                    if self.token and "Authorization" not in self._client.headers:
+                        headers["Authorization"] = f"Bearer {self.token}"
+                    resp = self._client.get(stripped, headers=headers or None)
+                else:
+                    # Plain IPv4 request without GitHub Authorization header to prevent token leaks.
+                    with httpx.Client(
+                        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                        timeout=30.0,
+                    ) as plain_client:
+                        resp = plain_client.get(stripped)
                 resp.raise_for_status()
                 return resp.text
             except Exception as exc:

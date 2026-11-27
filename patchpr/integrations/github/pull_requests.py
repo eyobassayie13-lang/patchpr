@@ -61,14 +61,16 @@ def create_or_find_pull_request(
         (pr_number, pr_url)
     """
     owner = repo_slug.split("/")[0] if "/" in repo_slug else ""
-    head_candidates = [migration_branch]
-    if owner:
-        head_candidates.append(f"{owner}:{migration_branch}")
+    head_filter = f"{owner}:{migration_branch}" if owner else migration_branch
 
-    for head in head_candidates:
-        existing = client.list_pull_requests(repo_slug, head=head, base=base_branch)
-        if existing:
-            return int(existing[0]["number"]), str(existing[0]["html_url"])
+    existing = client.list_pull_requests(repo_slug, head=head_filter, base=base_branch)
+    for pr in existing:
+        if (
+            isinstance(pr, dict)
+            and isinstance(pr.get("head"), dict)
+            and pr["head"].get("ref") == migration_branch
+        ):
+            return int(pr["number"]), str(pr["html_url"])
 
     title = pr_title_override or "fix(api): automated migration for breaking OpenAPI changes"
     body = build_pr_body(changes=changes, edits=edits, test_cmd=test_cmd)

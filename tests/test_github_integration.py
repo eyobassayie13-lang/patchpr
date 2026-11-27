@@ -826,4 +826,241 @@ def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
             os.environ.pop(var, None)
 
 
+def test_fetch_spec_routes_raw_github_urls_via_contents_api():
+    """raw.githubusercontent.com URLs must use /repos/{owner}/{repo}/contents/{path}?ref={ref} with raw Accept."""
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if (
+            request.url.path == "/repos/acme/private-api/contents/specs/v1/openapi.yaml"
+            and request.url.params.get("ref") == "abc123def456"
+        ):
+            assert request.headers["Accept"] == "application/vnd.github.raw+json"
+            assert request.headers["Authorization"] == "Bearer ghs_private_spec_token_123"
+            return httpx.Response(200, text=OLD_SPEC)
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    gh_client = GitHubClient(
+        token="ghs_private_spec_token_123",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    spec_text = gh_client.fetch_spec(
+        "https://raw.githubusercontent.com/acme/private-api/abc123def456/specs/v1/openapi.yaml"
+    )
+    assert spec_text == OLD_SPEC
+    assert len(seen_requests) == 1
+
+    # Failure path: HTTP errors redact token
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            text="Forbidden for ghs_private_spec_token_123",
+            request=request,
+        )
+
+    failing_client = GitHubClient(
+        token="ghs_private_spec_token_123",
+        client=httpx.Client(transport=httpx.MockTransport(fail_handler)),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        failing_client.fetch_spec(
+            "https://raw.githubusercontent.com/acme/private-api/abc123def456/openapi.yaml"
+        )
+    assert "ghs_private_spec_token_123" not in str(exc_info.value)
+
+
+def test_fetch_spec_non_github_urls_omit_authorization_header(monkeypatch: pytest.MonkeyPatch):
+    """Non-GitHub URLs must use a plain IPv4 httpx request without GitHub Authorization header."""
+    plain_calls: list[dict[str, object]] = []
+    real_httpx_client = httpx.Client
+
+    def external_handler(request: httpx.Request) -> httpx.Response:
+        plain_calls.append(
+            {
+                "url": str(request.url),
+                "headers": {k.lower(): v for k, v in request.headers.items()},
+            }
+        )
+        return httpx.Response(200, text=NEW_SPEC)
+
+    def spy_httpx_client(*args, **kwargs):
+        # Verify plain IPv4 transport and no auth headers passed at client construction
+        transport = kwargs.get("transport")
+        if args or (kwargs.get("headers") and "Authorization" in kwargs.get("headers", {})):
+            return real_httpx_client(*args, **kwargs)
+        assert isinstance(transport, httpx.HTTPTransport)
+        assert transport._pool._local_address == "0.0.0.0"
+        assert kwargs.get("timeout") == 30.0
+        assert "Authorization" not in (kwargs.get("headers") or {})
+        return real_httpx_client(transport=httpx.MockTransport(external_handler), timeout=30.0)
+
+    gh_client = GitHubClient(token="ghs_secret_never_leak_999")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr("patchpr.integrations.github.client.httpx.Client", spy_httpx_client)
+            ext_spec = gh_client.fetch_spec("https://external.example.com/openapi.yaml")
+            evil_spec = gh_client.fetch_spec("https://api.github.com.evil.com/openapi.yaml")
+    finally:
+        gh_client.close()
+
+    assert ext_spec == NEW_SPEC
+    assert evil_spec == NEW_SPEC
+    assert len(plain_calls) == 2
+    for call in plain_calls:
+        assert "authorization" not in call["headers"]
+
+    # Direct api.github.com spec URLs still authenticate via GitHubClient
+    api_requests: list[httpx.Request] = []
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        api_requests.append(request)
+        return httpx.Response(200, text=OLD_SPEC)
+
+    api_gh_client = GitHubClient(
+        token="ghs_secret_never_leak_999",
+        client=httpx.Client(transport=httpx.MockTransport(api_handler)),
+    )
+    assert (
+        api_gh_client.fetch_spec(
+            "https://api.github.com/repos/acme/private-api/contents/openapi.yaml?ref=main"
+        )
+        == OLD_SPEC
+    )
+    assert len(api_requests) == 1
+    assert api_requests[0].headers["Authorization"] == "Bearer ghs_secret_never_leak_999"
+
+
+def test_runner_mints_github_app_token_before_fetching_github_specs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Runner mints GitHub App installation token before fetch_spec() on GitHub spec URLs."""
+    priv_pem, _ = generate_rsa_key_pem()
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("GITHUB_APP_ID", "112233")
+    monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "445566")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", priv_pem.decode("utf-8"))
+
+    timeline: list[tuple[str, str]] = []
+    minted_token = "ghs_minted_before_fetch_spec_777"
+
+    def fake_exchange(self, installation_id, client=None):
+        timeline.append(("mint_token", str(installation_id)))
+        return minted_token
+
+    monkeypatch.setattr(GitHubAppAuth, "get_installation_access_token", fake_exchange)
+
+    real_httpx_client = httpx.Client
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        timeline.append(("http_get", str(request.url)))
+        assert request.headers["Authorization"] == f"Bearer {minted_token}"
+        if request.url.path.startswith("/repos/acme/private-api/contents/"):
+            return httpx.Response(200, text=OLD_SPEC)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.runner.GitHubClient",
+        lambda token=None, api_base="https://api.github.com": GitHubClient(
+            token=token,
+            api_base=api_base,
+            client=real_httpx_client(
+                transport=httpx.MockTransport(gh_handler),
+                headers={"Authorization": f"Bearer {token}"} if token else {},
+            ),
+        ),
+    )
+
+    result = run_github_pr_migration(
+        old_spec_source="https://raw.githubusercontent.com/acme/private-api/1111111/openapi.yaml",
+        new_spec_source="https://api.github.com/repos/acme/private-api/contents/openapi.yaml?ref=2222222",
+        repo_slug="acme/private-api",
+        token=None,
+        dry_run=True,
+    )
+
+    assert result.status == GitHubRunStatus.NO_CHANGES
+    assert timeline == [
+        ("mint_token", "445566"),
+        (
+            "http_get",
+            "https://api.github.com/repos/acme/private-api/contents/openapi.yaml?ref=1111111",
+        ),
+        (
+            "http_get",
+            "https://api.github.com/repos/acme/private-api/contents/openapi.yaml?ref=2222222",
+        ),
+    ]
+
+
+def test_create_or_find_pull_request_ignores_unrelated_pr_and_uses_owner_head_prefix():
+    """create_or_find_pull_request must query head=owner:branch and verify head.ref client-side."""
+    from patchpr.integrations.github.pull_requests import create_or_find_pull_request
+
+    list_calls: list[dict[str, object]] = []
+    create_calls: list[dict[str, object]] = []
+
+    class FakeClient:
+        def __init__(self, existing_prs: list[dict[str, object]]) -> None:
+            self._existing_prs = existing_prs
+
+        def list_pull_requests(self, repo_slug: str, head=None, base=None, state: str = "open"):
+            list_calls.append({"repo_slug": repo_slug, "head": head, "base": base, "state": state})
+            return self._existing_prs
+
+        def create_pull_request(self, repo_slug: str, title: str, head: str, base: str, body: str):
+            create_calls.append({"repo_slug": repo_slug, "title": title, "head": head, "base": base})
+            return {"number": 2, "html_url": f"https://github.com/{repo_slug}/pull/2"}
+
+    # Case 1: Unrelated open PR #1 returned by API -> ignored; creates PR #2
+    unrelated_pr = {
+        "number": 1,
+        "html_url": "https://github.com/owner/repo/pull/1",
+        "head": {"ref": "patchpr/api-migration-old"},
+    }
+    pr_num, pr_url = create_or_find_pull_request(
+        client=FakeClient([unrelated_pr]),  # type: ignore[arg-type]
+        repo_slug="owner/repo",
+        migration_branch="patchpr/api-migration-new",
+        base_branch="main",
+        changes=[],
+        edits=[],
+    )
+
+    assert pr_num == 2
+    assert pr_url == "https://github.com/owner/repo/pull/2"
+    assert list_calls == [
+        {
+            "repo_slug": "owner/repo",
+            "head": "owner:patchpr/api-migration-new",
+            "base": "main",
+            "state": "open",
+        }
+    ]
+    assert len(create_calls) == 1
+    assert create_calls[0]["head"] == "patchpr/api-migration-new"
+
+    # Case 2: Exact matching head.ref PR #7 returned -> reused without creating a duplicate
+    list_calls.clear()
+    create_calls.clear()
+    matching_pr = {
+        "number": 7,
+        "html_url": "https://github.com/owner/repo/pull/7",
+        "head": {"ref": "patchpr/api-migration-new"},
+    }
+    existing_num, existing_url = create_or_find_pull_request(
+        client=FakeClient([unrelated_pr, matching_pr]),  # type: ignore[arg-type]
+        repo_slug="owner/repo",
+        migration_branch="patchpr/api-migration-new",
+        base_branch="main",
+        changes=[],
+        edits=[],
+    )
+
+    assert existing_num == 7
+    assert existing_url == "https://github.com/owner/repo/pull/7"
+    assert len(create_calls) == 0
+
+
 

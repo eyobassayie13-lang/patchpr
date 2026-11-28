@@ -68,6 +68,8 @@ class MigrationWorker:
         )
         if accepts_var_kw or "branch_name_override" in sig.parameters:
             kwargs["branch_name_override"] = f"patchpr/api-migration-{job.id[:8]}"
+        if accepts_var_kw or "allow_local_files" in sig.parameters:
+            kwargs["allow_local_files"] = False
         return self.runner(**kwargs)
 
     def _verification_details(self, result: GitHubMigrationResult) -> dict[str, Any]:

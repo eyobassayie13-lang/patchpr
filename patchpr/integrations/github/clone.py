@@ -1,12 +1,14 @@
 """Repository cloning and isolated workspace setup for GitHub integration."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Optional
+from typing import Iterator, Optional
 
-from patchpr.integrations.github.client import github_basic_auth_b64, redact_secret
+from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
+from patchpr.models import validate_repo_slug
 
 
 def _build_git_env() -> dict[str, str]:
@@ -30,15 +32,41 @@ def _build_git_env() -> dict[str, str]:
     return env
 
 
-def _build_git_auth_args(token: Optional[str]) -> tuple[list[str], list[Optional[str]]]:
-    """Returns scoped GitHub Smart HTTP extraheader `-c` args and secrets to redact."""
+@contextmanager
+def git_askpass_env(
+    base_env: dict[str, str],
+    token: Optional[str],
+) -> Iterator[tuple[dict[str, str], list[Optional[str]]]]:
+    """Provides an ephemeral GIT_ASKPASS script + env var for a single git command.
+
+    Keeps tokens out of process argv and cleans up the temp script immediately.
+    """
+    env = dict(base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
     if not token:
-        return [], []
-    token_b64 = github_basic_auth_b64(token)
-    return (
-        ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {token_b64}"],
-        [token, token_b64],
-    )
+        yield env, []
+        return
+
+    askpass_dir = tempfile.TemporaryDirectory(prefix="patchpr-askpass-")
+    try:
+        os.chmod(askpass_dir.name, 0o700)
+        script_path = Path(askpass_dir.name) / "git-askpass.sh"
+        script_path.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  Username*|username*) printf "%s\\n" "x-access-token" ;;\n'
+            '  *) printf "%s\\n" "${PATCHPR_GIT_TOKEN:-}" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        os.chmod(script_path, 0o700)
+        env["GIT_ASKPASS"] = str(script_path)
+        env["PATCHPR_GIT_TOKEN"] = token
+        yield env, secrets_for_redaction(token)
+    finally:
+        env.pop("PATCHPR_GIT_TOKEN", None)
+        env.pop("GIT_ASKPASS", None)
+        askpass_dir.cleanup()
 
 
 def clone_workspace(
@@ -53,25 +81,35 @@ def clone_workspace(
     Returns:
         (temp_dir, resolved_base_branch, base_commit_sha)
     """
+    validate_repo_slug(repo_slug)
+    if base_branch is not None and (
+        not base_branch.strip()
+        or base_branch.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 for ch in base_branch)
+    ):
+        raise ValueError(f"Invalid base_branch: '{base_branch}'")
+
     temp_dir = tempfile.TemporaryDirectory(prefix="patchpr-gh-")
     repo_path = Path(temp_dir.name) / "repo"
 
     clean_url = clone_url_override if clone_url_override else f"https://github.com/{repo_slug}.git"
     git_env = _build_git_env()
 
-    auth_args, secrets_to_redact = _build_git_auth_args(token)
-    cmd = ["git", *auth_args, "clone", "-4"]
+    cmd = ["git", "clone", "-4"]
     if base_branch:
         cmd.extend(["--branch", base_branch])
-    cmd.extend([clean_url, str(repo_path)])
+    cmd.extend(["--", clean_url, str(repo_path)])
+
+    secrets_to_redact = secrets_for_redaction(token)
     try:
-        proc = subprocess.run(
-            cmd,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        with git_askpass_env(git_env, token) as (clone_env, secrets_to_redact):
+            proc = subprocess.run(
+                cmd,
+                env=clone_env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
         if proc.returncode != 0:
             err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
             temp_dir.cleanup()

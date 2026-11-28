@@ -135,6 +135,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         test_cmd=args.test_cmd,
                         dry_run=args.dry_run,
                         allow_dependency_install=args.allow_dep_install,
+                        allow_local_files=True,
                     )
 
         status_color = GREEN if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else RED

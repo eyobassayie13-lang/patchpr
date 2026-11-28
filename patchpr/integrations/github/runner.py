@@ -30,6 +30,7 @@ def run_github_pr_migration(
     client: Optional[GitHubClient] = None,
     patcher_client: Any = None,
     branch_name_override: Optional[str] = None,
+    allow_local_files: bool = False,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -80,6 +81,7 @@ def run_github_pr_migration(
             clone_url_override=clone_url_override,
             patcher_client=patcher_client,
             branch_name_override=branch_name_override,
+            allow_local_files=allow_local_files,
         )
     finally:
         if owns_client:
@@ -100,14 +102,19 @@ def _execute_github_pr_migration(
     clone_url_override: Optional[str],
     patcher_client: Any,
     branch_name_override: Optional[str],
+    allow_local_files: bool = False,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
         # Step 1: Fetch & diff specs
-        old_spec_text = gh_client.fetch_spec(old_spec_source)
-        new_spec_text = gh_client.fetch_spec(new_spec_source)
-        old_spec = load_spec(old_spec_text)
-        new_spec = load_spec(new_spec_text)
+        old_spec_text = gh_client.fetch_spec(
+            old_spec_source, allow_local_files=allow_local_files
+        )
+        new_spec_text = gh_client.fetch_spec(
+            new_spec_source, allow_local_files=allow_local_files
+        )
+        old_spec = load_spec(old_spec_text, allow_local_files=False)
+        new_spec = load_spec(new_spec_text, allow_local_files=False)
         changes = diff_openapi_specs(old_spec, new_spec)
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -151,8 +158,8 @@ def _execute_github_pr_migration(
         # Step 3: Run programmatic migration pipeline in workspace
         try:
             migration_res = run_pipeline(
-                old_spec_source=old_spec_text,
-                new_spec_source=new_spec_text,
+                old_spec_source=old_spec,
+                new_spec_source=new_spec,
                 repo_path=repo_path,
                 test_cmd=test_cmd,
                 apply=False,

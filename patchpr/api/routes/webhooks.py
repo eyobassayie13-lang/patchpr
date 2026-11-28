@@ -5,11 +5,13 @@ import os
 from pathlib import PurePosixPath
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from patchpr.api.routes import resolve_job_manager
+from patchpr.api.security.rate_limit import require_rate_limit
 from patchpr.api.security.signatures import verify_github_signature
+from patchpr.models import validate_repo_slug
 from patchpr.storage.repositories import sanitize_text
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -89,7 +91,7 @@ def _find_matching_spec(
     return None
 
 
-@router.post("/github")
+@router.post("/github", dependencies=[Depends(require_rate_limit)])
 async def handle_github_webhook(request: Request) -> JSONResponse:
     """Receives GitHub webhooks, verifies HMAC-SHA256, deduplicates, and enqueues jobs."""
     raw_body = await request.body()
@@ -150,6 +152,13 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Push payload missing repository.full_name",
         )
+    try:
+        provider_repo = validate_repo_slug(provider_repo)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_text(str(exc)) or "Invalid repository.full_name",
+        ) from exc
 
     routes = _resolve_webhook_routes(request)
     route_cfg = routes.get(provider_repo) or {}
@@ -167,6 +176,11 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             status_code=status.HTTP_200_OK,
             content={"status": "ignored", "reason": "no_openapi_spec_changed"},
         )
+    if ".." in PurePosixPath(matched_spec).parts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid OpenAPI spec path",
+        )
 
     before_sha = str(payload.get("before") or "").strip()
     after_sha = str(payload.get("after") or "").strip()
@@ -183,6 +197,13 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
         )
 
     target_repo = str(route_cfg.get("target_repo") or provider_repo).strip()
+    try:
+        target_repo = validate_repo_slug(target_repo)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_text(str(exc)) or "Invalid target_repo",
+        ) from exc
     ref = str(payload.get("ref") or "").strip()
     ref_branch = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else None
     default_branch = (

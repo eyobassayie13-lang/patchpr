@@ -11,16 +11,18 @@ from patchpr.models import BreakingChange, ChangeType
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
 
-def load_spec(source: dict | str | Path) -> dict:
+def load_spec(source: dict | str | Path, *, allow_local_files: bool = True) -> dict:
     """Load an OpenAPI spec from a dictionary, file path, or YAML/JSON string."""
     if isinstance(source, dict):
         return source
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     if isinstance(source, Path):
+        if not allow_local_files:
+            raise ValueError("Local spec files are not allowed")
         with open(source, "r", encoding="utf-8") as f:
             return yaml.load(f, Loader=loader) or {}
     if isinstance(source, str):
-        if "\n" not in source and len(source) < 4096:
+        if allow_local_files and "\n" not in source and len(source) < 4096:
             path = Path(source)
             if path.is_file():
                 with open(path, "r", encoding="utf-8") as f:

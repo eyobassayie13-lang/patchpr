@@ -9,7 +9,13 @@ from urllib.parse import urlsplit
 import uuid
 
 from patchpr.integrations.github.client import redact_secret
-from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
+from patchpr.models import (
+    JobEvent,
+    JobStatus,
+    MigrationJob,
+    PullRequestRecord,
+    validate_repo_slug,
+)
 from patchpr.storage.database import Database, Transaction
 
 _EXTRA_SECRET_PATTERNS = [
@@ -290,8 +296,7 @@ class JobRepository:
         record_delivery: bool = True,
     ) -> tuple[MigrationJob, bool]:
         """Atomically deduplicates delivery_id, persists a queued job, and emits events."""
-        if not repo_slug or not repo_slug.strip():
-            raise ValueError("repo_slug must be a non-empty string")
+        validate_repo_slug(repo_slug)
         if not old_spec_source or not old_spec_source.strip():
             raise ValueError("old_spec_source must be a non-empty string")
         if not new_spec_source or not new_spec_source.strip():

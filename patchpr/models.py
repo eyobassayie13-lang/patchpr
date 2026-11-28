@@ -2,8 +2,93 @@
 
 from datetime import datetime
 from enum import Enum
+import ipaddress
+import re
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from urllib.parse import urlsplit
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def validate_repo_slug(repo_slug: str) -> str:
+    """Validates a GitHub owner/repo slug against path traversal and option injection."""
+    if not isinstance(repo_slug, str) or not repo_slug or any(ch.isspace() for ch in repo_slug):
+        raise ValueError("repo_slug must be a non-empty 'owner/repo' string without whitespace")
+    if not REPO_SLUG_RE.fullmatch(repo_slug):
+        raise ValueError("repo_slug must match ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    if ".." in repo_slug:
+        raise ValueError("repo_slug must not contain '..'")
+    owner, repo = repo_slug.split("/", 1)
+    if owner in (".", "..") or repo in (".", ".."):
+        raise ValueError("repo_slug contains invalid path segment")
+    if owner.startswith("-") or repo.startswith("-"):
+        raise ValueError("repo_slug owner and repo must not start with '-'")
+    return repo_slug
+
+
+def is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Returns True for private, loopback, link-local, multicast, reserved, unspecified, or CGNAT IPs."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and is_disallowed_ip(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and is_disallowed_ip(ip.sixtofour):
+            return True
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return True
+    return False
+
+
+def validate_https_url_syntax(url: str) -> tuple[str, str, int]:
+    """Validates strict HTTPS URL syntax and blocks embedded credentials and literal internal IPs."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("URL must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("URL must not contain whitespace or control characters")
+
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Only https:// URLs are allowed")
+    if (
+        not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise ValueError("URL must include a host and must not contain embedded credentials")
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise ValueError("URL is missing a valid hostname")
+    host = raw_host.strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"Disallowed hostname '{host or raw_host}'")
+
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ValueError("URL contains an invalid port") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("URL port out of range")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None and is_disallowed_ip(ip_literal):
+        raise ValueError(f"Disallowed non-public IP address '{host}'")
+
+    return url, host, port
 
 
 class ChangeType(str, Enum):
@@ -136,6 +221,11 @@ class MigrationJob(BaseModel):
     lease_expires_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("repo_slug")
+    @classmethod
+    def _validate_repo_slug(cls, value: str) -> str:
+        return validate_repo_slug(value)
 
 
 class JobEvent(BaseModel):

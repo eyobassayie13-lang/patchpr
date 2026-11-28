@@ -1,13 +1,16 @@
 """FastAPI application factory for the PatchPR Webhook Gateway (Milestone 2C-2)."""
 
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
 from dotenv import find_dotenv, load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.webhooks import router as webhooks_router
+from patchpr.api.security.rate_limit import SlidingWindowRateLimiter
 from patchpr.jobs.manager import JobManager
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository
@@ -18,11 +21,120 @@ if _cwd_dotenv:
 else:
     load_dotenv()
 
+MAX_JOBS_BODY_BYTES = 1 * 1024 * 1024
+MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024
+
+
+def _max_body_bytes_for_path(path: str) -> Optional[int]:
+    if path == "/webhooks/github" or path.startswith("/webhooks/"):
+        return MAX_WEBHOOK_BODY_BYTES
+    if path == "/jobs" or path.startswith("/jobs/"):
+        return MAX_JOBS_BODY_BYTES
+    return None
+
+
+async def _send_json_error(
+    scope: Any,
+    receive: Any,
+    send: Any,
+    status_code: int,
+    detail: str,
+) -> None:
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    await response(scope, receive, send)
+
+
+class BodySizeLimitMiddleware:
+    """ASGI middleware enforcing per-route request body size caps before full read."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        max_bytes = _max_body_bytes_for_path(scope.get("path", ""))
+        if max_bytes is None:
+            await self.app(scope, receive, send)
+            return
+
+        content_length: Optional[int] = None
+        has_chunked = False
+        for raw_name, raw_value in scope.get("headers", ()):
+            name = raw_name.lower()
+            if name == b"content-length":
+                try:
+                    content_length = int(raw_value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    await _send_json_error(scope, receive, send, 400, "Invalid Content-Length header")
+                    return
+                if content_length < 0:
+                    await _send_json_error(scope, receive, send, 400, "Invalid Content-Length header")
+                    return
+                if content_length > max_bytes:
+                    await _send_json_error(
+                        scope,
+                        receive,
+                        send,
+                        413,
+                        f"Request payload exceeds maximum allowed size of {max_bytes} bytes",
+                    )
+                    return
+            elif name == b"transfer-encoding" and b"chunked" in raw_value.lower():
+                has_chunked = True
+
+        method = scope.get("method", "GET").upper()
+        if method in ("POST", "PUT", "PATCH") or has_chunked or (content_length or 0) > 0:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                if msg_type != "http.request":
+                    continue
+                chunk = message.get("body", b"")
+                if chunk:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        await _send_json_error(
+                            scope,
+                            receive,
+                            send,
+                            413,
+                            f"Request payload exceeds maximum allowed size of {max_bytes} bytes",
+                        )
+                        return
+                    chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+
+            buffered = b"".join(chunks)
+            sent_body = False
+
+            async def replay_receive() -> dict[str, Any]:
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": buffered, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
 
 def create_app(
     db: Optional[Database] = None,
     webhook_secret: Optional[str] = None,
     webhook_routes: Optional[dict[str, dict[str, Any]]] = None,
+    api_key: Optional[str] = None,
+    rate_limit_per_min: Optional[int] = None,
+    allowed_repos: Optional[Iterable[str]] = None,
 ) -> FastAPI:
     """Creates a configured FastAPI instance with isolated DB and secret injection."""
     owns_db = db is None
@@ -50,7 +162,17 @@ def create_app(
     fastapi_app.state.db = db
     fastapi_app.state.webhook_secret = webhook_secret
     fastapi_app.state.webhook_routes = webhook_routes
+    fastapi_app.state.api_key = api_key
+    fastapi_app.state.allowed_repos = list(allowed_repos) if allowed_repos is not None else None
+    fastapi_app.state.rate_limit_per_min = rate_limit_per_min
+    fastapi_app.state.rate_limiter = (
+        SlidingWindowRateLimiter(limit_per_minute=rate_limit_per_min)
+        if rate_limit_per_min is not None
+        else None
+    )
     fastapi_app.state.schema_initialized = False
+
+    fastapi_app.add_middleware(BodySizeLimitMiddleware)
 
     @fastapi_app.get("/health", tags=["health"])
     def health() -> dict[str, str]:

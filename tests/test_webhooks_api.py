@@ -21,6 +21,8 @@ from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository
 
 TEST_SECRET = "whsec_patchpr_test_secret_12345"
+TEST_API_KEY = "patchpr_test_api_key_67890"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_API_KEY}"}
 
 
 def _sign_body(raw_body: bytes, secret: str = TEST_SECRET) -> str:
@@ -58,7 +60,7 @@ def _make_push_payload(
 def test_invalid_and_missing_signature_rejected_401(tmp_path: Path):
     """Wrong signature, missing header, or tampered payload return 401 and create 0 jobs."""
     db = Database(db_path=tmp_path / "webhook_401.db")
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
     raw_body = _make_push_payload(["openapi.json"])
     valid_sig = _sign_body(raw_body)
 
@@ -104,7 +106,7 @@ def test_invalid_and_missing_signature_rejected_401(tmp_path: Path):
 def test_ping_event_returns_200(tmp_path: Path):
     """Validly signed GitHub ping event returns 200 {"status": "pong"}."""
     db = Database(db_path=tmp_path / "webhook_ping.db")
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
     body = json.dumps({"zen": "Keep it logically awesome."}).encode("utf-8")
 
     try:
@@ -130,7 +132,7 @@ def test_relevant_push_enqueues_job_and_returns_202_fast(tmp_path: Path):
     """Signed push modifying openapi.json returns 202, queues 1 job, and never runs migration synchronously."""
     db_file = tmp_path / "webhook_push.db"
     db = Database(db_path=db_file)
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
     raw_body = _make_push_payload(["src/app.py", "openapi.json"])
 
     try:
@@ -187,7 +189,7 @@ def test_duplicate_delivery_id_is_idempotent(tmp_path: Path):
     """Repeated X-GitHub-Delivery returns 202 then 200 duplicate with at most 1 DB job."""
     db_file = tmp_path / "webhook_dup.db"
     db = Database(db_path=db_file)
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
     raw_body = _make_push_payload(["specs/openapi.yaml"])
     headers = {
         "X-Hub-Signature-256": _sign_body(raw_body),
@@ -225,7 +227,7 @@ def test_duplicate_delivery_id_is_idempotent(tmp_path: Path):
 def test_irrelevant_push_is_ignored(tmp_path: Path):
     """Signed push modifying only README.md returns 200 ignored and creates 0 jobs."""
     db = Database(db_path=tmp_path / "webhook_ignored.db")
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
     raw_body = _make_push_payload(["README.md", "docs/changelog.md"])
 
     try:
@@ -253,7 +255,7 @@ def test_irrelevant_push_is_ignored(tmp_path: Path):
 def test_get_job_details_and_manual_post_job(tmp_path: Path):
     """Verifies POST /jobs, GET /jobs, GET /jobs/{job_id}, and 404 handling."""
     db = Database(db_path=tmp_path / "jobs_api.db")
-    app = create_app(db=db, webhook_secret=TEST_SECRET)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
 
     try:
         with TestClient(app) as client:
@@ -264,15 +266,17 @@ def test_get_job_details_and_manual_post_job(tmp_path: Path):
                 "service": "patchpr-webhook-gateway",
             }
 
-            missing = client.get("/jobs/non-existent-id")
+            missing = client.get("/jobs/non-existent-id", headers=AUTH_HEADERS)
             assert missing.status_code == 404
 
+            leaked_token = "ghp_secretpass123456789012345"
             post_resp = client.post(
                 "/jobs",
+                headers=AUTH_HEADERS,
                 json={
                     "repo_slug": "acme/client-sdk",
-                    "old_spec_source": "https://user:secretpass@example.com/v1.yaml",
-                    "new_spec_source": "specs/v2.yaml",
+                    "old_spec_source": f"https://example.com/v1.yaml?token={leaked_token}",
+                    "new_spec_source": "https://example.com/specs/v2.yaml",
                     "base_branch": "develop",
                     "delivery_id": "manual-deliv-1",
                 },
@@ -282,35 +286,40 @@ def test_get_job_details_and_manual_post_job(tmp_path: Path):
             assert created["status"] == "queued"
             assert created["repo_slug"] == "acme/client-sdk"
             assert created["base_branch"] == "develop"
-            assert "secretpass" not in post_resp.text
+            assert leaked_token not in post_resp.text
             assert "[REDACTED]" in created["old_spec_source"]
 
             # Duplicate delivery_id via POST /jobs is idempotent
             dup_resp = client.post(
                 "/jobs",
+                headers=AUTH_HEADERS,
                 json={
                     "repo_slug": "acme/client-sdk",
-                    "old_spec_source": "v1.yaml",
-                    "new_spec_source": "v2.yaml",
+                    "old_spec_source": "https://example.com/v1.yaml",
+                    "new_spec_source": "https://example.com/v2.yaml",
                     "delivery_id": "manual-deliv-1",
                 },
             )
             assert dup_resp.status_code == 200
             assert dup_resp.json()["id"] == created["id"]
 
-            list_resp = client.get("/jobs", params={"status": "queued", "limit": 10})
+            list_resp = client.get(
+                "/jobs",
+                headers=AUTH_HEADERS,
+                params={"status": "queued", "limit": 10},
+            )
             assert list_resp.status_code == 200
             list_data = list_resp.json()
             assert list_data["count"] == 1
             assert list_data["jobs"][0]["id"] == created["id"]
 
-            detail_resp = client.get(f"/jobs/{created['id']}")
+            detail_resp = client.get(f"/jobs/{created['id']}", headers=AUTH_HEADERS)
             assert detail_resp.status_code == 200
             detail = detail_resp.json()
             assert detail["job"]["id"] == created["id"]
             assert [e["event_type"] for e in detail["events"]] == ["job_created", "job_queued"]
             assert detail["pull_request"] is None
-            assert "secretpass" not in detail_resp.text
+            assert leaked_token not in detail_resp.text
 
             # Process queued job with worker and verify GET /jobs/{id} returns full trail + PR
             worker = MigrationWorker(
@@ -330,7 +339,7 @@ def test_get_job_details_and_manual_post_job(tmp_path: Path):
             processed = worker.process_once()
             assert processed is not None and processed.status == JobStatus.PR_CREATED
 
-            after_resp = client.get(f"/jobs/{created['id']}")
+            after_resp = client.get(f"/jobs/{created['id']}", headers=AUTH_HEADERS)
             assert after_resp.status_code == 200
             after = after_resp.json()
             assert after["job"]["status"] == "pr_created"
@@ -356,7 +365,7 @@ def test_webhook_routes_mapping_fail_closed_secret_and_adr001_boundaries(
 
     # 1. Fail closed (500) when webhook secret is unconfigured
     monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
-    app_no_secret = create_app(db=db, webhook_secret="")
+    app_no_secret = create_app(db=db, webhook_secret="", api_key=TEST_API_KEY)
     body = _make_push_payload(["custom/api-spec.yml"])
     try:
         with TestClient(app_no_secret) as client:
@@ -384,7 +393,7 @@ def test_webhook_routes_mapping_fail_closed_secret_and_adr001_boundaries(
         monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
         monkeypatch.setenv("PATCHPR_WEBHOOK_ROUTES", routes_json)
 
-        app = create_app(db=db)
+        app = create_app(db=db, api_key=TEST_API_KEY)
         with TestClient(app) as client:
             r400 = client.post(
                 "/webhooks/github",

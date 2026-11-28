@@ -6,6 +6,7 @@ from patchpr.integrations.github.client import (
     GitHubClient,
     redact_secret,
     resolve_github_token,
+    validate_external_https_url,
 )
 from patchpr.integrations.github.clone import clone_workspace
 from patchpr.integrations.github.pull_requests import (
@@ -19,6 +20,7 @@ __all__ = [
     "GitHubClient",
     "redact_secret",
     "resolve_github_token",
+    "validate_external_https_url",
     "clone_workspace",
     "prepare_and_push_migration_branch",
     "build_pr_body",

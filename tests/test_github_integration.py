@@ -644,19 +644,25 @@ def test_git_auth_header_non_interactive_and_full_redaction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verifies GIT_TERMINAL_PROMPT=0, scoped github.com extraheader, and raw+base64 redaction."""
+    """Verifies GIT_TERMINAL_PROMPT=0, ephemeral GIT_ASKPASS isolation (no tokens in argv), and raw+base64 redaction."""
+    import os
+    import stat
     from patchpr.integrations.github.branches import prepare_and_push_migration_branch
 
     secret_token = "ghs_private_clone_secret_987654"
     expected_b64 = base64.b64encode(f"x-access-token:{secret_token}".encode("utf-8")).decode("ascii")
     expected_header = f"http.https://github.com/.extraheader=AUTHORIZATION: basic {expected_b64}"
 
-    # 1. Verify clone_workspace passes GIT_TERMINAL_PROMPT=0 and exact extraheader, and redacts both forms
+    # 1. Verify clone_workspace uses GIT_ASKPASS + GIT_TERMINAL_PROMPT=0, keeps argv token-free, cleans up, and redacts
     captured_clone: dict[str, object] = {}
 
     def fake_clone_run(cmd, env=None, **kwargs):
         captured_clone["cmd"] = cmd
-        captured_clone["env"] = env
+        captured_clone["env"] = dict(env or {})
+        askpass_path = Path(env["GIT_ASKPASS"])
+        captured_clone["askpass_exists_during"] = askpass_path.is_file()
+        captured_clone["askpass_mode"] = stat.S_IMODE(askpass_path.stat().st_mode)
+        captured_clone["askpass_content"] = askpass_path.read_text(encoding="utf-8")
         return subprocess.CompletedProcess(
             args=cmd,
             returncode=128,
@@ -677,15 +683,20 @@ def test_git_auth_header_non_interactive_and_full_redaction(
     assert isinstance(clone_cmd, list)
     assert isinstance(clone_env, dict)
     assert clone_env.get("GIT_TERMINAL_PROMPT") == "0"
-    idx = clone_cmd.index("-c")
-    assert clone_cmd[idx + 1] == expected_header
+    assert clone_env.get("PATCHPR_GIT_TOKEN") == secret_token
+    assert captured_clone["askpass_exists_during"] is True
+    assert captured_clone["askpass_mode"] == 0o700
+    assert secret_token not in str(captured_clone["askpass_content"])
+    assert not Path(clone_env["GIT_ASKPASS"]).exists()
+    assert "-c" not in clone_cmd
+    assert all(secret_token not in arg and expected_b64 not in arg and "extraheader" not in arg for arg in clone_cmd)
 
     clone_err = str(clone_exc_info.value)
     assert secret_token not in clone_err
     assert expected_b64 not in clone_err
     assert "[REDACTED]" in clone_err
 
-    # 2. Verify prepare_and_push_migration_branch also sets GIT_TERMINAL_PROMPT=0, scoped header, and redacts
+    # 2. Verify prepare_and_push_migration_branch also uses GIT_ASKPASS + GIT_TERMINAL_PROMPT=0 and redacts
     bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=True)
     ws_dir = tmp_path / "ws"
     subprocess.run(["git", "clone", str(bare_path), str(ws_dir)], check=True, capture_output=True)
@@ -702,7 +713,10 @@ def test_git_auth_header_non_interactive_and_full_redaction(
     def spy_push_run(cmd, env=None, **kwargs):
         if "push" in cmd:
             captured_push["cmd"] = cmd
-            captured_push["env"] = env
+            captured_push["env"] = dict(env or {})
+            askpass_path = Path(env["GIT_ASKPASS"])
+            captured_push["askpass_exists_during"] = askpass_path.is_file()
+            captured_push["askpass_mode"] = stat.S_IMODE(askpass_path.stat().st_mode)
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=1,
@@ -727,8 +741,12 @@ def test_git_auth_header_non_interactive_and_full_redaction(
     assert isinstance(push_cmd, list)
     assert isinstance(push_env, dict)
     assert push_env.get("GIT_TERMINAL_PROMPT") == "0"
-    p_idx = push_cmd.index("-c")
-    assert push_cmd[p_idx + 1] == expected_header
+    assert push_env.get("PATCHPR_GIT_TOKEN") == secret_token
+    assert captured_push["askpass_exists_during"] is True
+    assert captured_push["askpass_mode"] == 0o700
+    assert not os.path.exists(push_env["GIT_ASKPASS"])
+    assert "-c" not in push_cmd
+    assert all(secret_token not in arg and expected_b64 not in arg and "extraheader" not in arg for arg in push_cmd)
 
     push_err = str(push_exc_info.value)
     assert secret_token not in push_err
@@ -826,8 +844,14 @@ def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
             os.environ.pop(var, None)
 
 
-def test_fetch_spec_routes_raw_github_urls_via_contents_api():
+def test_fetch_spec_routes_raw_github_urls_via_contents_api(monkeypatch: pytest.MonkeyPatch):
     """raw.githubusercontent.com URLs must use /repos/{owner}/{repo}/contents/{path}?ref={ref} with raw Accept."""
+    import socket
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     seen_requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -872,6 +896,12 @@ def test_fetch_spec_routes_raw_github_urls_via_contents_api():
 
 def test_fetch_spec_non_github_urls_omit_authorization_header(monkeypatch: pytest.MonkeyPatch):
     """Non-GitHub URLs must use a plain IPv4 httpx request without GitHub Authorization header."""
+    import socket
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     plain_calls: list[dict[str, object]] = []
     real_httpx_client = httpx.Client
 
@@ -935,6 +965,12 @@ def test_runner_mints_github_app_token_before_fetching_github_specs(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Runner mints GitHub App installation token before fetch_spec() on GitHub spec URLs."""
+    import socket
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     priv_pem, _ = generate_rsa_key_pem()
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")

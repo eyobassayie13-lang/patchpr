@@ -18,8 +18,8 @@ RESET = "\033[0m"
 
 
 def run_pipeline(
-    old_spec_source: str,
-    new_spec_source: str,
+    old_spec_source: dict | str | Path,
+    new_spec_source: dict | str | Path,
     repo_path: Path | str,
     test_cmd: Optional[str] = None,
     apply: bool = False,

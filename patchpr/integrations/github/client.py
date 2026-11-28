@@ -2,16 +2,24 @@
 
 import base64
 from collections.abc import Iterable
+import ipaddress
 import os
 from pathlib import Path
 import re
+import socket
 import time
 from typing import Any, Optional
-from urllib.parse import ParseResult, unquote, urlparse
+from urllib.parse import ParseResult, unquote, urljoin, urlparse
 
 from dotenv import find_dotenv, load_dotenv
 import httpx
 import jwt
+
+from patchpr.models import is_disallowed_ip, validate_https_url_syntax
+
+MAX_SPEC_BYTES = 15 * 1024 * 1024
+MAX_SPEC_REDIRECTS = 3
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 SECRET_PATTERNS = [
     re.compile(r"ghp_[A-Za-z0-9_]{20,}"),
@@ -58,6 +66,44 @@ def secrets_for_redaction(token: Optional[str]) -> list[Optional[str]]:
     if not token:
         return []
     return [token, github_basic_auth_b64(token)]
+
+
+def validate_external_https_url(
+    url: str,
+    allowed_hosts: Optional[set[str]] = None,
+) -> str:
+    """Validates an external HTTPS URL against SSRF, host allowlist, and non-public IP ranges."""
+    normalized_url, host, _port = validate_https_url_syntax(url)
+
+    effective_allowed: Optional[set[str]]
+    if allowed_hosts is not None:
+        effective_allowed = {h.strip().lower().rstrip(".") for h in allowed_hosts if h and h.strip()}
+    else:
+        raw_env = os.environ.get("PATCHPR_ALLOWED_SPEC_HOSTS", "").strip()
+        effective_allowed = (
+            {h.strip().lower().rstrip(".") for h in raw_env.split(",") if h.strip()}
+            if raw_env
+            else None
+        )
+
+    if effective_allowed is not None and host not in effective_allowed:
+        raise ValueError(f"Spec host '{host}' is not on the allowed hosts list")
+
+    try:
+        addr_infos = socket.getaddrinfo(host, 443)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve hostname '{host}'") from exc
+
+    if not addr_infos:
+        raise ValueError(f"Hostname '{host}' did not resolve to any IP address")
+
+    for info in addr_infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if is_disallowed_ip(ip_obj):
+            raise ValueError(f"Disallowed non-public IP '{raw_ip}' resolved for host '{host}'")
+
+    return normalized_url
 
 
 def resolve_github_token(
@@ -164,6 +210,7 @@ class GitHubAppAuth:
             client = httpx.Client(
                 transport=httpx.HTTPTransport(local_address="0.0.0.0"),
                 timeout=30.0,
+                follow_redirects=False,
             )
             should_close = True
 
@@ -206,6 +253,7 @@ class GitHubClient:
             transport=httpx.HTTPTransport(local_address="0.0.0.0"),
             timeout=30.0,
             headers=headers,
+            follow_redirects=False,
         )
 
     def close(self) -> None:
@@ -238,55 +286,136 @@ class GitHubClient:
             return None
         return parts[0], parts[1], unquote(parts[2]), parts[3]
 
-    def fetch_spec(self, source: str) -> str:
-        """Fetches OpenAPI spec from HTTP(S) URL, reads from local file, or returns raw content."""
-        stripped = source.strip()
-        if stripped.lower().startswith(("http://", "https://")):
-            parsed = urlparse(stripped)
-            host = (parsed.hostname or "").lower()
-            api_host = (urlparse(self.api_base).hostname or "").lower()
+    @staticmethod
+    def _read_bounded_response(resp: httpx.Response) -> str:
+        """Streams response body enforcing the hard 15 MB size cap."""
+        raw_content_len = resp.headers.get("content-length")
+        if raw_content_len is not None:
             try:
-                raw_match = self._parse_raw_github_url(parsed) if self.token else None
-                if raw_match is not None:
-                    owner, repo, ref, file_path = raw_match
-                    api_url = f"{self.api_base}/repos/{owner}/{repo}/contents/{file_path}"
-                    headers = {"Accept": "application/vnd.github.raw+json"}
-                    if "Authorization" not in self._client.headers:
-                        headers["Authorization"] = f"Bearer {self.token}"
-                    resp = self._client.get(api_url, params={"ref": ref}, headers=headers)
-                elif (
-                    host
-                    and host in {api_host, "api.github.com"}
-                    and not parsed.username
-                    and not parsed.password
-                ):
-                    headers = {}
-                    if parsed.path.startswith("/repos/") and "/contents/" in parsed.path:
-                        headers["Accept"] = "application/vnd.github.raw+json"
-                    if self.token and "Authorization" not in self._client.headers:
-                        headers["Authorization"] = f"Bearer {self.token}"
-                    resp = self._client.get(stripped, headers=headers or None)
-                else:
-                    # Plain IPv4 request without GitHub Authorization header to prevent token leaks.
-                    with httpx.Client(
-                        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
-                        timeout=30.0,
-                    ) as plain_client:
-                        resp = plain_client.get(stripped)
-                resp.raise_for_status()
-                return resp.text
-            except Exception as exc:
+                content_len = int(raw_content_len.strip())
+            except ValueError:
+                content_len = -1
+            if content_len > MAX_SPEC_BYTES:
+                raise ValueError(
+                    f"Spec response exceeds maximum allowed size of {MAX_SPEC_BYTES} bytes"
+                )
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        for chunk in resp.iter_bytes():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_SPEC_BYTES:
+                raise ValueError(
+                    f"Spec response exceeds maximum allowed size of {MAX_SPEC_BYTES} bytes"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+
+    def _fetch_spec_url(self, url: str) -> str:
+        """Fetches an external HTTPS spec URL with SSRF validation, manual redirects, and size cap."""
+        current_url = url
+        api_host = (urlparse(self.api_base).hostname or "").lower()
+
+        for hop in range(MAX_SPEC_REDIRECTS + 1):
+            validated_url = validate_external_https_url(current_url)
+            parsed = urlparse(validated_url)
+            host = (parsed.hostname or "").lower()
+            raw_match = self._parse_raw_github_url(parsed) if self.token else None
+
+            if raw_match is not None:
+                owner, repo, ref, file_path = raw_match
+                api_url = f"{self.api_base}/repos/{owner}/{repo}/contents/{file_path}"
+                headers = {"Accept": "application/vnd.github.raw+json"}
+                if "Authorization" not in self._client.headers:
+                    headers["Authorization"] = f"Bearer {self.token}"
+                stream_cm = self._client.stream(
+                    "GET",
+                    api_url,
+                    params={"ref": ref},
+                    headers=headers,
+                    follow_redirects=False,
+                )
+                plain_client = None
+            elif (
+                host
+                and host in {api_host, "api.github.com"}
+                and not parsed.username
+                and not parsed.password
+            ):
+                headers = {}
+                if parsed.path.startswith("/repos/") and "/contents/" in parsed.path:
+                    headers["Accept"] = "application/vnd.github.raw+json"
+                if self.token and "Authorization" not in self._client.headers:
+                    headers["Authorization"] = f"Bearer {self.token}"
+                stream_cm = self._client.stream(
+                    "GET",
+                    validated_url,
+                    headers=headers or None,
+                    follow_redirects=False,
+                )
+                plain_client = None
+            else:
+                # Plain IPv4 request without GitHub Authorization header to prevent token leaks.
+                plain_client = httpx.Client(
+                    transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                    timeout=30.0,
+                    follow_redirects=False,
+                )
+                stream_cm = plain_client.stream(
+                    "GET",
+                    validated_url,
+                    follow_redirects=False,
+                )
+
+            try:
+                with stream_cm as resp:
+                    if resp.is_redirect:
+                        if hop >= MAX_SPEC_REDIRECTS:
+                            raise ValueError(
+                                f"Exceeded maximum redirect hops ({MAX_SPEC_REDIRECTS}) while fetching spec"
+                            )
+                        location = resp.headers.get("location")
+                        if not location or not location.strip():
+                            raise ValueError("Redirect response missing Location header")
+                        current_url = urljoin(validated_url, location.strip())
+                        continue
+
+                    resp.raise_for_status()
+                    return self._read_bounded_response(resp)
+            finally:
+                if plain_client is not None:
+                    plain_client.close()
+
+        raise ValueError(f"Exceeded maximum redirect hops ({MAX_SPEC_REDIRECTS}) while fetching spec")
+
+    def fetch_spec(self, source: str, *, allow_local_files: bool = True) -> str:
+        """Fetches OpenAPI spec from HTTPS URL, optionally reads local file, or returns raw content."""
+        stripped = source.strip()
+        is_url_like = "\n" not in stripped and (
+            bool(_URL_SCHEME_RE.match(stripped))
+            or stripped.lower().startswith(("http:", "https:", "file:", "ftp:", "data:", "gopher:", "//"))
+        )
+        if is_url_like:
+            try:
+                return self._fetch_spec_url(stripped)
+            except ValueError as exc:
                 err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
-                raise RuntimeError(f"Failed to fetch spec from {source}: {err_msg}") from exc
+                raise ValueError(err_msg) from exc
+            except Exception as exc:
+                safe_source = redact_secret(source, secrets_for_redaction(self.token))
+                err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
+                raise RuntimeError(f"Failed to fetch spec from {safe_source}: {err_msg}") from exc
 
         # If already raw YAML or JSON string
-        if "\n" in source or source.strip().startswith(("{", "---", "openapi:", "swagger:")):
+        if "\n" in source or stripped.startswith(("{", "---", "openapi:", "swagger:")):
             return source
+
+        if not allow_local_files:
+            raise ValueError(f"Local spec files are not allowed: {source}")
 
         path = Path(source).resolve()
         if not path.is_file():
-            trimmed = source.strip()
-            if trimmed.startswith("{") and trimmed.endswith("}"):
+            if stripped.startswith("{") and stripped.endswith("}"):
                 return source
             raise FileNotFoundError(f"OpenAPI spec file not found: {path}")
         return path.read_text(encoding="utf-8")

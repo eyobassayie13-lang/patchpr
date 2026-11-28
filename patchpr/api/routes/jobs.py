@@ -1,15 +1,29 @@
 """Job inspection and manual enqueue endpoints for PatchPR (Milestone 2C-2)."""
 
+import os
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
-from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
+from patchpr.api.security.auth import require_api_key
+from patchpr.api.security.rate_limit import require_rate_limit
+from patchpr.models import (
+    JobEvent,
+    JobStatus,
+    MigrationJob,
+    PullRequestRecord,
+    validate_https_url_syntax,
+    validate_repo_slug,
+)
 from patchpr.storage.repositories import sanitize_details, sanitize_text
 
-router = APIRouter(prefix="/jobs", tags=["jobs"])
+router = APIRouter(
+    prefix="/jobs",
+    tags=["jobs"],
+    dependencies=[Depends(require_rate_limit), Depends(require_api_key)],
+)
 
 
 class CreateJobRequest(BaseModel):
@@ -22,12 +36,30 @@ class CreateJobRequest(BaseModel):
     commit_sha: Optional[str] = None
     delivery_id: Optional[str] = None
 
-    @field_validator("repo_slug", "old_spec_source", "new_spec_source")
+    @field_validator("repo_slug")
     @classmethod
-    def _require_non_blank(cls, value: str) -> str:
+    def _validate_repo_slug(cls, value: str) -> str:
+        return validate_repo_slug(value)
+
+    @field_validator("old_spec_source", "new_spec_source")
+    @classmethod
+    def _validate_spec_url(cls, value: str) -> str:
         if not value or not value.strip():
-            raise ValueError("Field must be a non-empty string")
-        return value.strip()
+            raise ValueError("Spec source must be a non-empty https:// URL")
+        normalized, _, _ = validate_https_url_syntax(value.strip())
+        return normalized
+
+    @field_validator("base_branch", "commit_sha")
+    @classmethod
+    def _validate_optional_git_ref(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Git ref field cannot be blank when provided")
+        if cleaned.startswith("-") or ".." in cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Invalid git ref value")
+        return cleaned
 
     @field_validator("delivery_id")
     @classmethod
@@ -50,6 +82,18 @@ class JobDetailResponse(BaseModel):
     job: MigrationJob
     events: list[JobEvent] = Field(default_factory=list)
     pull_request: Optional[PullRequestRecord] = None
+
+
+def _resolve_allowed_repos(request: Request) -> Optional[set[str]]:
+    configured = getattr(request.app.state, "allowed_repos", None)
+    if configured is not None:
+        return {str(r).strip().lower() for r in configured if str(r).strip()}
+
+    raw = os.environ.get("PATCHPR_ALLOWED_REPOS", "").strip()
+    if not raw:
+        return None
+    items = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return items or None
 
 
 def _sanitize_job(job: MigrationJob) -> MigrationJob:
@@ -111,6 +155,13 @@ def create_job(
     response: Response,
 ) -> MigrationJob:
     """Explicitly enqueues a migration job without executing it in the HTTP request."""
+    allowed_repos = _resolve_allowed_repos(request)
+    if allowed_repos is not None and body.repo_slug.lower() not in allowed_repos:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Repository '{body.repo_slug}' is not authorized",
+        )
+
     manager = resolve_job_manager(request)
     try:
         job, is_duplicate = manager.enqueue_job(

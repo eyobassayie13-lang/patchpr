@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patchpr"
-version = "0.6.0"
+version = "0.6.1"
 description = "Deterministic OpenAPI breaking change differ and self-maintaining API engine"
 readme = "README.md"
 license = { file = "LICENSE" }

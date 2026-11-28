@@ -379,7 +379,12 @@ def test_ssrf_blocks_schemes_private_ips_redirects_and_local_files(
     monkeypatch.setenv("PATCHPR_ALLOWED_SPEC_HOSTS", "specs.trusted.com")
     with pytest.raises(ValueError, match="allowed hosts"):
         validate_external_https_url("https://untrusted.example.com/openapi.yaml")
-    assert validate_external_https_url("https://specs.trusted.com/openapi.yaml") == "https://specs.trusted.com/openapi.yaml"
+    assert validate_external_https_url("https://specs.trusted.com/openapi.yaml") == (
+        "https://specs.trusted.com/openapi.yaml",
+        "specs.trusted.com",
+        443,
+        "93.184.216.34",
+    )
     monkeypatch.delenv("PATCHPR_ALLOWED_SPEC_HOSTS", raising=False)
 
     # 4. 302 redirect from public URL -> http://169.254.169.254/ blocked BEFORE requesting metadata IP
@@ -388,13 +393,15 @@ def test_ssrf_blocks_schemes_private_ips_redirects_and_local_files(
 
     def redirect_handler(request: httpx.Request) -> httpx.Response:
         requested_urls.append(str(request.url))
-        if str(request.url) == "https://public.example.com/spec.yaml":
+        assert request.headers["host"] == "public.example.com"
+        assert request.extensions.get("sni_hostname") == "public.example.com"
+        if str(request.url) == "https://93.184.216.34/spec.yaml":
             return httpx.Response(
                 302,
                 headers={"Location": "http://169.254.169.254/latest/meta-data/"},
                 request=request,
             )
-        if str(request.url) == "https://public.example.com/hop-loop":
+        if str(request.url) == "https://93.184.216.34/hop-loop":
             return httpx.Response(
                 302,
                 headers={"Location": "https://public.example.com/hop-loop"},
@@ -408,6 +415,7 @@ def test_ssrf_blocks_schemes_private_ips_redirects_and_local_files(
             transport=httpx.MockTransport(redirect_handler),
             timeout=30.0,
             follow_redirects=False,
+            trust_env=False,
         ),
     )
 
@@ -415,7 +423,7 @@ def test_ssrf_blocks_schemes_private_ips_redirects_and_local_files(
     try:
         with pytest.raises(ValueError, match="https://"):
             gh.fetch_spec("https://public.example.com/spec.yaml", allow_local_files=False)
-        assert requested_urls == ["https://public.example.com/spec.yaml"]
+        assert requested_urls == ["https://93.184.216.34/spec.yaml"]
 
         # Exceeding max 3 redirect hops aborts cleanly
         with pytest.raises(ValueError, match="redirect"):
@@ -473,6 +481,143 @@ def test_fetch_spec_aborts_over_15mb_response(monkeypatch: pytest.MonkeyPatch):
             gh.fetch_spec("https://public.example.com/huge.yaml", allow_local_files=False)
     finally:
         gh.close()
+
+
+def test_dns_rebinding_prevented_by_ip_pinning(monkeypatch: pytest.MonkeyPatch):
+    """fetch_spec resolves DNS once, pins the validated IPv4 in the request URL, and sets Host + sni_hostname."""
+    dns_calls: list[tuple[str, int]] = []
+
+    def rebinding_dns(host: str, port: int, *args, **kwargs):
+        dns_calls.append((host, port))
+        if len(dns_calls) == 1:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+    monkeypatch.setattr("patchpr.integrations.github.client.socket.getaddrinfo", rebinding_dns)
+
+    seen_requests: list[httpx.Request] = []
+    real_httpx_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(200, text="openapi: 3.0.3\ninfo:\n  title: Pinned\n  version: '1'\npaths: {}\n")
+
+    def fake_client(*args, **kwargs):
+        return real_httpx_client(
+            transport=httpx.MockTransport(handler),
+            timeout=kwargs.get("timeout", 30.0),
+            follow_redirects=False,
+            trust_env=bool(kwargs.get("trust_env", True)),
+        )
+
+    monkeypatch.setattr("patchpr.integrations.github.client.httpx.Client", fake_client)
+
+    gh = GitHubClient()
+    try:
+        body = gh.fetch_spec("https://api.example.com/openapi.json?v=1", allow_local_files=False)
+    finally:
+        gh.close()
+
+    assert "title: Pinned" in body
+    # Call #2 would have returned 169.254.169.254, proving no second DNS resolution occurred.
+    assert dns_calls == [("api.example.com", 443)]
+    assert len(seen_requests) == 1
+    req = seen_requests[0]
+    assert req.url.host == "93.184.216.34"
+    assert str(req.url) == "https://93.184.216.34/openapi.json?v=1"
+    assert req.headers["host"] == "api.example.com"
+    assert req.extensions.get("sni_hostname") == "api.example.com"
+
+    # Manual redirect re-validates Location target and blocks rebound metadata IP before connecting
+    dns_calls.clear()
+    seen_requests.clear()
+
+    def redirect_to_rebound_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "https://rebound.example.net/v2.json"},
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.httpx.Client",
+        lambda *a, **kw: real_httpx_client(
+            transport=httpx.MockTransport(redirect_to_rebound_handler),
+            timeout=30.0,
+            follow_redirects=False,
+            trust_env=bool(kw.get("trust_env", True)),
+        ),
+    )
+    gh2 = GitHubClient()
+    try:
+        with pytest.raises(ValueError, match="Disallowed non-public IP"):
+            gh2.fetch_spec("https://api.example.com/v1.json", allow_local_files=False)
+    finally:
+        gh2.close()
+    assert len(seen_requests) == 1
+    assert dns_calls == [("api.example.com", 443), ("rebound.example.net", 443)]
+
+
+def test_fetch_spec_blocks_non_443_ports_and_ignores_env_proxy(monkeypatch: pytest.MonkeyPatch):
+    """Rejects non-443 ports unless explicitly allowlisted, and sets trust_env=False to ignore HTTPS_PROXY."""
+    _mock_public_dns(monkeypatch, ip="93.184.216.34")
+    monkeypatch.delenv("PATCHPR_ALLOWED_SPEC_PORTS", raising=False)
+
+    gh = GitHubClient()
+    try:
+        for blocked_port_url in (
+            "https://api.example.com:8443/openapi.json",
+            "https://api.example.com:8080/openapi.json",
+            "https://api.example.com:22/openapi.json",
+            "https://api.example.com:0/openapi.json",
+        ):
+            with pytest.raises(ValueError, match="port"):
+                gh.fetch_spec(blocked_port_url, allow_local_files=False)
+    finally:
+        gh.close()
+
+    # Verify HTTPS_PROXY / HTTP_PROXY are ignored (trust_env=False) and explicit port allowlist works
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("PATCHPR_ALLOWED_SPEC_PORTS", "8443")
+
+    created_clients: list[httpx.Client] = []
+    seen_requests: list[httpx.Request] = []
+    real_httpx_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(200, text="openapi: 3.0.3\ninfo:\n  title: Direct\n  version: '1'\npaths: {}\n")
+
+    def spy_client(*args, **kwargs):
+        assert kwargs.get("trust_env") is False, "Spec-fetching httpx.Client must set trust_env=False"
+        client = real_httpx_client(
+            transport=httpx.MockTransport(handler),
+            timeout=kwargs.get("timeout", 30.0),
+            follow_redirects=False,
+            trust_env=bool(kwargs.get("trust_env", True)),
+        )
+        created_clients.append(client)
+        return client
+
+    gh_direct = GitHubClient()
+    monkeypatch.setattr("patchpr.integrations.github.client.httpx.Client", spy_client)
+
+    try:
+        body = gh_direct.fetch_spec("https://api.example.com:8443/openapi.json", allow_local_files=False)
+    finally:
+        gh_direct.close()
+
+    assert "title: Direct" in body
+    assert len(created_clients) >= 1
+    for c in created_clients:
+        assert c.trust_env is False
+        assert c._mounts == {}
+    assert len(seen_requests) == 1
+    assert str(seen_requests[0].url) == "https://93.184.216.34:8443/openapi.json"
+    assert seen_requests[0].headers["host"] == "api.example.com:8443"
+    assert seen_requests[0].extensions.get("sni_hostname") == "api.example.com"
 
 
 def test_branches_rejects_unexpected_files_and_no_credentials_in_git_argv(

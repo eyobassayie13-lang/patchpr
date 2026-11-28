@@ -75,7 +75,7 @@ def validate_https_url_syntax(url: str) -> tuple[str, str, int]:
         raise ValueError(f"Disallowed hostname '{host or raw_host}'")
 
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError as exc:
         raise ValueError("URL contains an invalid port") from exc
     if not (1 <= port <= 65535):
@@ -223,6 +223,10 @@ class GitHubMigrationResult(BaseModel):
 
 class LeaseLostError(RuntimeError):
     """Raised when a worker loses its DB lease before an irreversible GitHub operation."""
+
+
+class SpecProvenanceMismatchError(RuntimeError):
+    """Raised when recorded OpenAPI spec SHA-256 provenance conflicts with new or mutated content."""
 
 
 class JobStatus(str, Enum):

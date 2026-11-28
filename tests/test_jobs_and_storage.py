@@ -1018,3 +1018,64 @@ def test_spec_provenance_snapshots_size_cap_and_idempotent_schema_upgrade(
         assert snap is not None and snap.content_text == old_yaml
     finally:
         db.close()
+
+
+def test_postgres_live_safety_guards_and_no_global_delete(monkeypatch: pytest.MonkeyPatch):
+    """Verify postgres_live test refuses DATABASE_URL, requires test DB name or confirmation, and has no global DELETE."""
+    from tests.integration.test_postgres_live import (
+        _get_test_db_url,
+        validate_test_database_url,
+    )
+
+    pg_test_source = Path("tests/integration/test_postgres_live.py").read_text(encoding="utf-8")
+    assert "DELETE FROM migration_jobs" not in pg_test_source
+    assert "CREATE SCHEMA" in pg_test_source
+    assert "DROP SCHEMA IF EXISTS" in pg_test_source
+
+    # 1. Refuses if PATCHPR_TEST_DATABASE_URL matches DATABASE_URL (exact or normalized)
+    with pytest.raises(RuntimeError, match="matches DATABASE_URL"):
+        validate_test_database_url(
+            "postgresql://u:p@db.example.com/patchpr_test?sslmode=require",
+            prod_url="postgresql://u:p@db.example.com/patchpr_test?sslmode=require",
+        )
+    with pytest.raises(RuntimeError, match="same database as DATABASE_URL"):
+        validate_test_database_url(
+            "postgres://u:p@db.example.com:5432/patchpr_test",
+            prod_url="postgresql://u:p@db.example.com/patchpr_test?channel_binding=require",
+        )
+
+    # 2. Refuses non-'test' database name without explicit confirmation
+    with pytest.raises(RuntimeError, match="PATCHPR_CONFIRM_DISPOSABLE_TEST_DB=1"):
+        validate_test_database_url(
+            "postgresql://u:p@db.example.com/neondb",
+            prod_url="postgresql://u:p@other.example.com/prod",
+            confirm_disposable=False,
+        )
+
+    # 3. Allows case-insensitive 'test' DB name or explicit confirmation (when distinct from DATABASE_URL)
+    assert (
+        validate_test_database_url(
+            "postgresql://u:p@db.example.com/PatchPR_TeSt_DB",
+            prod_url="postgresql://u:p@db.example.com/neondb",
+        )
+        == "postgresql://u:p@db.example.com/PatchPR_TeSt_DB"
+    )
+    assert (
+        validate_test_database_url(
+            "postgresql://u:p@db.example.com/staging_scratch",
+            prod_url="postgresql://u:p@db.example.com/neondb",
+            confirm_disposable=True,
+        )
+        == "postgresql://u:p@db.example.com/staging_scratch"
+    )
+
+    # 4. _get_test_db_url enforces env-based guards too
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example.com/neondb")
+    monkeypatch.setenv("PATCHPR_TEST_DATABASE_URL", "postgresql://u:p@db.example.com/neondb")
+    monkeypatch.setenv("PATCHPR_CONFIRM_DISPOSABLE_TEST_DB", "1")
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        _get_test_db_url()
+
+    monkeypatch.setenv("PATCHPR_TEST_DATABASE_URL", "postgresql://u:p@db.example.com/patchpr_test")
+    monkeypatch.delenv("PATCHPR_CONFIRM_DISPOSABLE_TEST_DB", raising=False)
+    assert _get_test_db_url() == "postgresql://u:p@db.example.com/patchpr_test"

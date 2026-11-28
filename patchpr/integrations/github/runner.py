@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
+from patchpr.differ import compute_spec_sha256, diff_openapi_specs, load_spec_with_sha256
 from patchpr.integrations.github.branches import prepare_and_push_migration_branch
 from patchpr.integrations.github.client import (
     GitHubClient,
@@ -20,6 +20,7 @@ from patchpr.models import (
     LeaseLostError,
     MigrationOutcome,
     MigrationResult,
+    SpecProvenanceMismatchError,
 )
 from patchpr.pipeline import run_pipeline
 from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
@@ -47,6 +48,10 @@ def run_github_pr_migration(
     sandbox_mode: str = "docker",
     lease_check: Optional[Callable[[], bool]] = None,
     on_specs_fetched: Optional[Callable[..., None]] = None,
+    expected_old_spec_sha256: Optional[str] = None,
+    expected_new_spec_sha256: Optional[str] = None,
+    old_spec_content: Optional[str] = None,
+    new_spec_content: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -112,10 +117,36 @@ def run_github_pr_migration(
             sandbox_mode=resolved_sandbox_mode,
             lease_check=lease_check,
             on_specs_fetched=on_specs_fetched,
+            expected_old_spec_sha256=expected_old_spec_sha256,
+            expected_new_spec_sha256=expected_new_spec_sha256,
+            old_spec_content=old_spec_content,
+            new_spec_content=new_spec_content,
         )
     finally:
         if owns_client:
             gh_client.close()
+
+
+def _verify_spec_sha256(
+    spec_text: str,
+    expected_sha256: Optional[str],
+    *,
+    label: str,
+    from_snapshot: bool,
+) -> str:
+    actual_sha256 = compute_spec_sha256(spec_text)
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        if from_snapshot:
+            raise SpecProvenanceMismatchError(
+                f"Stored {label} spec snapshot hash mismatch "
+                f"(expected {expected_sha256}, got {actual_sha256}); exact retry is impossible."
+            )
+        raise SpecProvenanceMismatchError(
+            f"Remote {label} spec changed since original attempt "
+            f"(expected {expected_sha256}, got {actual_sha256}) and no snapshot was stored; "
+            "exact retry is impossible."
+        )
+    return actual_sha256
 
 
 def _execute_github_pr_migration(
@@ -136,16 +167,40 @@ def _execute_github_pr_migration(
     sandbox_mode: str = "docker",
     lease_check: Optional[Callable[[], bool]] = None,
     on_specs_fetched: Optional[Callable[..., None]] = None,
+    expected_old_spec_sha256: Optional[str] = None,
+    expected_new_spec_sha256: Optional[str] = None,
+    old_spec_content: Optional[str] = None,
+    new_spec_content: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
-        # Step 1: Fetch & diff specs
-        old_spec_text = gh_client.fetch_spec(
-            old_spec_source, allow_local_files=allow_local_files
+        # Step 1: Resolve specs (immutable snapshot replay or remote fetch) & verify provenance
+        if old_spec_content is not None:
+            old_spec_text = old_spec_content
+        else:
+            old_spec_text = gh_client.fetch_spec(
+                old_spec_source, allow_local_files=allow_local_files
+            )
+        _verify_spec_sha256(
+            old_spec_text,
+            expected_old_spec_sha256,
+            label="old",
+            from_snapshot=old_spec_content is not None,
         )
-        new_spec_text = gh_client.fetch_spec(
-            new_spec_source, allow_local_files=allow_local_files
+
+        if new_spec_content is not None:
+            new_spec_text = new_spec_content
+        else:
+            new_spec_text = gh_client.fetch_spec(
+                new_spec_source, allow_local_files=allow_local_files
+            )
+        _verify_spec_sha256(
+            new_spec_text,
+            expected_new_spec_sha256,
+            label="new",
+            from_snapshot=new_spec_content is not None,
         )
+
         old_spec, old_spec_sha256 = load_spec_with_sha256(
             old_spec_text, allow_local_files=False
         )
@@ -162,6 +217,17 @@ def _execute_github_pr_migration(
                 retrieved_at=spec_retrieved_at,
             )
         changes = diff_openapi_specs(old_spec, new_spec)
+    except SpecProvenanceMismatchError as exc:
+        err_msg = redact_secret(str(exc), secrets_to_redact)
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="spec_provenance",
+            error_message=err_msg,
+            old_spec_sha256=expected_old_spec_sha256,
+            new_spec_sha256=expected_new_spec_sha256,
+        )
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
         return GitHubMigrationResult(

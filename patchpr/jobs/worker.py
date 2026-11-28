@@ -16,6 +16,7 @@ import uuid
 
 from dotenv import find_dotenv, load_dotenv
 
+from patchpr.differ import compute_spec_sha256
 from patchpr.integrations.github import client as _gh_client
 from patchpr.integrations.github import pull_requests as _gh_pull_requests
 from patchpr.integrations.github.runner import run_github_pr_migration
@@ -29,6 +30,7 @@ from patchpr.models import (
     LeaseLostError,
     MigrationJob,
     PatchEdit,
+    SpecProvenanceMismatchError,
 )
 from patchpr.sandbox.executor import resolve_sandbox_mode
 from patchpr.storage.database import Database
@@ -87,11 +89,34 @@ class MigrationWorker:
         self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self.heartbeat_interval = heartbeat_interval
 
+    def _resolve_spec_replay(
+        self, recorded_sha: Optional[str], label: str
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Loads and verifies an immutable stored spec snapshot for replay, if present."""
+        if not recorded_sha:
+            return None, None
+        snap_text = self.manager.get_spec_snapshot_text(recorded_sha)
+        if snap_text is None:
+            return None, recorded_sha
+        actual_sha = compute_spec_sha256(snap_text)
+        if actual_sha != recorded_sha:
+            raise SpecProvenanceMismatchError(
+                f"Stored {label} spec snapshot hash mismatch "
+                f"(expected {recorded_sha}, got {actual_sha}); exact retry is impossible."
+            )
+        return snap_text, recorded_sha
+
     def _invoke_runner(
         self,
         job: MigrationJob,
         lease_check: Optional[Callable[[], bool]] = None,
     ) -> GitHubMigrationResult:
+        old_content, expected_old_sha = self._resolve_spec_replay(
+            job.old_spec_sha256, "old"
+        )
+        new_content, expected_new_sha = self._resolve_spec_replay(
+            job.new_spec_sha256, "new"
+        )
         kwargs: dict[str, Any] = {
             "old_spec_source": job.old_spec_source,
             "new_spec_source": job.new_spec_source,
@@ -103,6 +128,24 @@ class MigrationWorker:
             param.kind == inspect.Parameter.VAR_KEYWORD
             for param in sig.parameters.values()
         )
+        if old_content is not None:
+            if accepts_var_kw or "old_spec_content" in sig.parameters:
+                kwargs["old_spec_content"] = old_content
+            else:
+                kwargs["old_spec_source"] = old_content
+        if new_content is not None:
+            if accepts_var_kw or "new_spec_content" in sig.parameters:
+                kwargs["new_spec_content"] = new_content
+            else:
+                kwargs["new_spec_source"] = new_content
+        if expected_old_sha is not None and (
+            accepts_var_kw or "expected_old_spec_sha256" in sig.parameters
+        ):
+            kwargs["expected_old_spec_sha256"] = expected_old_sha
+        if expected_new_sha is not None and (
+            accepts_var_kw or "expected_new_spec_sha256" in sig.parameters
+        ):
+            kwargs["expected_new_spec_sha256"] = expected_new_sha
         if accepts_var_kw or "branch_name_override" in sig.parameters:
             kwargs["branch_name_override"] = (
                 job.migration_branch or f"patchpr/api-migration-{job.id[:8]}"
@@ -449,6 +492,20 @@ class MigrationWorker:
                     job.id,
                     stage="lease",
                     error_message=safe_error,
+                    expected_claimed_by=self.worker_id,
+                )
+            except Exception:
+                return None
+        except SpecProvenanceMismatchError as exc:
+            safe_error = sanitize_text(str(exc)) or type(exc).__name__
+            logger.warning("Worker %s provenance mismatch for job %s: %s", self.worker_id, job.id, safe_error)
+            if not self.manager.verify_lease_ownership(job.id, self.worker_id):
+                return None
+            try:
+                return self.manager.mark_needs_review(
+                    job.id,
+                    reason=safe_error,
+                    stage="spec_provenance",
                     expected_claimed_by=self.worker_id,
                 )
             except Exception:

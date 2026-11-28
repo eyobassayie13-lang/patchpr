@@ -15,6 +15,7 @@ from patchpr.models import (
     JobStatus,
     MigrationJob,
     PullRequestRecord,
+    SpecProvenanceMismatchError,
     SpecSnapshot,
     validate_repo_slug,
 )
@@ -718,20 +719,42 @@ class JobRepository:
                 if migration_branch is not None
                 else current_row.get("migration_branch")
             )
+            existing_old_sha = current_row.get("old_spec_sha256")
+            existing_new_sha = current_row.get("new_spec_sha256")
+            if (
+                existing_old_sha is not None
+                and old_spec_sha256 is not None
+                and existing_old_sha != old_spec_sha256
+            ):
+                raise SpecProvenanceMismatchError(
+                    f"Job '{job_id}' already recorded old_spec_sha256={existing_old_sha}, "
+                    f"cannot overwrite with {old_spec_sha256}"
+                )
+            if (
+                existing_new_sha is not None
+                and new_spec_sha256 is not None
+                and existing_new_sha != new_spec_sha256
+            ):
+                raise SpecProvenanceMismatchError(
+                    f"Job '{job_id}' already recorded new_spec_sha256={existing_new_sha}, "
+                    f"cannot overwrite with {new_spec_sha256}"
+                )
+
             next_old_spec_sha = (
                 old_spec_sha256
                 if old_spec_sha256 is not None
-                else current_row.get("old_spec_sha256")
+                else existing_old_sha
             )
             next_new_spec_sha = (
                 new_spec_sha256
                 if new_spec_sha256 is not None
-                else current_row.get("new_spec_sha256")
+                else existing_new_sha
             )
+            existing_retrieved = current_row.get("spec_retrieved_at")
             next_retrieved_raw = (
-                _to_ts(spec_retrieved_at)
-                if spec_retrieved_at is not None
-                else current_row.get("spec_retrieved_at")
+                existing_retrieved
+                if existing_retrieved is not None
+                else (_to_ts(spec_retrieved_at) if spec_retrieved_at is not None else None)
             )
             next_retrieved_ts = (
                 _to_ts(next_retrieved_raw)
@@ -931,6 +954,11 @@ class JobRepository:
             )
             return self._row_to_snapshot(row) if row else None
 
+    def get_spec_snapshot_text(self, sha256: str) -> Optional[str]:
+        """Returns stored OpenAPI spec content_text for sha256, or None if unavailable."""
+        snapshot = self.get_spec_snapshot(sha256)
+        return snapshot.content_text if snapshot is not None else None
+
     def record_spec_provenance(
         self,
         job_id: str,
@@ -965,6 +993,19 @@ class JobRepository:
             ):
                 return None
 
+            existing_old = current_row.get("old_spec_sha256")
+            existing_new = current_row.get("new_spec_sha256")
+            if existing_old is not None and existing_old != old_spec_sha256:
+                raise SpecProvenanceMismatchError(
+                    f"Job '{job_id}' already recorded old_spec_sha256={existing_old}, "
+                    f"cannot overwrite with {old_spec_sha256}"
+                )
+            if existing_new is not None and existing_new != new_spec_sha256:
+                raise SpecProvenanceMismatchError(
+                    f"Job '{job_id}' already recorded new_spec_sha256={existing_new}, "
+                    f"cannot overwrite with {new_spec_sha256}"
+                )
+
             if old_spec_text is not None:
                 self._save_spec_snapshot_tx(
                     tx=tx,
@@ -982,6 +1023,12 @@ class JobRepository:
                     retrieved_at=ts_dt,
                 )
 
+            existing_retrieved = current_row.get("spec_retrieved_at")
+            next_retrieved_ts = (
+                _to_ts(existing_retrieved)
+                if isinstance(existing_retrieved, datetime)
+                else (existing_retrieved if existing_retrieved is not None else ts_str)
+            )
             now_ts = _to_ts(_utc_now())
             updated = tx.fetchone(
                 """
@@ -993,12 +1040,12 @@ class JobRepository:
                 WHERE id = ?
                 RETURNING *
                 """,
-                (old_spec_sha256, new_spec_sha256, ts_str, now_ts, job_id),
+                (old_spec_sha256, new_spec_sha256, next_retrieved_ts, now_ts, job_id),
             )
             assert updated is not None
             if (
-                current_row.get("old_spec_sha256") != old_spec_sha256
-                or current_row.get("new_spec_sha256") != new_spec_sha256
+                existing_old != old_spec_sha256
+                or existing_new != new_spec_sha256
             ):
                 self._append_event_tx(
                     tx,
@@ -1007,7 +1054,7 @@ class JobRepository:
                     details={
                         "old_spec_sha256": old_spec_sha256,
                         "new_spec_sha256": new_spec_sha256,
-                        "spec_retrieved_at": ts_str,
+                        "spec_retrieved_at": next_retrieved_ts,
                     },
                     created_at=ts_dt,
                 )

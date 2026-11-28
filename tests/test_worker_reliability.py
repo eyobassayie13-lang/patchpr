@@ -578,3 +578,253 @@ def test_requeue_job_api_and_pr_only_resume_skips_llm(
             assert nr_retry.json()["claimed_by"] is None
     finally:
         db.close()
+
+
+def test_retry_replays_immutable_spec_snapshots_after_remote_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Attempt 1 persists snapshots then fails push; retry uses stored snapshots even after remote URLs mutate."""
+    import hashlib
+    import socket
+    from patchpr.storage.repositories import SpecProvenanceMismatchError
+
+    db, repo, queue, manager = _setup_db(tmp_path)
+    bare_path, _ = _create_bare_repo(tmp_path)
+
+    old_url = "https://specs.example.com/v1/openapi.yaml"
+    new_url = "https://specs.example.com/v2/openapi.yaml"
+    remote_specs: dict[str, str] = {
+        old_url: OLD_SPEC,
+        new_url: NEW_SPEC,
+    }
+    fetch_calls: list[str] = []
+
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_snapshot_replay_tok_123")
+
+    real_httpx_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/snap-replay/pulls":
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            if request.method == "POST":
+                return httpx.Response(
+                    201,
+                    json={"number": 88, "html_url": "https://github.com/acme/snap-replay/pull/88"},
+                )
+        raise AssertionError(f"Unexpected GitHub API call: {request.method} {request.url}")
+
+    def spy_fetch(self, source: str, *, allow_local_files: bool = True) -> str:
+        assert allow_local_files is False
+        fetch_calls.append(source)
+        return remote_specs[source]
+
+    monkeypatch.setattr("patchpr.integrations.github.client.GitHubClient.fetch_spec", spy_fetch)
+    monkeypatch.setattr(
+        "patchpr.integrations.github.runner.GitHubClient",
+        lambda token=None, api_base="https://api.github.com": GitHubClient(
+            token=token,
+            api_base=api_base,
+            client=real_httpx_client(
+                transport=httpx.MockTransport(handler),
+                headers={"Authorization": f"Bearer {token}"} if token else {},
+            ),
+        ),
+    )
+
+    edit = PatchEdit(
+        file_path="client.py",
+        search_block='    return "/v1/users"',
+        replace_block='    return "/v2/users"',
+    )
+
+    try:
+        job, _ = queue.enqueue_job(
+            repo_slug="acme/snap-replay",
+            old_spec_source=old_url,
+            new_spec_source=new_url,
+            base_branch="main",
+        )
+
+        # Attempt 1: fetches specs, records snapshots, verifies patch, then fails at git push
+        worker1 = MigrationWorker(
+            queue=queue,
+            manager=manager,
+            runner=lambda **kw: run_github_pr_migration(
+                **kw,
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+            ),
+            worker_id="worker-attempt-1",
+            sandbox_mode="local",
+        )
+        with (
+            patch("patchpr.pipeline.generate_patches", return_value=[edit]),
+            patch(
+                "patchpr.integrations.github.runner.prepare_and_push_migration_branch",
+                side_effect=RuntimeError("simulated git push failure"),
+            ),
+        ):
+            res1 = worker1.process_once()
+
+        assert res1 is not None
+        assert res1.status == JobStatus.FAILED
+        assert res1.error_stage == "push"
+        expected_old_sha = hashlib.sha256(OLD_SPEC.encode("utf-8")).hexdigest()
+        expected_new_sha = hashlib.sha256(NEW_SPEC.encode("utf-8")).hexdigest()
+        assert res1.old_spec_sha256 == expected_old_sha
+        assert res1.new_spec_sha256 == expected_new_sha
+        assert fetch_calls == [old_url, new_url]
+
+        # record_spec_provenance must NEVER silently overwrite recorded hashes
+        with pytest.raises(SpecProvenanceMismatchError):
+            repo.record_spec_provenance(
+                job.id,
+                old_spec_sha256="0" * 64,
+                new_spec_sha256=expected_new_sha,
+            )
+
+        # Mutate remote URLs to completely different OpenAPI content before retry!
+        mutated_old = OLD_SPEC.replace("/v1/users", "/v1/completely_different")
+        mutated_new = NEW_SPEC.replace("/v2/users", "/v2/completely_different")
+        remote_specs[old_url] = mutated_old
+        remote_specs[new_url] = mutated_new
+        fetch_calls.clear()
+
+        # Requeue and retry
+        requeued = manager.requeue_job(job.id)
+        assert requeued.status == JobStatus.QUEUED
+
+        worker2 = MigrationWorker(
+            queue=queue,
+            manager=manager,
+            runner=lambda **kw: run_github_pr_migration(
+                **kw,
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+            ),
+            worker_id="worker-attempt-2",
+            sandbox_mode="local",
+        )
+        with patch("patchpr.pipeline.generate_patches", return_value=[edit]):
+            res2 = worker2.process_once()
+
+        assert res2 is not None
+        assert res2.status == JobStatus.PR_CREATED
+        assert res2.old_spec_sha256 == expected_old_sha
+        assert res2.new_spec_sha256 == expected_new_sha
+        assert fetch_calls == []  # Never hit mutated remote URLs on retry!
+        pr = manager.get_pull_request(job.id)
+        assert pr is not None and pr.pr_number == 88
+    finally:
+        db.close()
+
+
+def test_retry_oversized_spec_without_snapshot_fails_closed_when_remote_mutates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """When >5 MB spec has hash recorded without stored snapshot, remote mutation on retry fails closed."""
+    import hashlib
+    from patchpr.storage.repositories import MAX_SPEC_SNAPSHOT_BYTES
+
+    db, _repo, queue, manager = _setup_db(tmp_path)
+    bare_path, _ = _create_bare_repo(tmp_path)
+
+    oversized_old = json.dumps(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Oversized API", "version": "1.0.0"},
+            "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+            "x-padding": "a" * (MAX_SPEC_SNAPSHOT_BYTES + 1024),
+        }
+    )
+    assert len(oversized_old.encode("utf-8")) > MAX_SPEC_SNAPSHOT_BYTES
+
+    old_url = "https://specs.example.com/big/v1.json"
+    new_url = "https://specs.example.com/big/v2.yaml"
+    remote_specs: dict[str, str] = {
+        old_url: oversized_old,
+        new_url: NEW_SPEC,
+    }
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_oversized_replay_tok_123")
+    monkeypatch.setattr(
+        "patchpr.integrations.github.client.GitHubClient.fetch_spec",
+        lambda self, source, *, allow_local_files=True: remote_specs[source],
+    )
+
+    edit = PatchEdit(
+        file_path="client.py",
+        search_block='    return "/v1/users"',
+        replace_block='    return "/v2/users"',
+    )
+
+    try:
+        job, _ = queue.enqueue_job(
+            repo_slug="acme/big-replay",
+            old_spec_source=old_url,
+            new_spec_source=new_url,
+            base_branch="main",
+        )
+
+        worker1 = MigrationWorker(
+            queue=queue,
+            manager=manager,
+            runner=lambda **kw: run_github_pr_migration(
+                **kw,
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+            ),
+            worker_id="worker-big-1",
+            sandbox_mode="local",
+        )
+        with (
+            patch("patchpr.pipeline.generate_patches", return_value=[edit]),
+            patch(
+                "patchpr.integrations.github.runner.prepare_and_push_migration_branch",
+                side_effect=RuntimeError("push timeout"),
+            ),
+        ):
+            res1 = worker1.process_once()
+
+        assert res1 is not None
+        assert res1.status == JobStatus.FAILED
+        assert res1.error_stage == "push"
+        expected_old_sha = hashlib.sha256(oversized_old.encode("utf-8")).hexdigest()
+        assert res1.old_spec_sha256 == expected_old_sha
+        snap_row = manager.get_spec_snapshot(expected_old_sha)
+        assert snap_row is not None and snap_row.content_text is None
+
+        # Mutate oversized remote spec before retry
+        remote_specs[old_url] = oversized_old.replace("/v1/users", "/v1/mutated_users")
+        manager.requeue_job(job.id)
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("Must fail closed on provenance mismatch without cloning or patching!")
+
+        monkeypatch.setattr("patchpr.integrations.github.runner.clone_workspace", fail_if_called)
+        monkeypatch.setattr("patchpr.pipeline.generate_patches", fail_if_called)
+
+        worker2 = MigrationWorker(
+            queue=queue,
+            manager=manager,
+            runner=lambda **kw: run_github_pr_migration(
+                **kw,
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+            ),
+            worker_id="worker-big-2",
+            sandbox_mode="local",
+        )
+        res2 = worker2.process_once()
+        assert res2 is not None
+        assert res2.status == JobStatus.NEEDS_REVIEW
+        assert res2.error_stage == "spec_provenance"
+        assert res2.old_spec_sha256 == expected_old_sha
+        assert res2.error_message is not None
+        assert "snapshot" in res2.error_message.lower()
+    finally:
+        db.close()

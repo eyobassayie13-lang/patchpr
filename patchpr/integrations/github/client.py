@@ -80,12 +80,48 @@ def secrets_for_redaction(token: Optional[str]) -> list[Optional[str]]:
     return [token, github_basic_auth_b64(token)]
 
 
+def _resolve_allowed_spec_ports(
+    allowed_ports: Optional[Iterable[int]] = None,
+) -> set[int]:
+    """Resolves permitted HTTPS ports for spec fetches (port 443 only by default)."""
+    if allowed_ports is not None:
+        ports = {int(port) for port in allowed_ports}
+    else:
+        raw_env = os.environ.get("PATCHPR_ALLOWED_SPEC_PORTS", "").strip()
+        if not raw_env:
+            return {443}
+        ports = {443}
+        for part in raw_env.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            try:
+                port_val = int(token)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid port '{token}' in PATCHPR_ALLOWED_SPEC_PORTS"
+                ) from exc
+            ports.add(port_val)
+
+    for port in ports:
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Out-of-range spec port '{port}'")
+    return ports
+
+
 def validate_external_https_url(
     url: str,
     allowed_hosts: Optional[set[str]] = None,
-) -> str:
-    """Validates an external HTTPS URL against SSRF, host allowlist, and non-public IP ranges."""
-    normalized_url, host, _port = validate_https_url_syntax(url)
+    allowed_ports: Optional[Iterable[int]] = None,
+) -> tuple[str, str, int, str]:
+    """Validates an external HTTPS URL and returns (url, host, port, validated_ipv4)."""
+    normalized_url, host, port = validate_https_url_syntax(url)
+
+    effective_ports = _resolve_allowed_spec_ports(allowed_ports)
+    if port not in effective_ports:
+        raise ValueError(
+            f"Spec port {port} is not on the allowed ports list"
+        )
 
     effective_allowed: Optional[set[str]]
     if allowed_hosts is not None:
@@ -102,20 +138,28 @@ def validate_external_https_url(
         raise ValueError(f"Spec host '{host}' is not on the allowed hosts list")
 
     try:
-        addr_infos = socket.getaddrinfo(host, 443)
+        addr_infos = socket.getaddrinfo(host, port)
     except socket.gaierror as exc:
         raise ValueError(f"Could not resolve hostname '{host}'") from exc
 
     if not addr_infos:
         raise ValueError(f"Hostname '{host}' did not resolve to any IP address")
 
+    ipv4_candidates: list[str] = []
     for info in addr_infos:
         raw_ip = info[4][0].split("%", 1)[0]
         ip_obj = ipaddress.ip_address(raw_ip)
         if is_disallowed_ip(ip_obj):
             raise ValueError(f"Disallowed non-public IP '{raw_ip}' resolved for host '{host}'")
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            ip_str = str(ip_obj)
+            if ip_str not in ipv4_candidates:
+                ipv4_candidates.append(ip_str)
 
-    return normalized_url
+    if not ipv4_candidates:
+        raise ValueError(f"Hostname '{host}' did not resolve to any public IPv4 address")
+
+    return normalized_url, host, port, ipv4_candidates[0]
 
 
 def resolve_github_token(
@@ -324,16 +368,60 @@ class GitHubClient:
             chunks.append(chunk)
         return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
 
+    @staticmethod
+    def _new_direct_spec_client(
+        headers: Optional[dict[str, str]] = None,
+    ) -> httpx.Client:
+        # Direct validated IPv4 egress only; trust_env=False prevents HTTP_PROXY/HTTPS_PROXY bypass.
+        kwargs: dict[str, Any] = {
+            "transport": httpx.HTTPTransport(local_address="0.0.0.0"),
+            "timeout": 30.0,
+            "follow_redirects": False,
+            "trust_env": False,
+        }
+        if headers is not None:
+            kwargs["headers"] = headers
+        return httpx.Client(**kwargs)
+
+    @staticmethod
+    def _stream_pinned_request(
+        client: httpx.Client,
+        validated_url: str,
+        host: str,
+        port: int,
+        pinned_ip: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        params: Optional[dict[str, str]] = None,
+    ) -> Any:
+        """Streams GET to the pinned IPv4 address while preserving Host header and TLS SNI."""
+        parsed = urlparse(validated_url)
+        path = parsed.path or "/"
+        path_and_query = f"{path}?{parsed.query}" if parsed.query else path
+        pinned_url = f"https://{pinned_ip}:{port}{path_and_query}"
+        req_headers = dict(headers or {})
+        req_headers["Host"] = host if port == 443 else f"{host}:{port}"
+        # httpcore>=1.0 expects str for extensions["sni_hostname"] (ssl.wrap_socket server_hostname).
+        extensions = {"sni_hostname": host}
+        stream_kwargs: dict[str, Any] = {
+            "headers": req_headers,
+            "extensions": extensions,
+            "follow_redirects": False,
+        }
+        if params is not None:
+            stream_kwargs["params"] = params
+        return client.stream("GET", pinned_url, **stream_kwargs)
+
     def _fetch_spec_url(self, url: str) -> str:
-        """Fetches an external HTTPS spec URL with SSRF validation, manual redirects, and size cap."""
+        """Fetches an external HTTPS spec URL with IP pinning, strict port check, and direct egress."""
         current_url = url
         api_host = (urlparse(self.api_base).hostname or "").lower()
 
         for hop in range(MAX_SPEC_REDIRECTS + 1):
-            validated_url = validate_external_https_url(current_url)
+            validated_url, host, port, pinned_ip = validate_external_https_url(current_url)
             parsed = urlparse(validated_url)
-            host = (parsed.hostname or "").lower()
             raw_match = self._parse_raw_github_url(parsed) if self.token else None
+            plain_client: Optional[httpx.Client] = None
 
             if raw_match is not None:
                 owner, repo, ref, file_path = raw_match
@@ -341,14 +429,26 @@ class GitHubClient:
                 headers = {"Accept": "application/vnd.github.raw+json"}
                 if "Authorization" not in self._client.headers:
                     headers["Authorization"] = f"Bearer {self.token}"
-                stream_cm = self._client.stream(
-                    "GET",
-                    api_url,
-                    params={"ref": ref},
-                    headers=headers,
-                    follow_redirects=False,
-                )
-                plain_client = None
+                if self._owned_client:
+                    api_validated, api_h, api_port, api_ip = validate_external_https_url(api_url)
+                    plain_client = self._new_direct_spec_client(dict(self._client.headers))
+                    stream_cm = self._stream_pinned_request(
+                        plain_client,
+                        api_validated,
+                        api_h,
+                        api_port,
+                        api_ip,
+                        headers=headers,
+                        params={"ref": ref},
+                    )
+                else:
+                    stream_cm = self._client.stream(
+                        "GET",
+                        api_url,
+                        params={"ref": ref},
+                        headers=headers,
+                        follow_redirects=False,
+                    )
             elif (
                 host
                 and host in {api_host, "api.github.com"}
@@ -360,24 +460,32 @@ class GitHubClient:
                     headers["Accept"] = "application/vnd.github.raw+json"
                 if self.token and "Authorization" not in self._client.headers:
                     headers["Authorization"] = f"Bearer {self.token}"
-                stream_cm = self._client.stream(
-                    "GET",
-                    validated_url,
-                    headers=headers or None,
-                    follow_redirects=False,
-                )
-                plain_client = None
+                if self._owned_client:
+                    plain_client = self._new_direct_spec_client(dict(self._client.headers))
+                    stream_cm = self._stream_pinned_request(
+                        plain_client,
+                        validated_url,
+                        host,
+                        port,
+                        pinned_ip,
+                        headers=headers,
+                    )
+                else:
+                    stream_cm = self._client.stream(
+                        "GET",
+                        validated_url,
+                        headers=headers or None,
+                        follow_redirects=False,
+                    )
             else:
                 # Plain IPv4 request without GitHub Authorization header to prevent token leaks.
-                plain_client = httpx.Client(
-                    transport=httpx.HTTPTransport(local_address="0.0.0.0"),
-                    timeout=30.0,
-                    follow_redirects=False,
-                )
-                stream_cm = plain_client.stream(
-                    "GET",
+                plain_client = self._new_direct_spec_client()
+                stream_cm = self._stream_pinned_request(
+                    plain_client,
                     validated_url,
-                    follow_redirects=False,
+                    host,
+                    port,
+                    pinned_ip,
                 )
 
             try:

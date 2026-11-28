@@ -5,6 +5,15 @@ All notable changes to PatchPR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-11-29
+
+### Fixed
+- **Postgres Live Test Isolation & DB Safety Guards (`tests/integration/test_postgres_live.py`):** Removed global `DELETE FROM migration_jobs` cleanup, added fail-closed checks refusing runs when `PATCHPR_TEST_DATABASE_URL` matches `DATABASE_URL` or targets a non-`test` database without `PATCHPR_CONFIRM_DISPOSABLE_TEST_DB=1`, and isolated execution inside a disposable per-run PostgreSQL schema (`CREATE SCHEMA patchpr_test_<run_tag>` / `DROP SCHEMA ... CASCADE`).
+- **Immutable Spec Snapshot Replay (`patchpr/storage/repositories.py`, `patchpr/jobs/worker.py`, `patchpr/integrations/github/runner.py`):** Prevented `record_spec_provenance()` and job transitions from overwriting recorded SHA-256 spec hashes (`SpecProvenanceMismatchError`), replayed stored `spec_snapshots` with SHA-256 verification on retries without re-fetching mutable URLs, and failed closed (`needs_review` at `spec_provenance`) when a >5 MB spec without a stored snapshot mutates remotely.
+
+### Security
+- **SSRF DNS-Rebinding, Port & Proxy Hardening (`patchpr/integrations/github/client.py`):** Restricted spec fetches to HTTPS port `443` by default (configurable via `PATCHPR_ALLOWED_SPEC_PORTS`), enforced `trust_env=False` on SSRF-protected spec-fetching `httpx.Client` instances to block ambient proxy bypass, and eliminated DNS-rebinding TOCTOU by returning the validated public IPv4 from `validate_external_https_url()` and pinning TCP connections directly to that IP with `Host` and TLS `sni_hostname` headers across every redirect hop.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

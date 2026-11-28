@@ -96,6 +96,10 @@ class JobManager:
         """Fetches a content-addressed OpenAPI spec snapshot by SHA-256."""
         return self.repository.get_spec_snapshot(sha256)
 
+    def get_spec_snapshot_text(self, sha256: str) -> Optional[str]:
+        """Returns stored OpenAPI spec content_text for sha256, or None if unavailable."""
+        return self.repository.get_spec_snapshot_text(sha256)
+
     def record_spec_provenance(
         self,
         job_id: str,

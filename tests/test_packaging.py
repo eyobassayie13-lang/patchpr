@@ -16,7 +16,7 @@ def test_version_sync_and_console_entrypoints():
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     project_meta = pyproject["project"]
 
-    assert patchpr.__version__ == "0.6.0"
+    assert patchpr.__version__ == "0.6.1"
     assert project_meta["version"] == patchpr.__version__
     assert create_app().version == patchpr.__version__
 

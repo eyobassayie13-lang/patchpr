@@ -132,6 +132,14 @@ def _from_ts(val: Optional[str | datetime]) -> Optional[datetime]:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
+class JobNotFoundError(ValueError):
+    """Raised when a requested migration job ID does not exist."""
+
+
+class InvalidJobTransitionError(ValueError):
+    """Raised when a job state transition is invalid for its current status."""
+
+
 class JobRepository:
     """Database repository for webhook deliveries, migration jobs, events, and PRs."""
 
@@ -160,6 +168,7 @@ class JobRepository:
                 old_spec_source TEXT NOT NULL,
                 new_spec_source TEXT NOT NULL,
                 commit_sha TEXT,
+                migration_branch TEXT,
                 status TEXT NOT NULL,
                 error_stage TEXT,
                 error_message TEXT,
@@ -201,6 +210,19 @@ class JobRepository:
         with self.db.transaction() as tx:
             for stmt in statements:
                 tx.execute(stmt)
+            if self.db.backend == "postgres":
+                tx.execute(
+                    "ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS migration_branch TEXT"
+                )
+            else:
+                cols = {
+                    str(r["name"])
+                    for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
+                }
+                if "migration_branch" not in cols:
+                    tx.execute(
+                        "ALTER TABLE migration_jobs ADD COLUMN migration_branch TEXT"
+                    )
 
     def _row_to_job(self, row: dict[str, Any]) -> MigrationJob:
         return MigrationJob(
@@ -211,6 +233,7 @@ class JobRepository:
             old_spec_source=str(row["old_spec_source"]),
             new_spec_source=str(row["new_spec_source"]),
             commit_sha=row["commit_sha"],
+            migration_branch=row.get("migration_branch"),
             status=JobStatus(row["status"]),
             error_stage=row["error_stage"],
             error_message=row["error_message"],
@@ -340,11 +363,11 @@ class JobRepository:
                 """
                 INSERT INTO migration_jobs (
                     id, delivery_id, repo_slug, base_branch,
-                    old_spec_source, new_spec_source, commit_sha,
+                    old_spec_source, new_spec_source, commit_sha, migration_branch,
                     status, error_stage, error_message,
                     claimed_by, lease_expires_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT (delivery_id) DO NOTHING
                 RETURNING *
                 """,
@@ -485,6 +508,103 @@ class JobRepository:
             )
             return self._row_to_job(updated)
 
+    def renew_job_lease(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: int = 300,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Atomically extends lease_expires_at only if job is still running and owned by worker_id."""
+        if not worker_id or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        if lease_seconds < 0:
+            raise ValueError("lease_seconds must be non-negative")
+
+        with self.db.transaction() as tx:
+            renew_time = now or _utc_now()
+            now_ts = _to_ts(renew_time)
+            lease_ts = _to_ts(renew_time + timedelta(seconds=lease_seconds))
+            updated = tx.fetchone(
+                """
+                UPDATE migration_jobs
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE id = ? AND status = ? AND claimed_by = ?
+                RETURNING id
+                """,
+                (lease_ts, now_ts, job_id, JobStatus.RUNNING.value, worker_id),
+            )
+            return updated is not None
+
+    def verify_lease_ownership(self, job_id: str, worker_id: str) -> bool:
+        """Returns True iff job_id is currently running and claimed by worker_id."""
+        if not worker_id or not worker_id.strip():
+            return False
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT status, claimed_by FROM migration_jobs WHERE id = ?",
+                (job_id,),
+            )
+            if row is None:
+                return False
+            return (
+                row["status"] == JobStatus.RUNNING.value
+                and row["claimed_by"] == worker_id
+            )
+
+    def requeue_job(self, job_id: str) -> MigrationJob:
+        """Requeues a failed or needs_review job back to queued without erasing prior audit history."""
+        with self.db.transaction() as tx:
+            if self.db.backend == "postgres":
+                current_row = tx.fetchone(
+                    "SELECT * FROM migration_jobs WHERE id = ? FOR UPDATE",
+                    (job_id,),
+                )
+            else:
+                current_row = tx.fetchone(
+                    "SELECT * FROM migration_jobs WHERE id = ?",
+                    (job_id,),
+                )
+
+            if current_row is None:
+                raise JobNotFoundError(f"Migration job '{job_id}' not found")
+
+            current_status = JobStatus(current_row["status"])
+            if current_status not in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW):
+                raise InvalidJobTransitionError(
+                    f"Job '{job_id}' in state '{current_status.value}' cannot be retried"
+                )
+
+            now = _utc_now()
+            now_ts = _to_ts(now)
+            updated = tx.fetchone(
+                """
+                UPDATE migration_jobs
+                SET status = ?,
+                    claimed_by = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                RETURNING *
+                """,
+                (JobStatus.QUEUED.value, now_ts, job_id),
+            )
+            assert updated is not None
+
+            self._append_event_tx(
+                tx,
+                job_id,
+                "job_requeued",
+                details={
+                    "status": JobStatus.QUEUED.value,
+                    "previous_status": current_status.value,
+                    "previous_error_stage": current_row["error_stage"],
+                    "migration_branch": current_row.get("migration_branch"),
+                },
+                created_at=now,
+            )
+            return self._row_to_job(updated)
+
     def transition_job(
         self,
         job_id: str,
@@ -495,6 +615,7 @@ class JobRepository:
         error_stage: Optional[str] = None,
         error_message: Optional[str] = None,
         commit_sha: Optional[str] = None,
+        migration_branch: Optional[str] = None,
         pull_request: Optional[dict[str, Any]] = None,
         clear_lease: bool = True,
         expected_claimed_by: Optional[str] = None,
@@ -513,7 +634,7 @@ class JobRepository:
                 )
 
             if current_row is None:
-                raise ValueError(f"Migration job '{job_id}' not found")
+                raise JobNotFoundError(f"Migration job '{job_id}' not found")
 
             if (
                 expected_claimed_by is not None
@@ -526,7 +647,7 @@ class JobRepository:
 
             current_status = JobStatus(current_row["status"])
             if current_status not in allowed_from:
-                raise ValueError(
+                raise InvalidJobTransitionError(
                     f"Invalid transition for job '{job_id}': "
                     f"{current_status.value} -> {target_status.value}"
                 )
@@ -534,6 +655,11 @@ class JobRepository:
             now = _utc_now()
             now_ts = _to_ts(now)
             next_commit_sha = commit_sha if commit_sha is not None else current_row["commit_sha"]
+            next_migration_branch = (
+                sanitize_text(migration_branch)
+                if migration_branch is not None
+                else current_row.get("migration_branch")
+            )
             next_lease = None if clear_lease else current_row["lease_expires_at"]
             safe_error_message = sanitize_text(error_message)
 
@@ -551,6 +677,7 @@ class JobRepository:
                     error_stage = ?,
                     error_message = ?,
                     commit_sha = ?,
+                    migration_branch = ?,
                     lease_expires_at = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -561,6 +688,7 @@ class JobRepository:
                     next_error_stage,
                     next_error_message,
                     next_commit_sha,
+                    next_migration_branch,
                     _to_ts(next_lease) if isinstance(next_lease, datetime) else next_lease,
                     now_ts,
                     job_id,

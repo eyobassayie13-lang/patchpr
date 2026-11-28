@@ -196,6 +196,7 @@ def test_end_to_end_verified_pr_creation(tmp_path: Path):
             test_cmd=f"{sys.executable} -m pytest",
             clone_url_override=str(bare_path),
             client=mock_client,
+            sandbox_mode="local",
         )
 
     # 1. Assert overall result status and data
@@ -274,6 +275,7 @@ def test_failed_verification_prevents_push_and_pr(tmp_path: Path):
             test_cmd=f"{sys.executable} -m pytest",
             clone_url_override=str(bare_path),
             client=mock_client,
+            sandbox_mode="local",
         )
 
     # 1. Status is NEEDS_REVIEW
@@ -336,6 +338,7 @@ def test_push_failure_and_pr_failure_are_distinct_states(tmp_path: Path):
             test_cmd=f"{sys.executable} -m pytest",
             clone_url_override=str(bare_path),
             client=mock_client,
+            sandbox_mode="local",
         )
 
     assert result_push_fail.status == GitHubRunStatus.VERIFIED_PUSH_FAILED
@@ -369,6 +372,7 @@ def test_push_failure_and_pr_failure_are_distinct_states(tmp_path: Path):
             test_cmd=f"{sys.executable} -m pytest",
             clone_url_override=str(bare_path),
             client=mock_client_pr_fail,
+            sandbox_mode="local",
         )
 
     assert result_pr_fail.status == GitHubRunStatus.PUSHED_PR_FAILED
@@ -452,6 +456,7 @@ def test_github_pr_cli_parsing_and_dispatch(monkeypatch: pytest.MonkeyPatch):
     assert called_kwargs["test_cmd"] == "pytest"
     assert called_kwargs["dry_run"] is True
     assert called_kwargs["allow_dependency_install"] is True
+    assert called_kwargs["sandbox_mode"] == "docker"
 
 
 def test_dotenv_loading_and_tilde_key_path_expansion(
@@ -594,6 +599,7 @@ def test_dry_run_mints_installation_token_before_cloning_and_skips_push_pr(
             test_cmd=f"{sys.executable} -m pytest",
             dry_run=True,
             clone_url_override=str(bare_path),
+            sandbox_mode="local",
         )
 
     assert result.status == GitHubRunStatus.VERIFIED_DRY_RUN

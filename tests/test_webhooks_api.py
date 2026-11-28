@@ -335,6 +335,7 @@ def test_get_job_details_and_manual_post_job(tmp_path: Path):
                     pr_number=15,
                 ),
                 worker_id="api-test-worker",
+                sandbox_mode="local",
             )
             processed = worker.process_once()
             assert processed is not None and processed.status == JobStatus.PR_CREATED

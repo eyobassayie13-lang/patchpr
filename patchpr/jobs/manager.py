@@ -1,5 +1,6 @@
 """Job lifecycle manager enforcing ADR-004 state transitions and audit history."""
 
+from datetime import datetime
 from typing import Any, Optional
 
 from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
@@ -62,12 +63,36 @@ class JobManager:
         """Returns the persisted pull request record for a job, if any."""
         return self.repository.get_pull_request_by_job_id(job_id)
 
+    def renew_job_lease(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: int = 300,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Atomically extends a running job's lease only if owned by worker_id."""
+        return self.repository.renew_job_lease(
+            job_id=job_id,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            now=now,
+        )
+
+    def verify_lease_ownership(self, job_id: str, worker_id: str) -> bool:
+        """Returns True iff job_id is running and owned by worker_id."""
+        return self.repository.verify_lease_ownership(job_id=job_id, worker_id=worker_id)
+
+    def requeue_job(self, job_id: str) -> MigrationJob:
+        """Requeues a failed or needs_review job back to queued."""
+        return self.repository.requeue_job(job_id)
+
     def mark_verified(
         self,
         job_id: str,
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Transitions a running job to verified and appends an audit event."""
         return self.repository.transition_job(
@@ -77,6 +102,7 @@ class JobManager:
             event_type="job_verified",
             event_details=details,
             commit_sha=commit_sha,
+            migration_branch=migration_branch,
             expected_claimed_by=expected_claimed_by,
         )
 
@@ -88,6 +114,7 @@ class JobManager:
         branch_name: str,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Records pull request metadata and transitions a verified job to pr_created."""
         if not pr_url or not pr_url.strip():
@@ -109,6 +136,7 @@ class JobManager:
             allowed_from={JobStatus.VERIFIED},
             event_type="pr_created",
             event_details=merged_details,
+            migration_branch=migration_branch or branch_name,
             pull_request={
                 "branch_name": branch_name,
                 "github_pr_url": pr_url,
@@ -126,6 +154,7 @@ class JobManager:
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Transitions a job to needs_review without creating a PR."""
         merged_details = dict(details or {})
@@ -142,6 +171,7 @@ class JobManager:
             error_stage=stage,
             error_message=reason,
             commit_sha=commit_sha,
+            migration_branch=migration_branch,
             expected_claimed_by=expected_claimed_by,
         )
 
@@ -153,6 +183,7 @@ class JobManager:
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Transitions a job to failed while preserving prior append-only events."""
         merged_details = dict(details or {})
@@ -176,5 +207,6 @@ class JobManager:
             error_stage=stage,
             error_message=error_message,
             commit_sha=commit_sha,
+            migration_branch=migration_branch,
             expected_claimed_by=expected_claimed_by,
         )

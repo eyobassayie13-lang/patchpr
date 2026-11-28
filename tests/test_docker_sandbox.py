@@ -12,7 +12,13 @@ import pytest
 import yaml
 
 from patchpr.cli import build_parser, main
-from patchpr.models import MigrationResult, PatchEdit
+from patchpr.integrations.github.branches import prepare_and_push_migration_branch
+from patchpr.integrations.github.clone import clone_workspace
+from patchpr.integrations.github.runner import run_github_pr_migration
+from patchpr.jobs.manager import JobManager
+from patchpr.jobs.queue import JobQueue
+from patchpr.jobs.worker import MigrationWorker, build_parser as build_worker_parser
+from patchpr.models import GitHubRunStatus, MigrationResult, PatchEdit
 from patchpr.sandbox import (
     MAX_OUTPUT_BYTES,
     DockerSandboxExecutor,
@@ -23,6 +29,8 @@ from patchpr.sandbox import (
     create_executor,
     rewrite_command_for_container,
 )
+from patchpr.storage.database import Database
+from patchpr.storage.repositories import JobRepository
 from patchpr.verifier import detect_test_command, verify_in_sandbox
 
 
@@ -366,12 +374,24 @@ def test_cli_sandbox_flag_and_env_defaults(
     assert build_parser().parse_args(["run", "--sandbox", "docker"]).sandbox == "docker"
     assert (
         build_parser().parse_args(["github-pr", "--old", "a", "--new", "b", "--repo", "o/r"]).sandbox
+        == "docker"
+    )
+    assert (
+        build_parser()
+        .parse_args(["github-pr", "--old", "a", "--new", "b", "--repo", "o/r", "--sandbox", "local"])
+        .sandbox
         == "local"
     )
 
     monkeypatch.setenv("PATCHPR_SANDBOX_MODE", "docker")
     assert build_parser().parse_args(["run"]).sandbox == "docker"
     assert build_parser().parse_args(["run", "--sandbox", "local"]).sandbox == "local"
+
+    monkeypatch.setenv("PATCHPR_SANDBOX_MODE", "local")
+    assert (
+        build_parser().parse_args(["github-pr", "--old", "a", "--new", "b", "--repo", "o/r"]).sandbox
+        == "docker"
+    )
 
     # CLI propagates --sandbox docker and fails closed if Docker is unavailable
     repo = tmp_path / "cli_repo"
@@ -545,3 +565,239 @@ def test_docker_workspace_cleanup_handles_eperm_with_container_fallback(
         assert docker_cleanup_calls == []
     finally:
         real_rmtree(local_path, ignore_errors=True)
+
+
+def test_automation_defaults_to_docker_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Assert github-pr / runner / worker default to 'docker', pin Dockerfile tools, and fail closed without Docker."""
+    import inspect
+
+    # 1. Verify Dockerfile.sandbox pins base images and all runtime packages
+    dockerfile = Path("docker/Dockerfile.sandbox").read_text(encoding="utf-8")
+    assert "FROM node:22.12.0-bookworm-slim AS node_runtime" in dockerfile
+    assert "FROM python:3.12.8-slim-bookworm" in dockerfile
+    assert "typescript@5.9.3" in dockerfile
+    assert "pytest==8.3.4" in dockerfile
+    assert "httpx==0.28.1" in dockerfile
+    assert "pydantic==2.10.6" in dockerfile
+
+    # 2. Verify defaults in parsers, runner, and worker even when PATCHPR_SANDBOX_MODE=local
+    monkeypatch.setenv("PATCHPR_SANDBOX_MODE", "local")
+    assert (
+        build_parser().parse_args(["github-pr", "--old", "a", "--new", "b", "--repo", "o/r"]).sandbox
+        == "docker"
+    )
+    assert build_worker_parser().parse_args([]).sandbox == "docker"
+    assert inspect.signature(run_github_pr_migration).parameters["sandbox_mode"].default == "docker"
+    assert inspect.signature(MigrationWorker.__init__).parameters["sandbox_mode"].default == "docker"
+
+    old_spec = yaml.dump({
+        "openapi": "3.0.0",
+        "info": {"title": "t", "version": "1"},
+        "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+    })
+    new_spec = yaml.dump({
+        "openapi": "3.0.0",
+        "info": {"title": "t", "version": "2"},
+        "paths": {"/v2/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+    })
+
+    # 3. Fail closed when Docker is unavailable: runner NEVER falls back to local
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        "patchpr.integrations.github.runner.clone_workspace",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("Must fail closed before cloning")),
+    )
+
+    runner_res = run_github_pr_migration(
+        old_spec_source=old_spec,
+        new_spec_source=new_spec,
+        repo_slug="acme/repo",
+        token="ghs_test_token_123",
+        allow_local_files=True,
+    )
+    assert runner_res.status == GitHubRunStatus.NEEDS_REVIEW
+    assert runner_res.error_stage == "sandbox"
+    assert runner_res.error_message is not None
+    assert "docker" in runner_res.error_message.lower()
+
+    # 4. CLI github-pr without --sandbox fails closed with non-zero exit code
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_test_token_123")
+    exit_code = main([
+        "github-pr",
+        "--old", old_spec,
+        "--new", new_spec,
+        "--repo", "acme/repo",
+    ])
+    assert exit_code == 1
+
+    # 5. MigrationWorker with default sandbox_mode='docker' fails closed when Docker daemon is unavailable
+    db = Database(db_path=tmp_path / "worker_docker.db")
+    try:
+        repo = JobRepository(db)
+        repo.init_schema()
+        queue = JobQueue(repo)
+        manager = JobManager(repo)
+        job, _ = queue.enqueue_job(
+            repo_slug="acme/repo",
+            old_spec_source="https://example.com/v1.yaml",
+            new_spec_source="https://example.com/v2.yaml",
+            base_branch="main",
+        )
+
+        monkeypatch.setattr(
+            "patchpr.integrations.github.client.GitHubClient.fetch_spec",
+            lambda self, source, allow_local_files=False: (
+                old_spec if "v1" in source else new_spec
+            ),
+        )
+        worker = MigrationWorker(queue=queue, manager=manager, worker_id="w-docker")
+        assert worker.sandbox_mode == "docker"
+        processed = worker.process_once()
+        assert processed is not None
+        assert processed.status == "needs_review"
+        assert processed.error_stage == "sandbox"
+        assert processed.error_message is not None
+        assert "docker" in processed.error_message.lower()
+    finally:
+        db.close()
+
+
+def test_docker_workspace_preserves_controlled_deps_without_host_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Assert controlled deps stay accessible inside /workspace while external symlinks are stripped and never staged."""
+    # 1. Verify clone_workspace(..., allow_dependency_install=True) uses lockfiles & secret-stripped env
+    bare_path = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", str(bare_path)], check=True, capture_output=True)
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    subprocess.run(["git", "init", str(seed_dir)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_dir), "config", "user.name", "Seeder"], check=True)
+    subprocess.run(["git", "-C", str(seed_dir), "config", "user.email", "seed@example.com"], check=True)
+    (seed_dir / "package.json").write_text('{"name": "app"}\n', encoding="utf-8")
+    (seed_dir / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (seed_dir / "requirements.txt").write_text("httpx==0.28.1\n", encoding="utf-8")
+    (seed_dir / "client.py").write_text("URL = '/v1/users'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed_dir), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed_dir), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_dir), "branch", "-M", "main"], check=True)
+    subprocess.run(["git", "-C", str(seed_dir), "remote", "add", "origin", str(bare_path)], check=True)
+    subprocess.run(["git", "-C", str(seed_dir), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(bare_path), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret_clone_tok_999")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_secret_groq_999")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pass@db.example.com/db")
+
+    dep_calls: list[tuple[list[str], dict[str, str]]] = []
+    real_run = subprocess.run
+
+    def spy_dep_run(cmd, env=None, **kwargs):
+        if cmd[0] == "npm" or (len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "pip"):
+            dep_calls.append((list(cmd), dict(env or {})))
+            cwd = Path(kwargs["cwd"])
+            if cmd[0] == "npm":
+                nm_bin = cwd / "node_modules" / ".bin"
+                nm_bin.mkdir(parents=True, exist_ok=True)
+                ts_bin = cwd / "node_modules" / "typescript" / "bin"
+                ts_bin.mkdir(parents=True, exist_ok=True)
+                (ts_bin / "tsc").write_text("#!/usr/bin/env node\n", encoding="utf-8")
+                (ts_bin / "tsc").chmod(0o700)
+                (nm_bin / "tsc").symlink_to("../typescript/bin/tsc")
+            else:
+                pydeps = cwd / ".patchpr_pydeps"
+                pydeps.mkdir(parents=True, exist_ok=True)
+                (pydeps / "dep_mod.py").write_text("OK = True\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        return real_run(cmd, env=env, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr("patchpr.integrations.github.clone.subprocess.run", spy_dep_run)
+        td, _, base_sha = clone_workspace(
+            repo_slug="acme/deps-repo",
+            clone_url_override=str(bare_path),
+            allow_dependency_install=True,
+        )
+
+    try:
+        assert len(dep_calls) == 2
+        npm_cmd, npm_env = dep_calls[0]
+        assert npm_cmd == ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+        pip_cmd, pip_env = dep_calls[1]
+        assert "--no-deps" in pip_cmd
+        assert "--only-binary=:all:" in pip_cmd
+        assert "--target" in pip_cmd
+
+        for dep_env in (npm_env, pip_env):
+            assert "GITHUB_TOKEN" not in dep_env
+            assert "GROQ_API_KEY" not in dep_env
+            assert "DATABASE_URL" not in dep_env
+            assert dep_env.get("npm_config_ignore_scripts") == "true"
+
+        cloned_repo = Path(td.name) / "repo"
+
+        # Plant external secret & escaping symlinks inside node_modules and repo
+        outside_dir = tmp_path / "host_outside"
+        outside_dir.mkdir()
+        outside_secret = outside_dir / "secret.txt"
+        outside_secret.write_text("HOST_SECRET", encoding="utf-8")
+        (cloned_repo / "node_modules" / "evil_escape").symlink_to(outside_secret)
+        (cloned_repo / "escape_top").symlink_to(outside_dir)
+
+        # 2. Docker workspace prep keeps controlled deps & contained .bin symlink, strips escaping symlinks
+        with SandboxWorkspace(cloned_repo, mode="docker") as ws_path:
+            assert (ws_path / "node_modules" / "typescript" / "bin" / "tsc").is_file()
+            assert (ws_path / "node_modules" / ".bin" / "tsc").is_symlink()
+            assert (ws_path / "node_modules" / ".bin" / "tsc").resolve().is_relative_to(ws_path.resolve())
+            assert ((ws_path / "node_modules" / "typescript" / "bin" / "tsc").stat().st_mode & 0o111) == 0o111
+            assert (ws_path / ".patchpr_pydeps" / "dep_mod.py").is_file()
+            assert not (ws_path / "node_modules" / "evil_escape").exists()
+            assert not (ws_path / "node_modules" / "evil_escape").is_symlink()
+            assert not (ws_path / "escape_top").exists()
+            assert not (ws_path / "escape_top").is_symlink()
+
+            # Docker argv injects PYTHONPATH=/workspace/.patchpr_pydeps
+            argv = DockerSandboxExecutor()._build_docker_run_argv(
+                container_name="test-c",
+                container_cmd="python -m pytest",
+                working_dir=ws_path,
+                sandbox_path=ws_path,
+            )
+            assert "PYTHONPATH=/workspace/.patchpr_pydeps" in _extract_env_pairs(argv)
+
+        # Remove planted escaping symlink so branches.py operates on clean controlled deps
+        (cloned_repo / "node_modules" / "evil_escape").unlink()
+        (cloned_repo / "escape_top").unlink()
+
+        # 3. branches.py rejects direct edits targeting controlled dep dirs and NEVER commits node_modules/.patchpr_pydeps
+        with pytest.raises(ValueError, match="protected directory"):
+            prepare_and_push_migration_branch(
+                workspace_path=cloned_repo,
+                base_commit_sha=base_sha,
+                edits=[PatchEdit(file_path=".patchpr_pydeps/dep_mod.py", search_block="OK", replace_block="BAD")],
+                repo_slug="acme/deps-repo",
+                branch_name_override="patchpr/bad-dep-edit",
+            )
+
+        # Reset checkout and verify valid edit commits ONLY client.py (no node_modules or .patchpr_pydeps)
+        subprocess.run(["git", "-C", str(cloned_repo), "checkout", base_sha], check=True, capture_output=True)
+        branch = prepare_and_push_migration_branch(
+            workspace_path=cloned_repo,
+            base_commit_sha=base_sha,
+            edits=[PatchEdit(file_path="client.py", search_block="URL = '/v1/users'", replace_block="URL = '/v2/users'")],
+            repo_slug="acme/deps-repo",
+            branch_name_override="patchpr/deps-clean",
+        )
+        assert branch == "patchpr/deps-clean"
+        committed_files = subprocess.run(
+            ["git", "-C", str(bare_path), "ls-tree", "-r", "--name-only", branch],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        assert "client.py" in committed_files
+        assert not any(f.startswith(("node_modules/", ".patchpr_pydeps/")) or f in ("node_modules", ".patchpr_pydeps") for f in committed_files)
+    finally:
+        td.cleanup()

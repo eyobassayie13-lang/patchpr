@@ -70,7 +70,8 @@ def _ensure_container_rw_permissions(workspace_root: Path) -> None:
             if not fpath.is_symlink():
                 try:
                     mode = fpath.stat().st_mode
-                    os.chmod(fpath, stat.S_IMODE(mode) | 0o666)
+                    extra = 0o777 if (mode & 0o111) else 0o666
+                    os.chmod(fpath, stat.S_IMODE(mode) | extra)
                 except OSError:
                     pass
 
@@ -80,8 +81,9 @@ def copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
 
     In ``local`` mode, ignores VCS/caches/heavy dirs and symlinks host ``node_modules`` so
     existing local TS tooling works without duplicating packages.
-    In ``docker`` mode, strips escaping/absolute symlinks and never creates host
-    ``node_modules`` symlinks pointing outside the container ``/workspace`` mount.
+    In ``docker`` mode, preserves controlled workspace-local dependencies (``node_modules``
+    and ``.patchpr_pydeps``) inside ``/workspace`` while stripping any symlinks that escape
+    the repository root.
     """
     normalized_mode = mode.strip().lower()
     if normalized_mode not in ("local", "docker"):
@@ -93,7 +95,11 @@ def copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
     dst_resolved = Path(dst).resolve()
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
-        ignored: set[str] = {n for n in names if n in IGNORED_WORKSPACE_NAMES}
+        if normalized_mode == "docker":
+            ignored_names = IGNORED_WORKSPACE_NAMES - {"node_modules"}
+        else:
+            ignored_names = IGNORED_WORKSPACE_NAMES
+        ignored: set[str] = {n for n in names if n in ignored_names}
         if normalized_mode == "docker":
             dir_path = Path(directory)
             for name in names:

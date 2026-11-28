@@ -1,14 +1,22 @@
 """Branch preparation, authoring, and remote pushing for PatchPR."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
-from typing import Optional
+from typing import Callable, Optional
 import uuid
 
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
 from patchpr.integrations.github.clone import _build_git_env, git_askpass_env
-from patchpr.models import PatchEdit, validate_repo_slug
+from patchpr.models import LeaseLostError, PatchEdit, validate_repo_slug
 from patchpr.patcher import apply_edits_safely, resolve_contained_path
+
+_CONTROLLED_DEP_DIRS = frozenset({"node_modules", ".patchpr_pydeps"})
+
+
+def _is_controlled_dep_path(rel_path: str) -> bool:
+    """Returns True if rel_path lies inside node_modules or .patchpr_pydeps."""
+    parts = PurePosixPath(rel_path.replace("\\", "/")).parts
+    return any(part in _CONTROLLED_DEP_DIRS for part in parts)
 
 
 def _git_status_entries(workspace_path: Path, git_env: dict[str, str]) -> dict[str, str]:
@@ -42,10 +50,13 @@ def prepare_and_push_migration_branch(
     token: Optional[str] = None,
     branch_name_override: Optional[str] = None,
     remote_name: str = "origin",
+    lease_check: Optional[Callable[[], bool]] = None,
 ) -> str:
-    """Creates a PatchPR migration branch, commits verified edits, and pushes using ephemeral auth.
+    """Creates a PatchPR migration branch, commits verified edits, and pushes idempotently.
 
-    Returns the created migration branch name.
+    Checks remote heads before pushing: if the branch already exists remotely with an
+    identical verified file tree, skips pushing; if it exists with conflicting content,
+    fails safely without force-pushing.
     """
     validate_repo_slug(repo_slug)
     if not edits:
@@ -68,6 +79,9 @@ def prepare_and_push_migration_branch(
             for edit in edits
         }
     )
+    for rel_file in approved_files:
+        if _is_controlled_dep_path(rel_file) or ".git" in PurePosixPath(rel_file).parts:
+            raise ValueError(f"Cannot stage protected directory path: '{rel_file}'")
     approved_set = set(approved_files)
 
     migration_branch = branch_name_override or f"patchpr/api-migration-{uuid.uuid4().hex[:8]}"
@@ -82,12 +96,10 @@ def prepare_and_push_migration_branch(
         check=True,
     )
 
-    # Capture initial clean/dirty state before applying edits
+    # Capture initial clean/dirty state before applying edits (excluding controlled dep dirs)
     initial_status = _git_status_entries(workspace_path, git_env)
     dirty_before = sorted(
-        p
-        for p in initial_status
-        if p != "node_modules" and not p.startswith("node_modules/")
+        p for p in initial_status if not _is_controlled_dep_path(p)
     )
     if dirty_before:
         raise ValueError(
@@ -141,6 +153,8 @@ def prepare_and_push_migration_branch(
     staged_files = [line for line in staged_names_proc.stdout.splitlines() if line]
     if not staged_files:
         raise ValueError("No changes were staged for migration commit")
+    if any(_is_controlled_dep_path(p) for p in staged_files):
+        raise ValueError("Controlled dependency directories must never be staged")
     unexpected_staged = sorted(set(staged_files) - approved_set)
     if unexpected_staged:
         raise ValueError(f"Unexpected staged files detected: {', '.join(unexpected_staged)}")
@@ -169,23 +183,86 @@ def prepare_and_push_migration_branch(
         check=True,
     )
 
-    # Push to remote using ephemeral GIT_ASKPASS (never passing tokens in argv)
-    cmd = ["git", "-C", str(workspace_path), "push", "-4", "--", remote_name, migration_branch]
+    # Check remote branch idempotently and push using ephemeral GIT_ASKPASS (never passing tokens in argv)
+    remote_ref = f"refs/heads/{migration_branch}"
+    ls_cmd = ["git", "-C", str(workspace_path), "ls-remote", "--heads", "--", remote_name, remote_ref]
+    push_cmd = ["git", "-C", str(workspace_path), "push", "-4", "--", remote_name, migration_branch]
     secrets_to_redact = secrets_for_redaction(token)
     try:
-        with git_askpass_env(git_env, token) as (push_env, secrets_to_redact):
+        with git_askpass_env(git_env, token) as (remote_env, secrets_to_redact):
+            ls_proc = subprocess.run(
+                ls_cmd,
+                env=remote_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if ls_proc.returncode != 0:
+                err_msg = redact_secret(ls_proc.stderr or ls_proc.stdout, secrets_to_redact)
+                raise RuntimeError(f"git ls-remote failed (exit code {ls_proc.returncode}): {err_msg}")
+
+            remote_exists = any(
+                "\t" in line and line.split("\t", 1)[1].strip() == remote_ref
+                for line in ls_proc.stdout.splitlines()
+            )
+            if remote_exists:
+                tracking_ref = f"refs/remotes/{remote_name}/{migration_branch}"
+                fetch_cmd = [
+                    "git",
+                    "-C",
+                    str(workspace_path),
+                    "fetch",
+                    "-4",
+                    "--",
+                    remote_name,
+                    f"{remote_ref}:{tracking_ref}",
+                ]
+                fetch_proc = subprocess.run(
+                    fetch_cmd,
+                    env=remote_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if fetch_proc.returncode != 0:
+                    err_msg = redact_secret(fetch_proc.stderr or fetch_proc.stdout, secrets_to_redact)
+                    raise RuntimeError(f"git fetch failed (exit code {fetch_proc.returncode}): {err_msg}")
+
+                local_tree = subprocess.run(
+                    ["git", "-C", str(workspace_path), "rev-parse", "HEAD^{tree}"],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                remote_tree = subprocess.run(
+                    ["git", "-C", str(workspace_path), "rev-parse", f"{tracking_ref}^{{tree}}"],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                if remote_tree != local_tree:
+                    raise RuntimeError(
+                        f"Remote branch '{migration_branch}' already exists with conflicting content; refusing to force-push."
+                    )
+                return migration_branch
+
+            if lease_check is not None and not lease_check():
+                raise LeaseLostError("Worker lease lost before git push; aborting.")
+
             proc = subprocess.run(
-                cmd,
-                env=push_env,
+                push_cmd,
+                env=remote_env,
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
-        if proc.returncode != 0:
-            err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
-            raise RuntimeError(f"git push failed (exit code {proc.returncode}): {err_msg}")
+            if proc.returncode != 0:
+                err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
+                raise RuntimeError(f"git push failed (exit code {proc.returncode}): {err_msg}")
     except Exception as exc:
-        if isinstance(exc, RuntimeError):
+        if isinstance(exc, (LeaseLostError, RuntimeError)):
             raise
         err_msg = redact_secret(str(exc), secrets_to_redact)
         raise RuntimeError(f"git push error: {err_msg}") from exc

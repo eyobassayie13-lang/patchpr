@@ -562,8 +562,9 @@ def test_branches_rejects_unexpected_files_and_no_credentials_in_git_argv(
         )
 
     assert branch == "patchpr/clean-verified"
-    assert len(seen_askpass_paths) == 1
-    assert not Path(seen_askpass_paths[0]).exists()  # Cleaned up immediately in finally
+    assert len(seen_askpass_paths) >= 1
+    assert len(set(seen_askpass_paths)) == 1
+    assert all(not Path(p).exists() for p in seen_askpass_paths)  # Cleaned up immediately in finally
 
     for cmd in seen_git_cmds:
         joined = " ".join(cmd)

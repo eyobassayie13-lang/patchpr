@@ -24,6 +24,7 @@ def run_pipeline(
     test_cmd: Optional[str] = None,
     apply: bool = False,
     client: Any = None,
+    sandbox_mode: Optional[str] = None,
 ) -> MigrationResult:
     """Runs the full PatchPR pipeline: diff -> locate -> patch -> sandbox verify."""
     resolved_repo = Path(repo_path).resolve()
@@ -76,6 +77,7 @@ def run_pipeline(
         targets=targets,
         max_retries=1,
         apply_to_repo=apply,
+        sandbox_mode=sandbox_mode,
     )
 
     # Report Summary

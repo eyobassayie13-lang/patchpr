@@ -167,7 +167,7 @@ def test_worker_claims_and_processes_pr_created_lifecycle(tmp_path: Path):
                 migration_result=_sample_migration_result(),
             )
 
-        worker = MigrationWorker(queue=queue, manager=manager, runner=fake_runner, worker_id="worker-a")
+        worker = MigrationWorker(queue=queue, manager=manager, runner=fake_runner, worker_id="worker-a", sandbox_mode="local")
         processed = worker.process_once()
 
         assert processed is not None
@@ -237,7 +237,7 @@ def test_verified_preserved_when_github_push_or_pr_fails(tmp_path: Path):
                 migration_result=_sample_migration_result(),
             )
 
-        worker_push = MigrationWorker(queue=queue, manager=manager, runner=push_fail_runner, worker_id="w-push")
+        worker_push = MigrationWorker(queue=queue, manager=manager, runner=push_fail_runner, worker_id="w-push", sandbox_mode="local")
         res_push = worker_push.process_once()
 
         assert res_push is not None
@@ -279,7 +279,7 @@ def test_verified_preserved_when_github_push_or_pr_fails(tmp_path: Path):
                 migration_result=_sample_migration_result(),
             )
 
-        worker_pr = MigrationWorker(queue=queue, manager=manager, runner=pr_fail_runner, worker_id="w-pr")
+        worker_pr = MigrationWorker(queue=queue, manager=manager, runner=pr_fail_runner, worker_id="w-pr", sandbox_mode="local")
         res_pr = worker_pr.process_once()
 
         assert res_pr is not None
@@ -340,6 +340,7 @@ def test_expired_lease_recovery(tmp_path: Path):
             runner=recovery_runner,
             worker_id="worker-healthy",
             lease_seconds=300,
+            sandbox_mode="local",
         )
         finished = worker2.process_once(now=t0 + timedelta(seconds=61))
 
@@ -396,7 +397,7 @@ def test_jobs_survive_db_reconnection(tmp_path: Path):
             migration_result=_sample_migration_result(),
         )
 
-    MigrationWorker(queue=queue1, manager=manager1, runner=ok_runner, worker_id="w1").process_once()
+    MigrationWorker(queue=queue1, manager=manager1, runner=ok_runner, worker_id="w1", sandbox_mode="local").process_once()
     db1.close()
 
     # Reconnect from scratch using a fresh Database instance
@@ -449,6 +450,7 @@ def test_needs_review_no_changes_and_exception_secret_redaction(
                 error_stage="verification",
                 error_message="Tests failed in sandbox",
             ),
+            sandbox_mode="local",
         )
         r1 = w1.process_once()
         assert r1 is not None and r1.id == j1.id
@@ -466,6 +468,7 @@ def test_needs_review_no_changes_and_exception_secret_redaction(
                 base_branch="main",
                 status=GitHubRunStatus.NO_CHANGES,
             ),
+            sandbox_mode="local",
         )
         r2 = w2.process_once()
         assert r2 is not None and r2.id == j2.id
@@ -493,7 +496,7 @@ def test_needs_review_no_changes_and_exception_secret_redaction(
                 "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
             )
 
-        w3 = MigrationWorker(queue=queue, manager=manager, runner=exploding_runner)
+        w3 = MigrationWorker(queue=queue, manager=manager, runner=exploding_runner, sandbox_mode="local")
         r3 = w3.process_once()
         assert r3 is not None and r3.id == j3.id
         assert r3.status == JobStatus.FAILED
@@ -696,6 +699,7 @@ def test_stale_worker_cannot_clobber_reclaimed_job(tmp_path: Path):
                 ),
                 worker_id="worker-2",
                 lease_seconds=300,
+                sandbox_mode="local",
             )
             res2 = worker2.process_once(now=t0 + timedelta(seconds=61))
             assert res2 is not None and res2.status == JobStatus.PR_CREATED
@@ -707,6 +711,7 @@ def test_stale_worker_cannot_clobber_reclaimed_job(tmp_path: Path):
             runner=slow_runner_losing_lease,
             worker_id="worker-1",
             lease_seconds=60,
+            sandbox_mode="local",
         )
         # worker-1 returns None because fencing rejected its late failure write
         assert worker1.process_once(now=t0) is None
@@ -755,6 +760,7 @@ def test_worker_run_forever_processes_queue_and_survives_exception(tmp_path: Pat
             runner=loop_runner,
             worker_id="w-loop",
             poll_interval=0.01,
+            sandbox_mode="local",
         )
         worker.run_forever(stop_event=stop_event)
 

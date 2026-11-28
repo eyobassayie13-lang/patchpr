@@ -116,7 +116,19 @@ def _build_sandbox_env(
         if key in source_env and key not in BLOCKED_ENV_VARS:
             env[key] = source_env[key]
 
-    py_path = f"{working_dir}{os.pathsep}{root_path}"
+    py_paths: list[str] = []
+    for candidate in (
+        working_dir / ".patchpr_pydeps",
+        root_path / ".patchpr_pydeps",
+    ):
+        if candidate.is_dir():
+            c_str = str(candidate)
+            if c_str not in py_paths:
+                py_paths.append(c_str)
+    for base_dir in (str(working_dir), str(root_path)):
+        if base_dir not in py_paths:
+            py_paths.append(base_dir)
+    py_path = os.pathsep.join(py_paths)
     if "PYTHONPATH" in env and env["PYTHONPATH"]:
         env["PYTHONPATH"] = f"{py_path}{os.pathsep}{env['PYTHONPATH']}"
     else:
@@ -316,7 +328,15 @@ class DockerSandboxExecutor(SandboxExecutor):
             else f"{CONTAINER_WORKSPACE}/{rel_cwd.as_posix()}"
         )
 
-        return [
+        pydeps_paths: list[str] = []
+        if (resolved_cwd / ".patchpr_pydeps").is_dir():
+            pydeps_paths.append(f"{container_workdir}/.patchpr_pydeps")
+        if (sandbox_root / ".patchpr_pydeps").is_dir():
+            root_pydeps = f"{CONTAINER_WORKSPACE}/.patchpr_pydeps"
+            if root_pydeps not in pydeps_paths:
+                pydeps_paths.append(root_pydeps)
+
+        argv = [
             "docker",
             "run",
             "--rm",
@@ -348,11 +368,16 @@ class DockerSandboxExecutor(SandboxExecutor):
             "PYTEST_ADDOPTS=-o cache_dir=/tmp/.pytest_cache",
             "-e",
             "npm_config_cache=/tmp/.npm",
+        ]
+        if pydeps_paths:
+            argv.extend(["-e", f"PYTHONPATH={':'.join(pydeps_paths)}"])
+        argv.extend([
             self.image,
             "sh",
             "-c",
             container_cmd,
-        ]
+        ])
+        return argv
 
     def execute(
         self,

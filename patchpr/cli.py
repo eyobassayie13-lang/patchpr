@@ -76,8 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     gh_parser.add_argument(
         "--sandbox",
         choices=["local", "docker"],
-        default=default_sandbox,
-        help="Verification sandbox backend (default: PATCHPR_SANDBOX_MODE or 'local')",
+        default="docker",
+        help="Verification sandbox backend (default: 'docker'; pass '--sandbox local' explicitly for local runs)",
     )
 
     return parser
@@ -136,6 +136,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         dry_run=args.dry_run,
                         allow_dependency_install=args.allow_dep_install,
                         allow_local_files=True,
+                        sandbox_mode=sandbox_mode,
                     )
 
         status_color = GREEN if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else RED

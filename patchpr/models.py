@@ -192,6 +192,10 @@ class GitHubMigrationResult(BaseModel):
     migration_result: Optional[MigrationResult] = None
 
 
+class LeaseLostError(RuntimeError):
+    """Raised when a worker loses its DB lease before an irreversible GitHub operation."""
+
+
 class JobStatus(str, Enum):
     """Persistent migration job lifecycle states (ADR-004)."""
 
@@ -214,6 +218,7 @@ class MigrationJob(BaseModel):
     old_spec_source: str
     new_spec_source: str
     commit_sha: Optional[str] = None
+    migration_branch: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     error_stage: Optional[str] = None
     error_message: Optional[str] = None

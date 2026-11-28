@@ -1,7 +1,7 @@
 """Orchestration runner for GitHub PR Automator (Milestone 2B)."""
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from patchpr.differ import diff_openapi_specs, load_spec
 from patchpr.integrations.github.branches import prepare_and_push_migration_branch
@@ -13,8 +13,14 @@ from patchpr.integrations.github.client import (
 )
 from patchpr.integrations.github.clone import clone_workspace
 from patchpr.integrations.github.pull_requests import create_or_find_pull_request
-from patchpr.models import GitHubMigrationResult, GitHubRunStatus
+from patchpr.models import GitHubMigrationResult, GitHubRunStatus, LeaseLostError
 from patchpr.pipeline import run_pipeline
+from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
+
+
+def _ensure_lease(lease_check: Optional[Callable[[], bool]], action: str) -> None:
+    if lease_check is not None and not lease_check():
+        raise LeaseLostError(f"Worker lease lost before {action}; aborting.")
 
 
 def run_github_pr_migration(
@@ -31,6 +37,8 @@ def run_github_pr_migration(
     patcher_client: Any = None,
     branch_name_override: Optional[str] = None,
     allow_local_files: bool = False,
+    sandbox_mode: str = "docker",
+    lease_check: Optional[Callable[[], bool]] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -42,6 +50,17 @@ def run_github_pr_migration(
     6. Open pull request (PUSHED_PR_FAILED on PR API error).
     7. Return PR_CREATED.
     """
+    try:
+        resolved_sandbox_mode = resolve_sandbox_mode(sandbox_mode)
+    except Exception as exc:
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="sandbox",
+            error_message=redact_secret(str(exc)),
+        )
+
     resolved_token = token
     if not resolved_token and client is not None and client.token:
         resolved_token = client.token
@@ -82,6 +101,8 @@ def run_github_pr_migration(
             patcher_client=patcher_client,
             branch_name_override=branch_name_override,
             allow_local_files=allow_local_files,
+            sandbox_mode=resolved_sandbox_mode,
+            lease_check=lease_check,
         )
     finally:
         if owns_client:
@@ -103,6 +124,8 @@ def _execute_github_pr_migration(
     patcher_client: Any,
     branch_name_override: Optional[str],
     allow_local_files: bool = False,
+    sandbox_mode: str = "docker",
+    lease_check: Optional[Callable[[], bool]] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
@@ -131,6 +154,19 @@ def _execute_github_pr_migration(
             repo_slug=repo_slug,
             base_branch=base_branch or "HEAD",
             status=GitHubRunStatus.NO_CHANGES,
+        )
+
+    # Preflight sandbox backend (fail-closed if Docker is selected but unavailable)
+    try:
+        create_executor(sandbox_mode)
+    except Exception as exc:
+        err_msg = redact_secret(str(exc), secrets_to_redact)
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="sandbox",
+            error_message=err_msg,
         )
 
     # Step 2: Clone repository into disposable workspace
@@ -164,6 +200,7 @@ def _execute_github_pr_migration(
                 test_cmd=test_cmd,
                 apply=False,
                 client=patcher_client,
+                sandbox_mode=sandbox_mode,
             )
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -198,7 +235,8 @@ def _execute_github_pr_migration(
                 migration_result=migration_res,
             )
 
-        # Step 6: Commit and push migration branch
+        # Step 6: Commit and push migration branch (guarded by lease_check)
+        _ensure_lease(lease_check, "git push")
         try:
             migration_branch = prepare_and_push_migration_branch(
                 workspace_path=repo_path,
@@ -207,7 +245,10 @@ def _execute_github_pr_migration(
                 repo_slug=repo_slug,
                 token=resolved_token,
                 branch_name_override=branch_name_override,
+                lease_check=lease_check,
             )
+        except LeaseLostError:
+            raise
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
             return GitHubMigrationResult(
@@ -220,7 +261,8 @@ def _execute_github_pr_migration(
                 error_message=err_msg,
             )
 
-        # Step 7: Create pull request on GitHub
+        # Step 7: Create pull request on GitHub (guarded by lease_check)
+        _ensure_lease(lease_check, "pull request creation")
         try:
             pr_number, pr_url = create_or_find_pull_request(
                 client=gh_client,
@@ -231,6 +273,8 @@ def _execute_github_pr_migration(
                 edits=migration_res.edits_applied,
                 test_cmd=test_cmd,
             )
+        except LeaseLostError:
+            raise
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
             return GitHubMigrationResult(

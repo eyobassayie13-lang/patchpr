@@ -1,0 +1,580 @@
+"""Worker reliability, lease heartbeat, idempotent recovery, and retry API tests (Sprint H2)."""
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from patchpr.api.app import create_app
+from patchpr.integrations.github.branches import prepare_and_push_migration_branch
+from patchpr.integrations.github.client import GitHubClient
+from patchpr.integrations.github.runner import LeaseLostError, run_github_pr_migration
+from patchpr.jobs.manager import JobManager
+from patchpr.jobs.queue import JobQueue
+from patchpr.jobs.worker import MigrationWorker
+from patchpr.models import (
+    BreakingChange,
+    ChangeType,
+    GitHubMigrationResult,
+    GitHubRunStatus,
+    JobStatus,
+    MigrationResult,
+    PatchEdit,
+)
+from patchpr.storage.database import Database
+from patchpr.storage.repositories import JobRepository
+
+OLD_SPEC = """
+openapi: 3.0.3
+info:
+  title: Test API
+  version: 1.0.0
+paths:
+  /v1/users:
+    get:
+      responses:
+        '200':
+          description: OK
+"""
+
+NEW_SPEC = """
+openapi: 3.0.3
+info:
+  title: Test API
+  version: 2.0.0
+paths:
+  /v2/users:
+    get:
+      responses:
+        '200':
+          description: OK
+"""
+
+
+def _setup_db(tmp_path: Path) -> tuple[Database, JobRepository, JobQueue, JobManager]:
+    db = Database(db_path=tmp_path / "reliability.db")
+    repo = JobRepository(db)
+    repo.init_schema()
+    return db, repo, JobQueue(repo), JobManager(repo)
+
+
+def _create_bare_repo(tmp_path: Path) -> tuple[Path, str]:
+    bare_path = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_path)], check=True, capture_output=True)
+
+    seed_path = tmp_path / "seed"
+    seed_path.mkdir()
+    subprocess.run(["git", "init", str(seed_path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_path), "config", "user.name", "Seeder"], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "config", "user.email", "seed@example.com"], check=True)
+    (seed_path / "client.py").write_text(
+        'def get_users():\n    return "/v1/users"\n',
+        encoding="utf-8",
+    )
+    (seed_path / "test_client.py").write_text(
+        'from client import get_users\n\ndef test_users():\n    assert get_users() == "/v2/users"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(seed_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_path), "branch", "-M", "main"], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "remote", "add", "origin", str(bare_path)], check=True)
+    subprocess.run(["git", "-C", str(seed_path), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(bare_path), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    head_sha = subprocess.run(
+        ["git", "-C", str(seed_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return bare_path, head_sha
+
+
+def test_lease_renewal_heartbeat_and_stale_worker_aborts_before_push(tmp_path: Path):
+    """Verify renew_job_lease, worker heartbeat thread, and LeaseLostError pre-action guards."""
+    db, _repo, queue, manager = _setup_db(tmp_path)
+    try:
+        # 1. renew_job_lease extends expiry for active worker, returns False after reclaim
+        job, _ = queue.enqueue_job("acme/hb", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
+        t0 = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+        claimed = queue.claim_next_job("worker-1", lease_seconds=30, now=t0)
+        assert claimed is not None
+        assert claimed.lease_expires_at == t0 + timedelta(seconds=30)
+        assert manager.verify_lease_ownership(job.id, "worker-1") is True
+
+        assert manager.renew_job_lease(job.id, "worker-1", lease_seconds=60, now=t0 + timedelta(seconds=10)) is True
+        renewed_job = manager.get_job(job.id)
+        assert renewed_job is not None
+        assert renewed_job.lease_expires_at == t0 + timedelta(seconds=70)
+
+        # Worker-2 reclaims after lease expires at t0 + 71s
+        reclaimed = queue.claim_next_job("worker-2", lease_seconds=120, now=t0 + timedelta(seconds=71))
+        assert reclaimed is not None and reclaimed.claimed_by == "worker-2"
+        assert manager.verify_lease_ownership(job.id, "worker-1") is False
+        assert manager.verify_lease_ownership(job.id, "worker-2") is True
+        assert manager.renew_job_lease(job.id, "worker-1", lease_seconds=60) is False
+
+        # 2. Worker daemon heartbeat thread actively renews lease while job runs and stops cleanly
+        hb_job, _ = queue.enqueue_job("acme/hb2", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
+        renew_spy_calls: list[str] = []
+        orig_renew = manager.renew_job_lease
+
+        def spy_renew(job_id: str, worker_id: str, lease_seconds: int = 300, now=None) -> bool:
+            renew_spy_calls.append(worker_id)
+            return orig_renew(job_id, worker_id, lease_seconds=lease_seconds, now=now)
+
+        manager.renew_job_lease = spy_renew  # type: ignore[method-assign]
+        try:
+            seen_leases: list[bool] = []
+
+            def slow_runner(**kw):
+                lease_check = kw["lease_check"]
+                time.sleep(0.16)
+                seen_leases.append(lease_check())
+                return GitHubMigrationResult(
+                    repo_slug="acme/hb2",
+                    base_branch="main",
+                    base_commit_sha="sha-hb",
+                    migration_branch="patchpr/hb2",
+                    status=GitHubRunStatus.PR_CREATED,
+                    pr_url="https://github.com/acme/hb2/pull/9",
+                    pr_number=9,
+                )
+
+            w_hb = MigrationWorker(
+                queue=queue,
+                manager=manager,
+                runner=slow_runner,
+                worker_id="worker-hb",
+                lease_seconds=30,
+                sandbox_mode="local",
+                heartbeat_interval=0.04,
+            )
+            # Claim hb_job (worker-2 still owns job, which is running with active lease)
+            finished = w_hb.process_once()
+            assert finished is not None and finished.id == hb_job.id
+            assert finished.status == JobStatus.PR_CREATED
+            assert len(renew_spy_calls) >= 2
+            assert seen_leases == [True]
+            assert not any(
+                t.name.startswith(f"patchpr-hb-{hb_job.id[:8]}") and t.is_alive()
+                for t in threading.enumerate()
+            )
+        finally:
+            manager.renew_job_lease = orig_renew  # type: ignore[method-assign]
+    finally:
+        db.close()
+
+    # 3. lease_check=lambda: False aborts runner BEFORE git push AND before PR API!
+    bare_path, _ = _create_bare_repo(tmp_path)
+    pr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pulls") and request.method == "POST":
+            pr_calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"number": 1, "html_url": "url"})
+        return httpx.Response(200, json=[])
+
+    mock_client = GitHubClient(
+        token="ghs_lease_test_token",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return "/v1/users"',
+            replace_block='    return "/v2/users"',
+        )
+    ]
+
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        with pytest.raises(LeaseLostError, match="git push"):
+            run_github_pr_migration(
+                old_spec_source=OLD_SPEC,
+                new_spec_source=NEW_SPEC,
+                repo_slug="acme/lease-abort",
+                token="ghs_lease_test_token",
+                base_branch="main",
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+                client=mock_client,
+                branch_name_override="patchpr/should-never-push",
+                sandbox_mode="local",
+                lease_check=lambda: False,
+            )
+
+    # Zero branches pushed and zero PR API calls made
+    assert (
+        subprocess.run(
+            ["git", "-C", str(bare_path), "branch", "--list", "patchpr/*"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        == ""
+    )
+    assert pr_calls == []
+
+    # 4. Also verify lease loss AFTER push but BEFORE create_or_find_pull_request aborts with LeaseLostError
+    checks = iter([True, True, False])  # runner pre-push, branches pre-push, runner pre-PR
+    with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+        with pytest.raises(LeaseLostError, match="pull request"):
+            run_github_pr_migration(
+                old_spec_source=OLD_SPEC,
+                new_spec_source=NEW_SPEC,
+                repo_slug="acme/lease-abort",
+                token="ghs_lease_test_token",
+                base_branch="main",
+                test_cmd=f"{sys.executable} -m pytest",
+                clone_url_override=str(bare_path),
+                client=mock_client,
+                branch_name_override="patchpr/pushed-then-lost",
+                sandbox_mode="local",
+                lease_check=lambda: next(checks, False),
+            )
+    assert pr_calls == []
+    assert (
+        subprocess.run(
+            ["git", "-C", str(bare_path), "rev-parse", "patchpr/pushed-then-lost"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).returncode
+        == 0
+    )
+
+    # 5. Stale MigrationWorker hitting LeaseLostError after another worker reclaims does NOT overwrite active worker
+    db2, _repo2, q2, m2 = _setup_db(tmp_path / "stale_fence")
+    try:
+        j_fence, _ = q2.enqueue_job("acme/fence", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
+        t_start = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+
+        def stale_runner(**kw):
+            w_fresh = MigrationWorker(
+                queue=q2,
+                manager=m2,
+                runner=lambda **ikw: GitHubMigrationResult(
+                    repo_slug="acme/fence",
+                    base_branch="main",
+                    base_commit_sha="fresh-sha",
+                    migration_branch="patchpr/fresh",
+                    status=GitHubRunStatus.PR_CREATED,
+                    pr_url="https://github.com/acme/fence/pull/7",
+                    pr_number=7,
+                ),
+                worker_id="worker-fresh",
+                lease_seconds=120,
+                sandbox_mode="local",
+            )
+            assert w_fresh.process_once(now=t_start + timedelta(seconds=61)) is not None
+            if not kw["lease_check"]():
+                raise LeaseLostError("Worker lease lost before git push; aborting.")
+            raise AssertionError("Should have raised LeaseLostError")
+
+        w_stale = MigrationWorker(
+            queue=q2,
+            manager=m2,
+            runner=stale_runner,
+            worker_id="worker-stale",
+            lease_seconds=30,
+            sandbox_mode="local",
+        )
+        assert w_stale.process_once(now=t_start) is None
+        final = m2.get_job(j_fence.id)
+        assert final is not None
+        assert final.status == JobStatus.PR_CREATED
+        assert final.claimed_by == "worker-fresh"
+    finally:
+        db2.close()
+
+
+def test_idempotent_remote_branch_recovery_skips_duplicate_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pre-pushed matching remote branch skips duplicate push and creates PR; conflicting remote branch aborts safely."""
+    bare_path, base_sha = _create_bare_repo(tmp_path)
+    branch_name = "patchpr/api-migration-idemp"
+
+    edit = PatchEdit(
+        file_path="client.py",
+        search_block='    return "/v1/users"',
+        replace_block='    return "/v2/users"',
+    )
+
+    # Pre-push the exact verified migration commit to bare remote repo
+    seed_clone = tmp_path / "prepush_ws"
+    subprocess.run(["git", "clone", str(bare_path), str(seed_clone)], check=True, capture_output=True)
+    pushed_branch = prepare_and_push_migration_branch(
+        workspace_path=seed_clone,
+        base_commit_sha=base_sha,
+        edits=[edit],
+        repo_slug="acme/idemp",
+        token="ghs_prepush_tok",
+        branch_name_override=branch_name,
+    )
+    assert pushed_branch == branch_name
+    pre_pushed_sha = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", branch_name],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Spy on branches.subprocess.run to prove ls-remote + fetch run and git push is SKIPPED
+    real_run = subprocess.run
+    observed_git_subcommands: list[str] = []
+
+    def spy_branches_run(cmd, **kwargs):
+        if len(cmd) >= 4 and cmd[0] == "git" and cmd[1] == "-C":
+            observed_git_subcommands.append(cmd[3])
+        return real_run(cmd, **kwargs)
+
+    pr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/idemp/pulls":
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            if request.method == "POST":
+                pr_calls.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(
+                    201,
+                    json={"number": 55, "html_url": "https://github.com/acme/idemp/pull/55"},
+                )
+        return httpx.Response(404)
+
+    mock_client = GitHubClient(
+        token="ghs_recover_tok",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with (
+        monkeypatch.context() as m,
+        patch("patchpr.pipeline.generate_patches", return_value=[edit]),
+    ):
+        m.setattr("patchpr.integrations.github.branches.subprocess.run", spy_branches_run)
+        result = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/idemp",
+            token="ghs_recover_tok",
+            base_branch="main",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client,
+            branch_name_override=branch_name,
+            sandbox_mode="local",
+        )
+
+    assert result.status == GitHubRunStatus.PR_CREATED
+    assert result.migration_branch == branch_name
+    assert result.pr_number == 55
+    assert "ls-remote" in observed_git_subcommands
+    assert "fetch" in observed_git_subcommands
+    assert "push" not in observed_git_subcommands
+    assert len(pr_calls) == 1
+
+    post_recovery_sha = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", branch_name],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert post_recovery_sha == pre_pushed_sha
+
+    # Conflicting remote branch with different content fails safely without force-pushing
+    conflict_branch = "patchpr/api-migration-conflict"
+    conflict_ws = tmp_path / "conflict_seed"
+    subprocess.run(["git", "clone", str(bare_path), str(conflict_ws)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(conflict_ws), "checkout", "-b", conflict_branch], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(conflict_ws), "config", "user.name", "Other"], check=True)
+    subprocess.run(["git", "-C", str(conflict_ws), "config", "user.email", "other@example.com"], check=True)
+    (conflict_ws / "client.py").write_text("CONFLICTING = True\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(conflict_ws), "add", "client.py"], check=True)
+    subprocess.run(["git", "-C", str(conflict_ws), "commit", "-m", "conflict"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(conflict_ws), "push", "origin", conflict_branch], check=True, capture_output=True)
+    conflict_remote_sha = subprocess.run(
+        ["git", "-C", str(bare_path), "rev-parse", conflict_branch],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    local_ws = tmp_path / "local_conflict"
+    subprocess.run(["git", "clone", str(bare_path), str(local_ws)], check=True, capture_output=True)
+    with pytest.raises(RuntimeError, match="conflicting content"):
+        prepare_and_push_migration_branch(
+            workspace_path=local_ws,
+            base_commit_sha=base_sha,
+            edits=[edit],
+            repo_slug="acme/idemp",
+            token="ghs_recover_tok",
+            branch_name_override=conflict_branch,
+        )
+    assert (
+        subprocess.run(
+            ["git", "-C", str(bare_path), "rev-parse", conflict_branch],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        == conflict_remote_sha
+    )
+
+
+def test_requeue_job_api_and_pr_only_resume_skips_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """POST /jobs/{id}/retry enforces auth & 409 conflicts, and worker resumes at PR creation without calling LLM."""
+    db, _repo, queue, manager = _setup_db(tmp_path)
+    api_key = "h2_retry_secret_key"
+    auth_headers = {"Authorization": f"Bearer {api_key}"}
+    app = create_app(db=db, webhook_secret="wh_sec", api_key=api_key)
+
+    try:
+        with TestClient(app) as client:
+            job, _ = queue.enqueue_job(
+                repo_slug="acme/resume-repo",
+                old_spec_source="https://example.com/v1.yaml",
+                new_spec_source="https://example.com/v2.yaml",
+                base_branch="main",
+            )
+
+            # Unauthenticated -> 401; unknown job -> 404; queued job -> 409
+            assert client.post(f"/jobs/{job.id}/retry").status_code == 401
+            assert client.post("/jobs/does-not-exist/retry", headers=auth_headers).status_code == 404
+            assert client.post(f"/jobs/{job.id}/retry", headers=auth_headers).status_code == 409
+
+            # Claim, verify, then fail with error_stage="pr_creation" and recorded migration_branch
+            claimed = queue.claim_next_job("worker-crash", lease_seconds=300)
+            assert claimed is not None
+            # Running job -> 409
+            assert client.post(f"/jobs/{job.id}/retry", headers=auth_headers).status_code == 409
+
+            branch_name = f"patchpr/api-migration-{job.id[:8]}"
+            sample_change = BreakingChange(
+                change_type=ChangeType.ENDPOINT_REMOVED,
+                method="GET",
+                path="/v1/users",
+                summary="Endpoint removed",
+            )
+            manager.mark_verified(
+                job.id,
+                commit_sha="abc123base",
+                migration_branch=branch_name,
+                details={
+                    "base_branch": "main",
+                    "migration_branch": branch_name,
+                    "modified_files": ["client.py"],
+                    "changes": [sample_change.model_dump(mode="json")],
+                },
+                expected_claimed_by="worker-crash",
+            )
+            failed = manager.mark_failed(
+                job.id,
+                stage="pr_creation",
+                error_message="GitHub 502 Bad Gateway",
+                commit_sha="abc123base",
+                migration_branch=branch_name,
+                expected_claimed_by="worker-crash",
+            )
+            assert failed.status == JobStatus.FAILED
+            assert failed.migration_branch == branch_name
+
+            # Requeue via authenticated POST /jobs/{id}/retry -> 202 Accepted
+            retry_resp = client.post(f"/jobs/{job.id}/retry", headers=auth_headers)
+            assert retry_resp.status_code == 202
+            requeued = retry_resp.json()
+            assert requeued["status"] == "queued"
+            assert requeued["claimed_by"] is None
+            assert requeued["lease_expires_at"] is None
+            assert requeued["migration_branch"] == branch_name
+
+            # Poison LLM, sandbox, clone, and push: PR-only resume must skip them all
+            def poison(*args, **kwargs):
+                raise AssertionError("PR-only resume must NOT invoke LLM, sandbox, clone, or push!")
+
+            monkeypatch.setattr("patchpr.pipeline.generate_patches", poison)
+            monkeypatch.setattr("patchpr.patcher.generate_patches", poison)
+            monkeypatch.setattr("patchpr.verifier.verify_in_sandbox", poison)
+            monkeypatch.setattr("patchpr.integrations.github.clone.clone_workspace", poison)
+            monkeypatch.setattr("patchpr.integrations.github.branches.prepare_and_push_migration_branch", poison)
+            monkeypatch.setenv("GITHUB_TOKEN", "ghs_resume_pr_token_123")
+
+            pr_resume_calls: list[dict] = []
+
+            def fake_create_or_find_pr(**kwargs):
+                pr_resume_calls.append(kwargs)
+                return 101, "https://github.com/acme/resume-repo/pull/101"
+
+            monkeypatch.setattr(
+                "patchpr.integrations.github.pull_requests.create_or_find_pull_request",
+                fake_create_or_find_pr,
+            )
+
+            worker = MigrationWorker(
+                queue=queue,
+                manager=manager,
+                worker_id="worker-resumer",
+                sandbox_mode="local",
+            )
+            resumed = worker.process_once()
+            assert resumed is not None
+            assert resumed.status == JobStatus.PR_CREATED
+            assert resumed.migration_branch == branch_name
+
+            assert len(pr_resume_calls) == 1
+            assert pr_resume_calls[0]["repo_slug"] == "acme/resume-repo"
+            assert pr_resume_calls[0]["migration_branch"] == branch_name
+            assert pr_resume_calls[0]["base_branch"] == "main"
+            assert [e.file_path for e in pr_resume_calls[0]["edits"]] == ["client.py"]
+            assert len(pr_resume_calls[0]["changes"]) == 1
+
+            pr_record = manager.get_pull_request(job.id)
+            assert pr_record is not None
+            assert pr_record.pr_number == 101
+            assert pr_record.github_pr_url == "https://github.com/acme/resume-repo/pull/101"
+
+            # Completed pr_created job cannot be retried -> 409 Conflict
+            assert client.post(f"/jobs/{job.id}/retry", headers=auth_headers).status_code == 409
+
+            events = manager.get_job_events(job.id)
+            assert [e.event_type for e in events] == [
+                "job_created",
+                "job_queued",
+                "job_claimed",
+                "job_verified",
+                "job_failed",
+                "job_requeued",
+                "job_claimed",
+                "job_verified",
+                "pr_created",
+            ]
+
+            # needs_review jobs can also be requeued via POST /jobs/{id}/retry -> 202
+            nr_job, _ = queue.enqueue_job(
+                repo_slug="acme/nr-repo",
+                old_spec_source="https://example.com/v1.yaml",
+                new_spec_source="https://example.com/v2.yaml",
+            )
+            queue.claim_next_job("worker-nr")
+            manager.mark_needs_review(
+                nr_job.id,
+                reason="Sandbox unavailable",
+                stage="sandbox",
+                expected_claimed_by="worker-nr",
+            )
+            nr_retry = client.post(f"/jobs/{nr_job.id}/retry", headers=auth_headers)
+            assert nr_retry.status_code == 202
+            assert nr_retry.json()["status"] == "queued"
+            assert nr_retry.json()["claimed_by"] is None
+    finally:
+        db.close()

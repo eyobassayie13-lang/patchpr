@@ -13,11 +13,12 @@ from patchpr.integrations.github.pull_requests import (
     build_pr_body,
     create_or_find_pull_request,
 )
-from patchpr.integrations.github.runner import run_github_pr_migration
+from patchpr.integrations.github.runner import LeaseLostError, run_github_pr_migration
 
 __all__ = [
     "GitHubAppAuth",
     "GitHubClient",
+    "LeaseLostError",
     "redact_secret",
     "resolve_github_token",
     "validate_external_https_url",

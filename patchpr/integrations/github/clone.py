@@ -4,11 +4,28 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from typing import Iterator, Optional
 
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
 from patchpr.models import validate_repo_slug
+from patchpr.patcher import resolve_contained_path
+
+_DEP_SAFE_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+})
 
 
 def _build_git_env() -> dict[str, str]:
@@ -30,6 +47,76 @@ def _build_git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in safe_keys}
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _build_dep_install_env() -> dict[str, str]:
+    """Builds a secret-stripped environment for opt-in dependency preparation."""
+    env = {k: v for k, v in os.environ.items() if k in _DEP_SAFE_ENV_KEYS}
+    env["npm_config_ignore_scripts"] = "true"
+    env["PIP_NO_INPUT"] = "1"
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    return env
+
+
+def _install_controlled_dependencies(repo_path: Path) -> None:
+    """Installs workspace-local JS/Python dependencies under strict ADR-002 policy."""
+    dep_env = _build_dep_install_env()
+
+    if (repo_path / "package.json").is_file() and not (repo_path / "node_modules").exists():
+        resolve_contained_path(repo_path, "package.json")
+        has_lockfile = (repo_path / "package-lock.json").is_file()
+        if has_lockfile:
+            resolve_contained_path(repo_path, "package-lock.json")
+            npm_cmd = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+        else:
+            npm_cmd = ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
+        print(f"   📦 Installing JS dependencies via {' '.join(npm_cmd)}...", flush=True)
+        proc = subprocess.run(
+            npm_cmd,
+            cwd=repo_path,
+            env=dep_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = redact_secret(proc.stderr or proc.stdout)
+            raise RuntimeError(f"npm dependency install failed (exit code {proc.returncode}): {err}")
+
+    if (repo_path / "requirements.txt").is_file() and not (repo_path / ".patchpr_pydeps").exists():
+        req_file = resolve_contained_path(repo_path, "requirements.txt")
+        pydeps_dir = repo_path / ".patchpr_pydeps"
+        pydeps_dir.mkdir(parents=True, exist_ok=True)
+        pip_cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-input",
+            "--disable-pip-version-check",
+            "--no-deps",
+            "--only-binary=:all:",
+            "--target",
+            str(pydeps_dir),
+            "-r",
+            str(req_file),
+        ]
+        print("   📦 Installing Python wheel dependencies into .patchpr_pydeps...", flush=True)
+        proc = subprocess.run(
+            pip_cmd,
+            cwd=repo_path,
+            env=dep_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = redact_secret(proc.stderr or proc.stdout)
+            raise RuntimeError(f"pip dependency install failed (exit code {proc.returncode}): {err}")
 
 
 @contextmanager
@@ -144,16 +231,11 @@ def clone_workspace(
     base_commit_sha = res_sha.stdout.strip()
 
     # Optional dependency install per ADR-002
-    if (repo_path / "package.json").is_file() and not (repo_path / "node_modules").is_dir():
-        if allow_dependency_install:
-            print("   📦 Installing dependencies via npm install --ignore-scripts --no-audit --no-fund...", flush=True)
-            subprocess.run(
-                ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
-                cwd=repo_path,
-                env=git_env,
-                capture_output=True,
-                timeout=180,
-                check=False,
-            )
+    if allow_dependency_install:
+        try:
+            _install_controlled_dependencies(repo_path)
+        except Exception:
+            temp_dir.cleanup()
+            raise
 
     return temp_dir, resolved_branch, base_commit_sha

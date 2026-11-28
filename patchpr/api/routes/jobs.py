@@ -17,7 +17,12 @@ from patchpr.models import (
     validate_https_url_syntax,
     validate_repo_slug,
 )
-from patchpr.storage.repositories import sanitize_details, sanitize_text
+from patchpr.storage.repositories import (
+    InvalidJobTransitionError,
+    JobNotFoundError,
+    sanitize_details,
+    sanitize_text,
+)
 
 router = APIRouter(
     prefix="/jobs",
@@ -101,6 +106,7 @@ def _sanitize_job(job: MigrationJob) -> MigrationJob:
         update={
             "old_spec_source": sanitize_text(job.old_spec_source) or "",
             "new_spec_source": sanitize_text(job.new_spec_source) or "",
+            "migration_branch": sanitize_text(job.migration_branch),
             "error_message": sanitize_text(job.error_message),
         }
     )
@@ -184,4 +190,23 @@ def create_job(
 
     if is_duplicate:
         response.status_code = status.HTTP_200_OK
+    return _sanitize_job(job)
+
+
+@router.post("/{job_id}/retry", response_model=MigrationJob, status_code=status.HTTP_202_ACCEPTED)
+def retry_job(request: Request, job_id: str) -> MigrationJob:
+    """Requeues a failed or needs_review migration job for worker execution."""
+    manager = resolve_job_manager(request)
+    try:
+        job = manager.requeue_job(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=sanitize_text(str(exc)) or f"Migration job '{job_id}' not found",
+        ) from exc
+    except InvalidJobTransitionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=sanitize_text(str(exc)) or "Job cannot be retried in its current state",
+        ) from exc
     return _sanitize_job(job)

@@ -1,6 +1,7 @@
 """Independently executable background migration worker (Milestone 2C)."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import inspect
 import logging
@@ -10,21 +11,47 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 import uuid
 
 from dotenv import find_dotenv, load_dotenv
 
+from patchpr.integrations.github import client as _gh_client
+from patchpr.integrations.github import pull_requests as _gh_pull_requests
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
-from patchpr.models import GitHubMigrationResult, GitHubRunStatus, MigrationJob
+from patchpr.models import (
+    BreakingChange,
+    GitHubMigrationResult,
+    GitHubRunStatus,
+    JobEvent,
+    LeaseLostError,
+    MigrationJob,
+    PatchEdit,
+)
+from patchpr.sandbox.executor import resolve_sandbox_mode
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository, sanitize_text
 
 logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., GitHubMigrationResult]
+
+
+@contextmanager
+def _scoped_sandbox_mode(mode: str) -> Iterator[None]:
+    """Applies validated PATCHPR_SANDBOX_MODE for the duration of a worker job."""
+    validated = resolve_sandbox_mode(mode)
+    prev = os.environ.get("PATCHPR_SANDBOX_MODE")
+    os.environ["PATCHPR_SANDBOX_MODE"] = validated
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("PATCHPR_SANDBOX_MODE", None)
+        else:
+            os.environ["PATCHPR_SANDBOX_MODE"] = prev
 
 
 def _default_worker_id() -> str:
@@ -42,19 +69,29 @@ class MigrationWorker:
         worker_id: Optional[str] = None,
         lease_seconds: int = 300,
         poll_interval: float = 2.0,
+        sandbox_mode: str = "docker",
+        heartbeat_interval: Optional[float] = None,
     ) -> None:
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
         if poll_interval < 0:
             raise ValueError("poll_interval must be non-negative")
+        if heartbeat_interval is not None and heartbeat_interval <= 0:
+            raise ValueError("heartbeat_interval must be positive")
         self.queue = queue
         self.manager = manager or JobManager(queue.repository)
         self.runner: RunnerFn = runner or run_github_pr_migration
         self.worker_id = worker_id or _default_worker_id()
         self.lease_seconds = lease_seconds
         self.poll_interval = poll_interval
+        self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
+        self.heartbeat_interval = heartbeat_interval
 
-    def _invoke_runner(self, job: MigrationJob) -> GitHubMigrationResult:
+    def _invoke_runner(
+        self,
+        job: MigrationJob,
+        lease_check: Optional[Callable[[], bool]] = None,
+    ) -> GitHubMigrationResult:
         kwargs: dict[str, Any] = {
             "old_spec_source": job.old_spec_source,
             "new_spec_source": job.new_spec_source,
@@ -67,20 +104,32 @@ class MigrationWorker:
             for param in sig.parameters.values()
         )
         if accepts_var_kw or "branch_name_override" in sig.parameters:
-            kwargs["branch_name_override"] = f"patchpr/api-migration-{job.id[:8]}"
+            kwargs["branch_name_override"] = (
+                job.migration_branch or f"patchpr/api-migration-{job.id[:8]}"
+            )
         if accepts_var_kw or "allow_local_files" in sig.parameters:
             kwargs["allow_local_files"] = False
-        return self.runner(**kwargs)
+        if accepts_var_kw or "sandbox_mode" in sig.parameters:
+            kwargs["sandbox_mode"] = self.sandbox_mode
+        if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
+            kwargs["lease_check"] = lease_check
+        with _scoped_sandbox_mode(self.sandbox_mode):
+            return self.runner(**kwargs)
 
     def _verification_details(self, result: GitHubMigrationResult) -> dict[str, Any]:
         details: dict[str, Any] = {}
         if result.base_commit_sha:
             details["base_commit_sha"] = result.base_commit_sha
+        if result.base_branch:
+            details["base_branch"] = result.base_branch
+        if result.migration_branch:
+            details["migration_branch"] = result.migration_branch
         if result.migration_result is not None:
             mr = result.migration_result
             details.update(
                 {
                     "changes_count": len(mr.changes),
+                    "changes": [c.model_dump(mode="json") for c in mr.changes],
                     "targets_found": mr.targets_found,
                     "edits_applied_count": len(mr.edits_applied),
                     "verification_passed": mr.verification_passed,
@@ -90,6 +139,106 @@ class MigrationWorker:
                 }
             )
         return details
+
+    def _can_resume_pr_only(
+        self, job: MigrationJob, events: list[JobEvent]
+    ) -> bool:
+        return (
+            job.error_stage in ("pr_creation", "pull_request")
+            and bool(job.migration_branch and job.migration_branch.strip())
+            and any(event.event_type == "job_verified" for event in events)
+        )
+
+    def _resume_pr_creation(
+        self,
+        job: MigrationJob,
+        events: list[JobEvent],
+        lease_check: Callable[[], bool],
+    ) -> MigrationJob:
+        """Resumes a previously verified, pushed job directly at PR creation."""
+        assert job.migration_branch is not None
+        verified_details: dict[str, Any] = {}
+        for event in reversed(events):
+            if event.event_type == "job_verified":
+                verified_details = event.details or {}
+                break
+
+        changes: list[BreakingChange] = []
+        raw_changes = verified_details.get("changes")
+        if isinstance(raw_changes, list):
+            for item in raw_changes:
+                try:
+                    changes.append(BreakingChange.model_validate(item))
+                except Exception:
+                    pass
+
+        edits: list[PatchEdit] = []
+        raw_files = verified_details.get("modified_files")
+        if isinstance(raw_files, list):
+            for file_path in raw_files:
+                if isinstance(file_path, str) and file_path.strip():
+                    edits.append(
+                        PatchEdit(
+                            file_path=file_path,
+                            search_block="",
+                            replace_block="",
+                        )
+                    )
+
+        base_branch = job.base_branch or str(verified_details.get("base_branch") or "main")
+
+        if not lease_check():
+            raise LeaseLostError("Worker lease lost before pull request creation; aborting.")
+
+        token, _ = _gh_client.resolve_github_token(allow_missing=True)
+        secrets_to_redact = _gh_client.secrets_for_redaction(token)
+        try:
+            with _gh_client.GitHubClient(token=token) as gh_client:
+                if not lease_check():
+                    raise LeaseLostError(
+                        "Worker lease lost before pull request creation; aborting."
+                    )
+                pr_number, pr_url = _gh_pull_requests.create_or_find_pull_request(
+                    client=gh_client,
+                    repo_slug=job.repo_slug,
+                    migration_branch=job.migration_branch,
+                    base_branch=base_branch,
+                    changes=changes,
+                    edits=edits,
+                    test_cmd=None,
+                )
+        except LeaseLostError:
+            raise
+        except Exception as exc:
+            err_msg = _gh_client.redact_secret(str(exc), secrets_to_redact)
+            return self.manager.mark_failed(
+                job.id,
+                stage=job.error_stage or "pr_creation",
+                error_message=err_msg,
+                commit_sha=job.commit_sha,
+                migration_branch=job.migration_branch,
+                details={"migration_branch": job.migration_branch},
+                expected_claimed_by=self.worker_id,
+            )
+
+        self.manager.mark_verified(
+            job.id,
+            commit_sha=job.commit_sha,
+            migration_branch=job.migration_branch,
+            details={
+                "resumed_pr_only": True,
+                "migration_branch": job.migration_branch,
+            },
+            expected_claimed_by=self.worker_id,
+        )
+        return self.manager.mark_pr_created(
+            job.id,
+            pr_url=pr_url,
+            pr_number=pr_number,
+            branch_name=job.migration_branch,
+            migration_branch=job.migration_branch,
+            expected_claimed_by=self.worker_id,
+        )
 
     def _handle_result(
         self, job: MigrationJob, result: GitHubMigrationResult
@@ -104,6 +253,7 @@ class MigrationWorker:
             self.manager.mark_verified(
                 job.id,
                 commit_sha=result.base_commit_sha,
+                migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
             )
@@ -112,6 +262,7 @@ class MigrationWorker:
                 pr_url=result.pr_url,
                 pr_number=result.pr_number,
                 branch_name=result.migration_branch,
+                migration_branch=result.migration_branch,
                 expected_claimed_by=self.worker_id,
             )
 
@@ -122,6 +273,7 @@ class MigrationWorker:
             self.manager.mark_verified(
                 job.id,
                 commit_sha=result.base_commit_sha,
+                migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
             )
@@ -142,6 +294,7 @@ class MigrationWorker:
                 stage=stage,
                 error_message=err_msg,
                 commit_sha=result.base_commit_sha,
+                migration_branch=result.migration_branch,
                 details=fail_details,
                 expected_claimed_by=self.worker_id,
             )
@@ -181,7 +334,7 @@ class MigrationWorker:
         raise ValueError(f"Unsupported GitHubRunStatus: {result.status}")
 
     def process_once(self, now: Optional[datetime] = None) -> Optional[MigrationJob]:
-        """Claims and processes at most one job, returning the updated job or None."""
+        """Claims and processes at most one job with background lease heartbeat."""
         job = self.queue.claim_next_job(
             self.worker_id,
             lease_seconds=self.lease_seconds,
@@ -190,9 +343,65 @@ class MigrationWorker:
         if job is None:
             return None
 
+        hb_stop = threading.Event()
+        lease_lost = threading.Event()
+        interval = (
+            self.heartbeat_interval
+            if self.heartbeat_interval is not None
+            else float(max(10, self.lease_seconds // 3))
+        )
+
+        def _heartbeat_loop() -> None:
+            while not hb_stop.wait(interval):
+                try:
+                    renewed = self.manager.renew_job_lease(
+                        job.id,
+                        self.worker_id,
+                        lease_seconds=self.lease_seconds,
+                    )
+                    if not renewed:
+                        lease_lost.set()
+                        break
+                except Exception as hb_exc:
+                    safe_hb_err = sanitize_text(str(hb_exc)) or type(hb_exc).__name__
+                    logger.warning(
+                        "Worker %s heartbeat error for job %s: %s",
+                        self.worker_id,
+                        job.id,
+                        safe_hb_err,
+                    )
+
+        def _lease_check() -> bool:
+            if lease_lost.is_set():
+                return False
+            return self.manager.verify_lease_ownership(job.id, self.worker_id)
+
+        hb_thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"patchpr-hb-{job.id[:8]}",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
-            result = self._invoke_runner(job)
+            events = self.manager.get_job_events(job.id)
+            if self._can_resume_pr_only(job, events):
+                return self._resume_pr_creation(job, events, lease_check=_lease_check)
+            result = self._invoke_runner(job, lease_check=_lease_check)
             return self._handle_result(job, result)
+        except LeaseLostError as exc:
+            safe_error = sanitize_text(str(exc)) or type(exc).__name__
+            logger.warning("Worker %s aborted job %s: %s", self.worker_id, job.id, safe_error)
+            if not self.manager.verify_lease_ownership(job.id, self.worker_id):
+                return None
+            try:
+                return self.manager.mark_failed(
+                    job.id,
+                    stage="lease",
+                    error_message=safe_error,
+                    expected_claimed_by=self.worker_id,
+                )
+            except Exception:
+                return None
         except Exception as exc:
             safe_error = sanitize_text(str(exc)) or type(exc).__name__
             logger.error("Worker %s failed job %s: %s", self.worker_id, job.id, safe_error)
@@ -212,6 +421,9 @@ class MigrationWorker:
                     safe_persist_err,
                 )
                 return None
+        finally:
+            hb_stop.set()
+            hb_thread.join(timeout=5.0)
 
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously polls the DB queue until stop_event is set."""
@@ -263,6 +475,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional SQLite database file path override.",
     )
+    parser.add_argument(
+        "--sandbox",
+        choices=["local", "docker"],
+        default="docker",
+        help="Verification sandbox backend (default: 'docker').",
+    )
     return parser
 
 
@@ -285,6 +503,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             worker_id=args.worker_id,
             lease_seconds=args.lease_seconds,
             poll_interval=args.poll_interval,
+            sandbox_mode=args.sandbox,
         )
         if args.once:
             worker.process_once()

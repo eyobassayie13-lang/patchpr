@@ -2,114 +2,37 @@
 
 import difflib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from typing import Any, Optional
 
 from patchpr.locator import locate_affected_targets
 from patchpr.models import BreakingChange, CodeTarget, MigrationResult, PatchEdit
 from patchpr.patcher import apply_edits_safely, generate_patches, resolve_contained_path
-
-SAFE_ENV_ALLOWLIST = frozenset({
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "VIRTUAL_ENV",
-    "PYTHONPATH",
-    "NODE_PATH",
-    "CI",
-})
-
-BLOCKED_ENV_VARS = frozenset({
-    "GROQ_API_KEY",
-    "GEMINI_API_KEY",
-    "GITHUB_TOKEN",
-    "GITHUB_APP_PRIVATE_KEY",
-    "DATABASE_URL",
-    "OPENAI_API_KEY",
-})
+from patchpr.sandbox.executor import (
+    BLOCKED_ENV_VARS,
+    SAFE_ENV_ALLOWLIST,
+    LocalSubprocessExecutor,
+    SandboxExecutor,
+    _build_sandbox_env,
+    create_executor,
+    resolve_sandbox_mode,
+)
+from patchpr.sandbox.workspace import SandboxWorkspace, copy_repo_to_sandbox
 
 
-def _build_sandbox_env(
-    working_dir: Path,
-    sandbox_path: Optional[Path] = None,
-    base_env: Optional[dict[str, str]] = None,
-) -> dict[str, str]:
-    """Builds a minimal, sanitized environment dictionary for verification subprocesses.
-
-    Only forwards safe runtime variables from base_env (or os.environ), explicitly stripping
-    any API keys, database credentials, or ambient host secrets.
-    """
-    source_env = base_env if base_env is not None else os.environ
-    root_path = sandbox_path or working_dir
-
-    env: dict[str, str] = {}
-    for key in SAFE_ENV_ALLOWLIST:
-        if key in source_env and key not in BLOCKED_ENV_VARS:
-            env[key] = source_env[key]
-
-    py_path = f"{working_dir}{os.pathsep}{root_path}"
-    if "PYTHONPATH" in env and env["PYTHONPATH"]:
-        env["PYTHONPATH"] = f"{py_path}{os.pathsep}{env['PYTHONPATH']}"
-    else:
-        env["PYTHONPATH"] = py_path
-
-    return env
+def _copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
+    """Copies repo files to sandbox via patchpr.sandbox.workspace."""
+    copy_repo_to_sandbox(src, dst, mode=mode)
 
 
-def _copy_repo_to_sandbox(src: Path, dst: Path) -> None:
-    """Copies repo files to sandbox while ignoring VCS, caches, and heavy environments."""
-    ignored_names = {
-        ".git",
-        "venv",
-        ".venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        "node_modules",
-    }
-
-    def _ignore(directory: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in ignored_names}
-
-    shutil.copytree(src, dst, ignore=_ignore, symlinks=True, dirs_exist_ok=True)
-
-    # Symlink node_modules (at root and subprojects) if present so TypeScript/JavaScript tools can resolve packages
-    node_modules_candidates = (
-        list(src.glob("node_modules"))
-        + list(src.glob("*/node_modules"))
-        + list(src.glob("*/*/node_modules"))
-    )
-    for node_mod in node_modules_candidates:
-        if node_mod.is_dir():
-            rel = node_mod.relative_to(src)
-            target = dst / rel
-            if target.is_symlink() or target.exists():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.symlink(node_mod.resolve(), target)
-            except OSError:
-                pass
-
-
-def detect_test_command(sandbox_path: Path) -> str:
+def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> str:
     """Auto-detects the appropriate test/typecheck command for the sandbox repository."""
+    mode = resolve_sandbox_mode(sandbox_mode)
+
     # 1. TypeScript / Node project indicators
     has_tsconfig = (sandbox_path / "tsconfig.json").exists()
     package_json = sandbox_path / "package.json"
@@ -126,16 +49,19 @@ def detect_test_command(sandbox_path: Path) -> str:
             except Exception:
                 pass
 
-        # Determine tsc invocation: prefer local ./node_modules/.bin/tsc
-        local_tsc = sandbox_path / "node_modules" / ".bin" / "tsc"
-        if local_tsc.exists():
-            tsc_cmd = "./node_modules/.bin/tsc --noEmit"
-        elif shutil.which("tsc"):
+        if mode == "docker":
             tsc_cmd = "tsc --noEmit"
-        elif shutil.which("npx"):
-            tsc_cmd = "npx tsc --noEmit"
         else:
-            tsc_cmd = "./node_modules/.bin/tsc --noEmit"
+            # Determine tsc invocation: prefer local ./node_modules/.bin/tsc
+            local_tsc = sandbox_path / "node_modules" / ".bin" / "tsc"
+            if local_tsc.exists():
+                tsc_cmd = "./node_modules/.bin/tsc --noEmit"
+            elif shutil.which("tsc"):
+                tsc_cmd = "tsc --noEmit"
+            elif shutil.which("npx"):
+                tsc_cmd = "npx tsc --noEmit"
+            else:
+                tsc_cmd = "./node_modules/.bin/tsc --noEmit"
 
         if has_tsconfig and has_real_test:
             return f"{tsc_cmd} && npm test"
@@ -144,19 +70,21 @@ def detect_test_command(sandbox_path: Path) -> str:
         if has_real_test:
             return "npm test"
 
+    py_bin = "python" if mode == "docker" else sys.executable
+
     # 2. Python project indicators
     if (
         (sandbox_path / "pytest.ini").exists()
         or (sandbox_path / "pyproject.toml").exists()
         or (sandbox_path / "tests").is_dir()
     ):
-        return f"{sys.executable} -m pytest"
+        return f"{py_bin} -m pytest"
 
     # Fallback to pytest if python files are present
     if list(sandbox_path.glob("**/*.py")):
-        return f"{sys.executable} -m pytest"
+        return f"{py_bin} -m pytest"
 
-    return f"{sys.executable} -m pytest"
+    return f"{py_bin} -m pytest"
 
 
 def _is_subproject_candidate(d: Path) -> bool:
@@ -190,11 +118,13 @@ def _is_subproject_candidate(d: Path) -> bool:
 def detect_verifiers(
     sandbox_path: Path,
     targets: Optional[list[CodeTarget]] = None,
+    sandbox_mode: str = "local",
 ) -> list[tuple[str, Path, str]]:
     """Detects verification commands for root or sub-projects in a repository.
 
     Returns a list of tuples: (subproject_name, working_dir, command).
     """
+    mode = resolve_sandbox_mode(sandbox_mode)
     subdirs: dict[str, Path] = {}
 
     # 1. Inspect direct child directories of the sandbox root
@@ -222,9 +152,12 @@ def detect_verifiers(
 
     if subdirs:
         sorted_keys = sorted(subdirs.keys())
-        return [(k, subdirs[k], detect_test_command(subdirs[k])) for k in sorted_keys]
+        return [
+            (k, subdirs[k], detect_test_command(subdirs[k], sandbox_mode=mode))
+            for k in sorted_keys
+        ]
 
-    return [(".", sandbox_path, detect_test_command(sandbox_path))]
+    return [(".", sandbox_path, detect_test_command(sandbox_path, sandbox_mode=mode))]
 
 
 def _get_target_subproject(file_path: str, verifier_names: list[str]) -> str:
@@ -238,29 +171,16 @@ def _get_target_subproject(file_path: str, verifier_names: list[str]) -> str:
     return "."
 
 
-def _run_test(cmd: str, working_dir: Path, sandbox_path: Optional[Path] = None) -> tuple[bool, str]:
-    """Runs verification command inside sandbox with sandboxed PYTHONPATH and isolated environment."""
-    env = _build_sandbox_env(working_dir=working_dir, sandbox_path=sandbox_path)
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=working_dir,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        output = proc.stdout or ""
-        if proc.stderr:
-            output += ("\n" if output else "") + proc.stderr
-        return (proc.returncode == 0), output
-    except subprocess.TimeoutExpired as e:
-        return False, f"Test execution timed out after {e.timeout}s"
-    except Exception as e:
-        return False, f"Test execution command failed: {e}"
+def _run_test(
+    cmd: str,
+    working_dir: Path,
+    sandbox_path: Optional[Path] = None,
+    executor: Optional[SandboxExecutor] = None,
+) -> tuple[bool, str]:
+    """Runs verification command inside sandbox using the configured SandboxExecutor."""
+    active_executor = executor or LocalSubprocessExecutor()
+    result = active_executor.execute(cmd, working_dir, sandbox_path=sandbox_path)
+    return (result.returncode == 0 and not result.timed_out), result.output
 
 
 def _compute_unified_diff(original_repo: Path, sandbox_repo: Path, edits: list[PatchEdit]) -> str:
@@ -310,9 +230,14 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
         p = Path(raw_path)
         try:
             if p.is_absolute():
-                target = p.resolve()
-                if not target.is_relative_to(repo_resolved) or target == repo_resolved:
-                    continue
+                if raw_path.startswith("/workspace/"):
+                    target = resolve_contained_path(
+                        repo_dir, raw_path.removeprefix("/workspace/")
+                    )
+                else:
+                    target = p.resolve()
+                    if not target.is_relative_to(repo_resolved) or target == repo_resolved:
+                        continue
             else:
                 cand_clean = raw_path.lstrip("./").strip("'\"")
                 target = resolve_contained_path(repo_dir, cand_clean)
@@ -356,9 +281,12 @@ def verify_in_sandbox(
     targets: Optional[list[CodeTarget]] = None,
     max_retries: int = 1,
     apply_to_repo: bool = False,
+    sandbox_mode: Optional[str] = None,
 ) -> MigrationResult:
-    """Verifies edits inside an isolated temp sandbox with automatic 1-shot retry on failure."""
+    """Verifies edits inside an isolated sandbox with automatic 1-shot retry on failure."""
     resolved_repo = Path(repo_path).resolve()
+    mode = resolve_sandbox_mode(sandbox_mode)
+    executor = create_executor(mode)
     current_edits = list(edits)
 
     attempt = 0
@@ -369,10 +297,11 @@ def verify_in_sandbox(
 
     while attempt <= max_retries:
         try:
-            with tempfile.TemporaryDirectory() as temp_dir:
-                sandbox_path = Path(temp_dir)
-                print(f"   📦 Copying repository to isolated sandbox (attempt {attempt + 1})...", flush=True)
-                _copy_repo_to_sandbox(resolved_repo, sandbox_path)
+            print(
+                f"   📦 Copying repository to isolated sandbox (attempt {attempt + 1}, mode={mode})...",
+                flush=True,
+            )
+            with SandboxWorkspace(resolved_repo, mode=mode) as sandbox_path:
                 edit_errors: list[str] = []
                 applied = apply_edits_safely(sandbox_path, current_edits, errors=edit_errors)
                 last_applied = applied
@@ -384,17 +313,22 @@ def verify_in_sandbox(
                 verifiers = (
                     [(".", sandbox_path, test_cmd)]
                     if test_cmd
-                    else detect_verifiers(sandbox_path, targets=active_targets)
+                    else detect_verifiers(sandbox_path, targets=active_targets, sandbox_mode=mode)
                 )
                 verifier_names = [v[0] for v in verifiers]
 
                 verifier_results: dict[str, dict[str, Any]] = {}
                 all_passed = True
+                any_timed_out = False
                 output_parts: list[str] = []
 
                 for name, cwd, cmd in verifiers:
                     print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
-                    v_passed, v_output = _run_test(cmd, cwd, sandbox_path)
+                    exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
+                    v_passed = exec_res.returncode == 0 and not exec_res.timed_out
+                    v_output = exec_res.output
+                    if exec_res.timed_out:
+                        any_timed_out = True
                     status = "PASSED" if v_passed else "FAILED"
                     print(f"   {'✅' if v_passed else '❌'} Sandbox verification [{name}] {status}.", flush=True)
                     verifier_results[name] = {"passed": v_passed, "output": v_output}
@@ -416,7 +350,7 @@ def verify_in_sandbox(
                 last_output = "\n\n".join(output_parts)
                 diff_str = _compute_unified_diff(resolved_repo, sandbox_path, applied)
 
-                if last_passed:
+                if last_passed or any_timed_out:
                     break
 
                 # If verification failed and retries remain, attempt self-correction

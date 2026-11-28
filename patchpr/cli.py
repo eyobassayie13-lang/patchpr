@@ -1,8 +1,10 @@
 """CLI entry point for PatchPR self-maintaining API engine."""
 
 import argparse
+from contextlib import contextmanager
+import os
 import sys
-from typing import Optional
+from typing import Iterator, Optional
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -10,6 +12,7 @@ from patchpr.integrations.github.client import redact_secret, resolve_github_tok
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.models import GitHubMigrationResult, GitHubRunStatus
 from patchpr.pipeline import run_pipeline
+from patchpr.sandbox.executor import resolve_sandbox_mode
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -21,8 +24,25 @@ RESET = "\033[0m"
 __all__ = ["run_pipeline", "build_parser", "main"]
 
 
+@contextmanager
+def _scoped_sandbox_mode(mode: str) -> Iterator[None]:
+    """Temporarily applies validated PATCHPR_SANDBOX_MODE for CLI execution."""
+    validated = resolve_sandbox_mode(mode)
+    prev = os.environ.get("PATCHPR_SANDBOX_MODE")
+    os.environ["PATCHPR_SANDBOX_MODE"] = validated
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("PATCHPR_SANDBOX_MODE", None)
+        else:
+            os.environ["PATCHPR_SANDBOX_MODE"] = prev
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds CLI argument parser supporting both local and GitHub workflows."""
+    default_sandbox = os.environ.get("PATCHPR_SANDBOX_MODE", "").strip().lower() or "local"
+
     parser = argparse.ArgumentParser(
         prog="patchpr",
         description="Self-maintaining API engine: OpenAPI diff, AST call-site locator, and verified patching.",
@@ -37,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--repo", required=False, help="Path to repository to inspect and patch")
         p.add_argument("--test-cmd", default=None, help="Custom test/typecheck verification command")
         p.add_argument("--apply", action="store_true", help="Apply verified patches to repo (default: dry-run sandbox only)")
+        p.add_argument(
+            "--sandbox",
+            choices=["local", "docker"],
+            default=default_sandbox if p is parser else argparse.SUPPRESS,
+            help="Verification sandbox backend (default: PATCHPR_SANDBOX_MODE or 'local')",
+        )
 
     # GitHub PR Automator subcommand (Milestone 2B)
     gh_parser = subparsers.add_parser("github-pr", help="Automate GitHub clone, verified migration, push, and PR creation")
@@ -47,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
     gh_parser.add_argument("--test-cmd", default=None, help="Custom test/typecheck verification command")
     gh_parser.add_argument("--dry-run", action="store_true", help="Clone, migrate, and verify without pushing or creating PR")
     gh_parser.add_argument("--allow-dep-install", action="store_true", help="Allow running npm install if node_modules missing (ADR-002 opt-in)")
+    gh_parser.add_argument(
+        "--sandbox",
+        choices=["local", "docker"],
+        default=default_sandbox,
+        help="Verification sandbox backend (default: PATCHPR_SANDBOX_MODE or 'local')",
+    )
 
     return parser
 
@@ -72,26 +104,38 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "github-pr":
         try:
-            token = _resolve_github_token()
+            sandbox_mode = resolve_sandbox_mode(args.sandbox)
         except Exception as exc:
             result = GitHubMigrationResult(
                 repo_slug=args.repo,
                 base_branch=args.branch or "HEAD",
                 status=GitHubRunStatus.NEEDS_REVIEW,
-                error_stage="auth",
+                error_stage="sandbox",
                 error_message=redact_secret(str(exc)),
             )
         else:
-            result = run_github_pr_migration(
-                old_spec_source=args.old,
-                new_spec_source=args.new,
-                repo_slug=args.repo,
-                token=token,
-                base_branch=args.branch,
-                test_cmd=args.test_cmd,
-                dry_run=args.dry_run,
-                allow_dependency_install=args.allow_dep_install,
-            )
+            try:
+                token = _resolve_github_token()
+            except Exception as exc:
+                result = GitHubMigrationResult(
+                    repo_slug=args.repo,
+                    base_branch=args.branch or "HEAD",
+                    status=GitHubRunStatus.NEEDS_REVIEW,
+                    error_stage="auth",
+                    error_message=redact_secret(str(exc)),
+                )
+            else:
+                with _scoped_sandbox_mode(sandbox_mode):
+                    result = run_github_pr_migration(
+                        old_spec_source=args.old,
+                        new_spec_source=args.new,
+                        repo_slug=args.repo,
+                        token=token,
+                        base_branch=args.branch,
+                        test_cmd=args.test_cmd,
+                        dry_run=args.dry_run,
+                        allow_dependency_install=args.allow_dep_install,
+                    )
 
         status_color = GREEN if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else RED
 
@@ -127,13 +171,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
-        result = run_pipeline(
-            old_spec_source=args.old,
-            new_spec_source=args.new,
-            repo_path=args.repo,
-            test_cmd=args.test_cmd,
-            apply=args.apply,
-        )
+        with _scoped_sandbox_mode(args.sandbox):
+            result = run_pipeline(
+                old_spec_source=args.old,
+                new_spec_source=args.new,
+                repo_path=args.repo,
+                test_cmd=args.test_cmd,
+                apply=args.apply,
+            )
         return 0 if result.verification_passed else 1
     except Exception as exc:
         print(f"{RED}{BOLD}Error: {exc}{RESET}", file=sys.stderr)

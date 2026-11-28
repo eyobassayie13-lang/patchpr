@@ -10,7 +10,7 @@ from dotenv import find_dotenv, load_dotenv
 
 from patchpr.integrations.github.client import redact_secret, resolve_github_token
 from patchpr.integrations.github.runner import run_github_pr_migration
-from patchpr.models import GitHubMigrationResult, GitHubRunStatus
+from patchpr.models import GitHubMigrationResult, GitHubRunStatus, MigrationOutcome
 from patchpr.pipeline import run_pipeline
 from patchpr.sandbox.executor import resolve_sandbox_mode
 
@@ -161,6 +161,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if result.migration_result:
             v_passed = result.migration_result.verification_passed
             v_color = GREEN if v_passed else RED
+            print(f"Outcome:           {result.migration_result.outcome.value}")
             print(f"Sandbox Verified:  {v_color}{'YES' if v_passed else 'NO'}{RESET}")
             print(f"Edits Applied:     {len(result.migration_result.edits_applied)}")
         print(f"{BOLD}{'=' * 60}{RESET}")
@@ -181,7 +182,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 test_cmd=args.test_cmd,
                 apply=args.apply,
             )
-        return 0 if result.verification_passed else 1
+        passed = result.outcome in (
+            MigrationOutcome.VERIFIED,
+            MigrationOutcome.NO_CHANGES,
+            MigrationOutcome.NO_IMPACT,
+        ) or (
+            result.verification_passed and result.outcome != MigrationOutcome.APPLY_FAILED
+        )
+        return 0 if passed else 1
     except Exception as exc:
         print(f"{RED}{BOLD}Error: {exc}{RESET}", file=sys.stderr)
         return 1

@@ -39,6 +39,7 @@ class CreateJobRequest(BaseModel):
     new_spec_source: str
     base_branch: Optional[str] = None
     commit_sha: Optional[str] = None
+    old_commit_sha: Optional[str] = None
     delivery_id: Optional[str] = None
 
     @field_validator("repo_slug")
@@ -54,7 +55,7 @@ class CreateJobRequest(BaseModel):
         normalized, _, _ = validate_https_url_syntax(value.strip())
         return normalized
 
-    @field_validator("base_branch", "commit_sha")
+    @field_validator("base_branch", "commit_sha", "old_commit_sha")
     @classmethod
     def _validate_optional_git_ref(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -176,6 +177,7 @@ def create_job(
             new_spec_source=body.new_spec_source,
             base_branch=body.base_branch,
             commit_sha=body.commit_sha,
+            old_commit_sha=body.old_commit_sha,
             delivery_id=body.delivery_id,
             event_type="manual",
             payload_summary={"source": "api", "repo_slug": body.repo_slug},

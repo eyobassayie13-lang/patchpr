@@ -165,6 +165,7 @@ def test_relevant_push_enqueues_job_and_returns_202_fast(tmp_path: Path):
         assert job.repo_slug == "acme/payments-api"
         assert job.base_branch == "main"
         assert job.commit_sha == "2222222222222222222222222222222222222222"
+        assert job.old_commit_sha == "1111111111111111111111111111111111111111"
         assert job.old_spec_source == (
             "https://raw.githubusercontent.com/acme/payments-api/"
             "1111111111111111111111111111111111111111/openapi.json"

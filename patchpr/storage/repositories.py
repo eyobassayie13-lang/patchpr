@@ -1,6 +1,7 @@
 """Persistent repositories and ADR-004 schema for PatchPR jobs, events, and PRs."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import re
@@ -14,9 +15,12 @@ from patchpr.models import (
     JobStatus,
     MigrationJob,
     PullRequestRecord,
+    SpecSnapshot,
     validate_repo_slug,
 )
 from patchpr.storage.database import Database, Transaction
+
+MAX_SPEC_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
 _EXTRA_SECRET_PATTERNS = [
     re.compile(r"gsk_[A-Za-z0-9_\-]{16,}"),
@@ -168,6 +172,10 @@ class JobRepository:
                 old_spec_source TEXT NOT NULL,
                 new_spec_source TEXT NOT NULL,
                 commit_sha TEXT,
+                old_commit_sha TEXT,
+                old_spec_sha256 TEXT,
+                new_spec_sha256 TEXT,
+                spec_retrieved_at {ts_type},
                 migration_branch TEXT,
                 status TEXT NOT NULL,
                 error_stage TEXT,
@@ -176,6 +184,15 @@ class JobRepository:
                 lease_expires_at {ts_type},
                 created_at {ts_type} NOT NULL,
                 updated_at {ts_type} NOT NULL
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS spec_snapshots (
+                sha256 TEXT PRIMARY KEY,
+                source_url TEXT,
+                content_text TEXT,
+                size_bytes INTEGER NOT NULL,
+                retrieved_at {ts_type} NOT NULL
             )
             """,
             f"""
@@ -207,22 +224,31 @@ class JobRepository:
             ON job_events (job_id, created_at)
             """,
         ]
+        migrated_columns = (
+            ("migration_branch", "TEXT"),
+            ("old_spec_sha256", "TEXT"),
+            ("new_spec_sha256", "TEXT"),
+            ("old_commit_sha", "TEXT"),
+            ("spec_retrieved_at", ts_type),
+        )
         with self.db.transaction() as tx:
             for stmt in statements:
                 tx.execute(stmt)
             if self.db.backend == "postgres":
-                tx.execute(
-                    "ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS migration_branch TEXT"
-                )
+                for col_name, col_type in migrated_columns:
+                    tx.execute(
+                        f"ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                    )
             else:
                 cols = {
                     str(r["name"])
                     for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
                 }
-                if "migration_branch" not in cols:
-                    tx.execute(
-                        "ALTER TABLE migration_jobs ADD COLUMN migration_branch TEXT"
-                    )
+                for col_name, col_type in migrated_columns:
+                    if col_name not in cols:
+                        tx.execute(
+                            f"ALTER TABLE migration_jobs ADD COLUMN {col_name} {col_type}"
+                        )
 
     def _row_to_job(self, row: dict[str, Any]) -> MigrationJob:
         return MigrationJob(
@@ -233,6 +259,10 @@ class JobRepository:
             old_spec_source=str(row["old_spec_source"]),
             new_spec_source=str(row["new_spec_source"]),
             commit_sha=row["commit_sha"],
+            old_commit_sha=row.get("old_commit_sha"),
+            old_spec_sha256=row.get("old_spec_sha256"),
+            new_spec_sha256=row.get("new_spec_sha256"),
+            spec_retrieved_at=_from_ts(row.get("spec_retrieved_at")),
             migration_branch=row.get("migration_branch"),
             status=JobStatus(row["status"]),
             error_stage=row["error_stage"],
@@ -241,6 +271,15 @@ class JobRepository:
             lease_expires_at=_from_ts(row["lease_expires_at"]),
             created_at=_from_ts(row["created_at"]),  # type: ignore[arg-type]
             updated_at=_from_ts(row["updated_at"]),  # type: ignore[arg-type]
+        )
+
+    def _row_to_snapshot(self, row: dict[str, Any]) -> SpecSnapshot:
+        return SpecSnapshot(
+            sha256=str(row["sha256"]),
+            source_url=row.get("source_url"),
+            content_text=row.get("content_text"),
+            size_bytes=int(row["size_bytes"]),
+            retrieved_at=_from_ts(row["retrieved_at"]),  # type: ignore[arg-type]
         )
 
     def _row_to_event(self, row: dict[str, Any]) -> JobEvent:
@@ -312,6 +351,10 @@ class JobRepository:
         new_spec_source: str,
         base_branch: Optional[str] = None,
         commit_sha: Optional[str] = None,
+        old_commit_sha: Optional[str] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
         delivery_id: Optional[str] = None,
         event_type: str = "push",
         payload_summary: str | dict[str, Any] = "",
@@ -333,6 +376,7 @@ class JobRepository:
             safe_summary = json.dumps(sanitize_details(payload_summary), sort_keys=True)
         else:
             safe_summary = sanitize_text(payload_summary) or ""
+        retrieved_ts = _to_ts(spec_retrieved_at) if spec_retrieved_at is not None else None
 
         with self.db.transaction() as tx:
             now = _utc_now()
@@ -363,11 +407,12 @@ class JobRepository:
                 """
                 INSERT INTO migration_jobs (
                     id, delivery_id, repo_slug, base_branch,
-                    old_spec_source, new_spec_source, commit_sha, migration_branch,
-                    status, error_stage, error_message,
+                    old_spec_source, new_spec_source, commit_sha,
+                    old_commit_sha, old_spec_sha256, new_spec_sha256, spec_retrieved_at,
+                    migration_branch, status, error_stage, error_message,
                     claimed_by, lease_expires_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT (delivery_id) DO NOTHING
                 RETURNING *
                 """,
@@ -379,6 +424,10 @@ class JobRepository:
                     safe_old_spec,
                     safe_new_spec,
                     commit_sha,
+                    old_commit_sha,
+                    old_spec_sha256,
+                    new_spec_sha256,
+                    retrieved_ts,
                     JobStatus.QUEUED.value,
                     now_ts,
                     now_ts,
@@ -394,15 +443,21 @@ class JobRepository:
                     )
                 return existing, True
 
+            created_details: dict[str, Any] = {
+                "status": JobStatus.PENDING.value,
+                "repo_slug": repo_slug,
+                "delivery_id": delivery_id,
+            }
+            if old_commit_sha:
+                created_details["old_commit_sha"] = old_commit_sha
+            if commit_sha:
+                created_details["commit_sha"] = commit_sha
+
             self._append_event_tx(
                 tx,
                 job_id,
                 "job_created",
-                details={
-                    "status": JobStatus.PENDING.value,
-                    "repo_slug": repo_slug,
-                    "delivery_id": delivery_id,
-                },
+                details=created_details,
                 created_at=now,
             )
             self._append_event_tx(
@@ -616,6 +671,9 @@ class JobRepository:
         error_message: Optional[str] = None,
         commit_sha: Optional[str] = None,
         migration_branch: Optional[str] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
         pull_request: Optional[dict[str, Any]] = None,
         clear_lease: bool = True,
         expected_claimed_by: Optional[str] = None,
@@ -660,6 +718,26 @@ class JobRepository:
                 if migration_branch is not None
                 else current_row.get("migration_branch")
             )
+            next_old_spec_sha = (
+                old_spec_sha256
+                if old_spec_sha256 is not None
+                else current_row.get("old_spec_sha256")
+            )
+            next_new_spec_sha = (
+                new_spec_sha256
+                if new_spec_sha256 is not None
+                else current_row.get("new_spec_sha256")
+            )
+            next_retrieved_raw = (
+                _to_ts(spec_retrieved_at)
+                if spec_retrieved_at is not None
+                else current_row.get("spec_retrieved_at")
+            )
+            next_retrieved_ts = (
+                _to_ts(next_retrieved_raw)
+                if isinstance(next_retrieved_raw, datetime)
+                else next_retrieved_raw
+            )
             next_lease = None if clear_lease else current_row["lease_expires_at"]
             safe_error_message = sanitize_text(error_message)
 
@@ -677,6 +755,9 @@ class JobRepository:
                     error_stage = ?,
                     error_message = ?,
                     commit_sha = ?,
+                    old_spec_sha256 = ?,
+                    new_spec_sha256 = ?,
+                    spec_retrieved_at = ?,
                     migration_branch = ?,
                     lease_expires_at = ?,
                     updated_at = ?
@@ -688,6 +769,9 @@ class JobRepository:
                     next_error_stage,
                     next_error_message,
                     next_commit_sha,
+                    next_old_spec_sha,
+                    next_new_spec_sha,
+                    next_retrieved_ts,
                     next_migration_branch,
                     _to_ts(next_lease) if isinstance(next_lease, datetime) else next_lease,
                     now_ts,
@@ -783,6 +867,151 @@ class JobRepository:
                 "SELECT * FROM webhook_deliveries WHERE delivery_id = ?",
                 (delivery_id,),
             )
+
+    def _save_spec_snapshot_tx(
+        self,
+        tx: Transaction,
+        content_text: str,
+        source_url: Optional[str] = None,
+        sha256: Optional[str] = None,
+        retrieved_at: Optional[datetime] = None,
+    ) -> SpecSnapshot:
+        if not isinstance(content_text, str) or not content_text:
+            raise ValueError("Spec snapshot content_text must be a non-empty string")
+        raw_bytes = content_text.encode("utf-8")
+        size_bytes = len(raw_bytes)
+        computed_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if sha256 is not None and sha256 != computed_sha:
+            raise ValueError("Provided sha256 does not match spec snapshot content")
+
+        stored_content = content_text if size_bytes <= MAX_SPEC_SNAPSHOT_BYTES else None
+        safe_url = sanitize_text(source_url) if source_url is not None else None
+        ts_str = _to_ts(retrieved_at or _utc_now())
+
+        tx.execute(
+            """
+            INSERT INTO spec_snapshots (
+                sha256, source_url, content_text, size_bytes, retrieved_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (sha256) DO NOTHING
+            """,
+            (computed_sha, safe_url, stored_content, size_bytes, ts_str),
+        )
+        row = tx.fetchone(
+            "SELECT * FROM spec_snapshots WHERE sha256 = ?",
+            (computed_sha,),
+        )
+        assert row is not None
+        return self._row_to_snapshot(row)
+
+    def save_spec_snapshot(
+        self,
+        content_text: str,
+        source_url: Optional[str] = None,
+        sha256: Optional[str] = None,
+        retrieved_at: Optional[datetime] = None,
+    ) -> SpecSnapshot:
+        """Stores a content-addressed OpenAPI snapshot up to MAX_SPEC_SNAPSHOT_BYTES."""
+        with self.db.transaction() as tx:
+            return self._save_spec_snapshot_tx(
+                tx=tx,
+                content_text=content_text,
+                source_url=source_url,
+                sha256=sha256,
+                retrieved_at=retrieved_at,
+            )
+
+    def get_spec_snapshot(self, sha256: str) -> Optional[SpecSnapshot]:
+        """Fetches a content-addressed OpenAPI spec snapshot by SHA-256."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM spec_snapshots WHERE sha256 = ?",
+                (sha256,),
+            )
+            return self._row_to_snapshot(row) if row else None
+
+    def record_spec_provenance(
+        self,
+        job_id: str,
+        old_spec_sha256: str,
+        new_spec_sha256: str,
+        old_spec_text: Optional[str] = None,
+        new_spec_text: Optional[str] = None,
+        old_spec_source: Optional[str] = None,
+        new_spec_source: Optional[str] = None,
+        retrieved_at: Optional[datetime] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> Optional[MigrationJob]:
+        """Persists fetched spec snapshots and updates provenance columns on migration_jobs."""
+        ts_dt = retrieved_at or _utc_now()
+        ts_str = _to_ts(ts_dt)
+        with self.db.transaction() as tx:
+            if self.db.backend == "postgres":
+                current_row = tx.fetchone(
+                    "SELECT * FROM migration_jobs WHERE id = ? FOR UPDATE",
+                    (job_id,),
+                )
+            else:
+                current_row = tx.fetchone(
+                    "SELECT * FROM migration_jobs WHERE id = ?",
+                    (job_id,),
+                )
+            if current_row is None:
+                raise JobNotFoundError(f"Migration job '{job_id}' not found")
+            if (
+                expected_claimed_by is not None
+                and current_row["claimed_by"] != expected_claimed_by
+            ):
+                return None
+
+            if old_spec_text is not None:
+                self._save_spec_snapshot_tx(
+                    tx=tx,
+                    content_text=old_spec_text,
+                    source_url=old_spec_source or current_row["old_spec_source"],
+                    sha256=old_spec_sha256,
+                    retrieved_at=ts_dt,
+                )
+            if new_spec_text is not None:
+                self._save_spec_snapshot_tx(
+                    tx=tx,
+                    content_text=new_spec_text,
+                    source_url=new_spec_source or current_row["new_spec_source"],
+                    sha256=new_spec_sha256,
+                    retrieved_at=ts_dt,
+                )
+
+            now_ts = _to_ts(_utc_now())
+            updated = tx.fetchone(
+                """
+                UPDATE migration_jobs
+                SET old_spec_sha256 = ?,
+                    new_spec_sha256 = ?,
+                    spec_retrieved_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                RETURNING *
+                """,
+                (old_spec_sha256, new_spec_sha256, ts_str, now_ts, job_id),
+            )
+            assert updated is not None
+            if (
+                current_row.get("old_spec_sha256") != old_spec_sha256
+                or current_row.get("new_spec_sha256") != new_spec_sha256
+            ):
+                self._append_event_tx(
+                    tx,
+                    job_id,
+                    "specs_fetched",
+                    details={
+                        "old_spec_sha256": old_spec_sha256,
+                        "new_spec_sha256": new_spec_sha256,
+                        "spec_retrieved_at": ts_str,
+                    },
+                    created_at=ts_dt,
+                )
+            return self._row_to_job(updated)
 
 
 def resolve_repository(source: JobRepository | Database) -> JobRepository:

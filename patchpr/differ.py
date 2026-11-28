@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 import difflib
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 import yaml
@@ -11,27 +13,42 @@ from patchpr.models import BreakingChange, ChangeType
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
 
-def load_spec(source: dict | str | Path, *, allow_local_files: bool = True) -> dict:
-    """Load an OpenAPI spec from a dictionary, file path, or YAML/JSON string."""
+def compute_spec_sha256(raw_text: str) -> str:
+    """Compute SHA-256 hex digest of raw OpenAPI specification text."""
+    return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+
+def load_spec_with_sha256(
+    source: dict | str | Path, *, allow_local_files: bool = True
+) -> tuple[dict, str]:
+    """Load an OpenAPI spec and return (parsed_dict, sha256_hex)."""
     if isinstance(source, dict):
-        return source
+        canonical = json.dumps(source, sort_keys=True, separators=(",", ":"), default=str)
+        return source, compute_spec_sha256(canonical)
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     if isinstance(source, Path):
         if not allow_local_files:
             raise ValueError("Local spec files are not allowed")
-        with open(source, "r", encoding="utf-8") as f:
-            return yaml.load(f, Loader=loader) or {}
+        raw_text = source.read_text(encoding="utf-8")
+        return yaml.load(raw_text, Loader=loader) or {}, compute_spec_sha256(raw_text)
     if isinstance(source, str):
         if allow_local_files and "\n" not in source and len(source) < 4096:
             path = Path(source)
             if path.is_file():
-                with open(path, "r", encoding="utf-8") as f:
-                    return yaml.load(f, Loader=loader) or {}
+                raw_text = path.read_text(encoding="utf-8")
+                return yaml.load(raw_text, Loader=loader) or {}, compute_spec_sha256(raw_text)
         loaded = yaml.load(source, Loader=loader)
         if isinstance(loaded, dict):
-            return loaded
+            return loaded, compute_spec_sha256(source)
         raise ValueError("Provided string did not parse into an OpenAPI spec dictionary.")
     raise ValueError(f"Unsupported spec source type: {type(source)}")
+
+
+def load_spec(source: dict | str | Path, *, allow_local_files: bool = True) -> dict:
+    """Load an OpenAPI spec from a dictionary, file path, or YAML/JSON string."""
+    if isinstance(source, dict):
+        return source
+    return load_spec_with_sha256(source, allow_local_files=allow_local_files)[0]
 
 
 def _resolve_ref(spec: dict, schema: Any, visited: set[str] | None = None) -> Any:

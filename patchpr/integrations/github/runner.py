@@ -1,9 +1,10 @@
 """Orchestration runner for GitHub PR Automator (Milestone 2B)."""
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from patchpr.differ import diff_openapi_specs, load_spec
+from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.integrations.github.branches import prepare_and_push_migration_branch
 from patchpr.integrations.github.client import (
     GitHubClient,
@@ -13,7 +14,13 @@ from patchpr.integrations.github.client import (
 )
 from patchpr.integrations.github.clone import clone_workspace
 from patchpr.integrations.github.pull_requests import create_or_find_pull_request
-from patchpr.models import GitHubMigrationResult, GitHubRunStatus, LeaseLostError
+from patchpr.models import (
+    GitHubMigrationResult,
+    GitHubRunStatus,
+    LeaseLostError,
+    MigrationOutcome,
+    MigrationResult,
+)
 from patchpr.pipeline import run_pipeline
 from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
 
@@ -39,6 +46,7 @@ def run_github_pr_migration(
     allow_local_files: bool = False,
     sandbox_mode: str = "docker",
     lease_check: Optional[Callable[[], bool]] = None,
+    on_specs_fetched: Optional[Callable[..., None]] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -103,6 +111,7 @@ def run_github_pr_migration(
             allow_local_files=allow_local_files,
             sandbox_mode=resolved_sandbox_mode,
             lease_check=lease_check,
+            on_specs_fetched=on_specs_fetched,
         )
     finally:
         if owns_client:
@@ -126,6 +135,7 @@ def _execute_github_pr_migration(
     allow_local_files: bool = False,
     sandbox_mode: str = "docker",
     lease_check: Optional[Callable[[], bool]] = None,
+    on_specs_fetched: Optional[Callable[..., None]] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
@@ -136,8 +146,21 @@ def _execute_github_pr_migration(
         new_spec_text = gh_client.fetch_spec(
             new_spec_source, allow_local_files=allow_local_files
         )
-        old_spec = load_spec(old_spec_text, allow_local_files=False)
-        new_spec = load_spec(new_spec_text, allow_local_files=False)
+        old_spec, old_spec_sha256 = load_spec_with_sha256(
+            old_spec_text, allow_local_files=False
+        )
+        new_spec, new_spec_sha256 = load_spec_with_sha256(
+            new_spec_text, allow_local_files=False
+        )
+        spec_retrieved_at = datetime.now(timezone.utc)
+        if on_specs_fetched is not None:
+            on_specs_fetched(
+                old_spec_text=old_spec_text,
+                new_spec_text=new_spec_text,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                retrieved_at=spec_retrieved_at,
+            )
         changes = diff_openapi_specs(old_spec, new_spec)
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -154,6 +177,17 @@ def _execute_github_pr_migration(
             repo_slug=repo_slug,
             base_branch=base_branch or "HEAD",
             status=GitHubRunStatus.NO_CHANGES,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
+            migration_result=MigrationResult(
+                changes=[],
+                targets_found=0,
+                verification_passed=False,
+                outcome=MigrationOutcome.NO_CHANGES,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+            ),
         )
 
     # Preflight sandbox backend (fail-closed if Docker is selected but unavailable)
@@ -167,6 +201,9 @@ def _execute_github_pr_migration(
             status=GitHubRunStatus.NEEDS_REVIEW,
             error_stage="sandbox",
             error_message=err_msg,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
         )
 
     # Step 2: Clone repository into disposable workspace
@@ -186,6 +223,9 @@ def _execute_github_pr_migration(
             status=GitHubRunStatus.NEEDS_REVIEW,
             error_stage="clone",
             error_message=err_msg,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
         )
 
     with temp_dir:
@@ -201,6 +241,11 @@ def _execute_github_pr_migration(
                 apply=False,
                 client=patcher_client,
                 sandbox_mode=sandbox_mode,
+            ).model_copy(
+                update={
+                    "old_spec_sha256": old_spec_sha256,
+                    "new_spec_sha256": new_spec_sha256,
+                }
             )
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -211,6 +256,9 @@ def _execute_github_pr_migration(
                 status=GitHubRunStatus.NEEDS_REVIEW,
                 error_stage="migration",
                 error_message=err_msg,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
             )
 
         # Step 4: Strict safety gate (ADR-002 & ADR-003)
@@ -223,6 +271,9 @@ def _execute_github_pr_migration(
                 migration_result=migration_res,
                 error_stage="verification",
                 error_message="Verification failed or no edits were applied.",
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
             )
 
         # Step 5: Dry-run check
@@ -233,6 +284,9 @@ def _execute_github_pr_migration(
                 base_commit_sha=base_commit_sha,
                 status=GitHubRunStatus.VERIFIED_DRY_RUN,
                 migration_result=migration_res,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
             )
 
         # Step 6: Commit and push migration branch (guarded by lease_check)
@@ -259,6 +313,9 @@ def _execute_github_pr_migration(
                 migration_result=migration_res,
                 error_stage="push",
                 error_message=err_msg,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
             )
 
         # Step 7: Create pull request on GitHub (guarded by lease_check)
@@ -286,6 +343,9 @@ def _execute_github_pr_migration(
                 migration_result=migration_res,
                 error_stage="pull_request",
                 error_message=err_msg,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
             )
 
         return GitHubMigrationResult(
@@ -297,4 +357,7 @@ def _execute_github_pr_migration(
             pr_url=pr_url,
             pr_number=pr_number,
             migration_result=migration_res,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
         )

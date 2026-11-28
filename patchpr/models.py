@@ -155,6 +155,28 @@ class PatchBatch(BaseModel):
     edits: list[PatchEdit] = Field(default_factory=list)
 
 
+class MigrationOutcome(str, Enum):
+    """Explicit outcome of a migration pipeline or sandbox verification run."""
+
+    NO_CHANGES = "no_changes"
+    NO_IMPACT = "no_impact"
+    NEEDS_REVIEW = "needs_review"
+    PATCH_GENERATED = "patch_generated"
+    VERIFICATION_FAILED = "verification_failed"
+    VERIFIED = "verified"
+    APPLY_FAILED = "apply_failed"
+
+
+class CheckResult(BaseModel):
+    """Structured outcome of a single verification command execution."""
+
+    name: str
+    status: Literal["passed", "failed", "timed_out", "skipped"]
+    command: Optional[str] = None
+    duration_seconds: Optional[float] = None
+    output_summary: Optional[str] = None
+
+
 class MigrationResult(BaseModel):
     """Result of breaking change detection, AST targeting, patching, and verification."""
 
@@ -164,6 +186,10 @@ class MigrationResult(BaseModel):
     verification_passed: bool = False
     verification_output: str = ""
     unified_diff: str = ""
+    outcome: MigrationOutcome = MigrationOutcome.VERIFICATION_FAILED
+    checks: list[CheckResult] = Field(default_factory=list)
+    old_spec_sha256: Optional[str] = None
+    new_spec_sha256: Optional[str] = None
 
 
 class GitHubRunStatus(str, Enum):
@@ -190,6 +216,9 @@ class GitHubMigrationResult(BaseModel):
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
     migration_result: Optional[MigrationResult] = None
+    old_spec_sha256: Optional[str] = None
+    new_spec_sha256: Optional[str] = None
+    spec_retrieved_at: Optional[datetime] = None
 
 
 class LeaseLostError(RuntimeError):
@@ -218,6 +247,10 @@ class MigrationJob(BaseModel):
     old_spec_source: str
     new_spec_source: str
     commit_sha: Optional[str] = None
+    old_commit_sha: Optional[str] = None
+    old_spec_sha256: Optional[str] = None
+    new_spec_sha256: Optional[str] = None
+    spec_retrieved_at: Optional[datetime] = None
     migration_branch: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     error_stage: Optional[str] = None
@@ -231,6 +264,16 @@ class MigrationJob(BaseModel):
     @classmethod
     def _validate_repo_slug(cls, value: str) -> str:
         return validate_repo_slug(value)
+
+
+class SpecSnapshot(BaseModel):
+    """Content-addressed OpenAPI specification snapshot stored for provenance."""
+
+    sha256: str
+    source_url: Optional[str] = None
+    content_text: Optional[str] = None
+    size_bytes: int
+    retrieved_at: datetime
 
 
 class JobEvent(BaseModel):

@@ -242,6 +242,7 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             new_spec_source=new_spec_source,
             base_branch=base_branch,
             commit_sha=after_sha,
+            old_commit_sha=before_sha,
             delivery_id=delivery_id,
             event_type=event_type,
             payload_summary=payload_summary,

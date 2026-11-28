@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import pytest
 
-from patchpr.models import MigrationResult, PatchEdit
+from patchpr.models import MigrationOutcome, MigrationResult, PatchEdit
 from patchpr.patcher import apply_edits_safely, resolve_contained_path
 from patchpr.pipeline import run_pipeline
 from patchpr.verifier import _build_sandbox_env, verify_in_sandbox
@@ -170,6 +170,9 @@ paths:
 
     assert isinstance(result, MigrationResult)
     assert result.changes == []
-    assert result.verification_passed is True
+    assert result.outcome == MigrationOutcome.NO_CHANGES
+    assert result.verification_passed is False
     assert result.targets_found == 0
     assert result.edits_applied == []
+    assert result.old_spec_sha256 is not None and len(result.old_spec_sha256) == 64
+    assert result.new_spec_sha256 == result.old_spec_sha256

@@ -846,6 +846,7 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             "migration_jobs",
             "job_events",
             "pull_requests",
+            "spec_snapshots",
         }
         for saas_table in ("users", "organizations", "organization_members", "repositories", "api_sources", "subscriptions"):
             assert saas_table not in tables
@@ -905,3 +906,115 @@ def test_worker_cli_loads_dotenv_credentials(
     finally:
         for var in dotenv_keys:
             os.environ.pop(var, None)
+
+
+def test_spec_provenance_snapshots_size_cap_and_idempotent_schema_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Tests idempotent SQLite ALTER TABLE upgrade, <=5MB snapshot retention cap, and worker provenance persistence."""
+    import hashlib
+    from patchpr.storage.repositories import MAX_SPEC_SNAPSHOT_BYTES
+
+    # 1. Create legacy SQLite table without H3 provenance columns or spec_snapshots table
+    legacy_db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE migration_jobs (
+                id TEXT PRIMARY KEY,
+                delivery_id TEXT UNIQUE,
+                repo_slug TEXT NOT NULL,
+                base_branch TEXT,
+                old_spec_source TEXT NOT NULL,
+                new_spec_source TEXT NOT NULL,
+                commit_sha TEXT,
+                status TEXT NOT NULL,
+                error_stage TEXT,
+                error_message TEXT,
+                claimed_by TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO migration_jobs (
+                id, delivery_id, repo_slug, base_branch, old_spec_source, new_spec_source,
+                commit_sha, status, created_at, updated_at
+            ) VALUES (
+                'legacy-job-1', NULL, 'acme/legacy', 'main', 'https://example.com/v1.yaml',
+                'https://example.com/v2.yaml', 'abc123', 'verified',
+                '2026-11-28T00:00:00+00:00', '2026-11-28T00:00:00+00:00'
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path=legacy_db_path)
+    try:
+        repo = JobRepository(db)
+        repo.init_schema()
+        repo.init_schema()  # Second call must be a safe idempotent no-op
+
+        migrated = repo.get_job("legacy-job-1")
+        assert migrated is not None
+        assert migrated.repo_slug == "acme/legacy"
+        assert migrated.old_spec_sha256 is None
+        assert migrated.new_spec_sha256 is None
+        assert migrated.old_commit_sha is None
+        assert migrated.spec_retrieved_at is None
+
+        # 2. Snapshot size cap: <= 5 MB persists content_text; > 5 MB omits content_text but stores sha256 & size
+        small_spec = "openapi: 3.0.3\ninfo:\n  title: Small\n  version: '1'\npaths: {}\n"
+        small_snap = repo.save_spec_snapshot(
+            content_text=small_spec,
+            source_url="https://example.com/v1.yaml?token=ghp_secret_value_1234567890",
+        )
+        assert small_snap.sha256 == hashlib.sha256(small_spec.encode("utf-8")).hexdigest()
+        assert small_snap.content_text == small_spec
+        assert small_snap.size_bytes == len(small_spec.encode("utf-8"))
+        assert "ghp_secret_value_1234567890" not in (small_snap.source_url or "")
+
+        large_spec = "x" * (MAX_SPEC_SNAPSHOT_BYTES + 128)
+        large_snap = repo.save_spec_snapshot(
+            content_text=large_spec,
+            source_url="https://example.com/huge.yaml",
+        )
+        assert large_snap.sha256 == hashlib.sha256(large_spec.encode("utf-8")).hexdigest()
+        assert large_snap.size_bytes == len(large_spec.encode("utf-8"))
+        assert large_snap.content_text is None
+        fetched_large = repo.get_spec_snapshot(large_snap.sha256)
+        assert fetched_large is not None and fetched_large.content_text is None
+
+        # 3. Worker running real run_github_pr_migration persists spec provenance & snapshots
+        old_yaml = "openapi: 3.0.3\ninfo:\n  title: API\n  version: '1'\npaths:\n  /v1/a:\n    get:\n      responses:\n        '200':\n          description: OK\n"
+        new_yaml = old_yaml
+        monkeypatch.setenv("GITHUB_TOKEN", "ghs_test_worker_prov_tok")
+        monkeypatch.setattr(
+            "patchpr.integrations.github.client.GitHubClient.fetch_spec",
+            lambda self, source, allow_local_files=False: old_yaml if "v1" in source else new_yaml,
+        )
+
+        queue = JobQueue(repo)
+        manager = JobManager(repo)
+        job, _ = queue.enqueue_job(
+            repo_slug="acme/prov",
+            old_spec_source="https://example.com/v1.yaml",
+            new_spec_source="https://example.com/v2.yaml",
+            old_commit_sha="before111",
+            commit_sha="after222",
+        )
+        worker = MigrationWorker(queue=queue, manager=manager, worker_id="w-prov", sandbox_mode="local")
+        done = worker.process_once()
+        assert done is not None and done.id == job.id
+        expected_sha = hashlib.sha256(old_yaml.encode("utf-8")).hexdigest()
+        assert done.old_commit_sha == "before111"
+        assert done.commit_sha == "after222"
+        assert done.old_spec_sha256 == expected_sha
+        assert done.new_spec_sha256 == expected_sha
+        assert done.spec_retrieved_at is not None
+        snap = manager.get_spec_snapshot(expected_sha)
+        assert snap is not None and snap.content_text == old_yaml
+    finally:
+        db.close()

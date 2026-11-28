@@ -18,7 +18,7 @@ from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
 from patchpr.jobs.worker import MigrationWorker, build_parser as build_worker_parser
-from patchpr.models import GitHubRunStatus, MigrationResult, PatchEdit
+from patchpr.models import GitHubRunStatus, MigrationOutcome, MigrationResult, PatchEdit
 from patchpr.sandbox import (
     MAX_OUTPUT_BYTES,
     DockerSandboxExecutor,
@@ -412,7 +412,7 @@ def test_cli_sandbox_flag_and_env_defaults(
 
     def fake_run_pipeline(**kwargs):
         seen_modes.append(os.environ.get("PATCHPR_SANDBOX_MODE"))
-        return MigrationResult(verification_passed=True)
+        return MigrationResult(verification_passed=True, outcome=MigrationOutcome.VERIFIED)
 
     monkeypatch.setattr("patchpr.cli.run_pipeline", fake_run_pipeline)
     monkeypatch.delenv("PATCHPR_SANDBOX_MODE", raising=False)

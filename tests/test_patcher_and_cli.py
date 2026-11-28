@@ -12,7 +12,9 @@ from patchpr.locator import locate_affected_targets
 from patchpr.models import (
     BreakingChange,
     ChangeType,
+    CheckResult,
     CodeTarget,
+    MigrationOutcome,
     PatchBatch,
     PatchEdit,
 )
@@ -930,9 +932,18 @@ def test_cli_run_pipeline_end_to_end(tmp_path: Path):
     )
 
     assert result.verification_passed is True
+    assert result.outcome == MigrationOutcome.VERIFIED
+    assert len(result.checks) == 1
+    assert result.checks[0].status == "passed"
+    assert result.checks[0].command is not None
+    assert result.checks[0].duration_seconds is not None and result.checks[0].duration_seconds >= 0.0
+    assert result.checks[0].output_summary is not None
     assert len(result.changes) >= 1
     assert result.targets_found >= 1
     assert len(result.edits_applied) == 1
+    assert result.old_spec_sha256 is not None and len(result.old_spec_sha256) == 64
+    assert result.new_spec_sha256 is not None and len(result.new_spec_sha256) == 64
+    assert result.old_spec_sha256 != result.new_spec_sha256
     assert "payer_pubkey" in (repo_dir / "client.py").read_text(encoding="utf-8")
 
 
@@ -969,9 +980,110 @@ def test_cli_no_targets_found(tmp_path: Path):
     })
 
     result = run_pipeline(old_spec_source=old_spec, new_spec_source=new_spec, repo_path=repo)
-    assert result.verification_passed is True
+    assert result.outcome == MigrationOutcome.NO_IMPACT
+    assert result.verification_passed is False
     assert len(result.changes) == 1
     assert result.targets_found == 0
+    assert result.old_spec_sha256 is not None and len(result.old_spec_sha256) == 64
+    assert result.new_spec_sha256 is not None and len(result.new_spec_sha256) == 64
+
+    # Breaking changes with zero targets also exits 0 via CLI
+    assert main(["run", "--old", old_spec, "--new", new_spec, "--repo", str(repo)]) == 0
+
+
+def test_no_harness_detected_marks_needs_review_and_skips_apply(tmp_path: Path):
+    """Strict verification rule: missing test/typecheck harness marks NEEDS_REVIEW with skipped check and never applies."""
+    repo = tmp_path / "no_tests_repo"
+    repo.mkdir()
+    orig_code = "import requests\n\ndef fetch():\n    return requests.get('/api/v1/old')\n"
+    (repo / "client.py").write_text(orig_code, encoding="utf-8")
+
+    old_spec = yaml.dump({
+        "openapi": "3.0.0",
+        "info": {"title": "API", "version": "1.0"},
+        "paths": {"/api/v1/old": {"get": {"responses": {"200": {"description": "OK"}}}}},
+    })
+    new_spec = yaml.dump({
+        "openapi": "3.0.0",
+        "info": {"title": "API", "version": "1.1"},
+        "paths": {"/api/v2/new": {"get": {"responses": {"200": {"description": "OK"}}}}},
+    })
+
+    def mock_patcher(prompt: str) -> PatchBatch:
+        return PatchBatch(
+            edits=[
+                PatchEdit(
+                    file_path="client.py",
+                    search_block="    return requests.get('/api/v1/old')",
+                    replace_block="    return requests.get('/api/v2/new')",
+                )
+            ]
+        )
+
+    assert detect_test_command(repo) is None
+
+    res = run_pipeline(
+        old_spec_source=old_spec,
+        new_spec_source=new_spec,
+        repo_path=repo,
+        apply=True,
+        client=mock_patcher,
+    )
+    assert res.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert res.verification_passed is False
+    assert len(res.checks) == 1
+    assert res.checks[0].status == "skipped"
+    assert res.checks[0].command is None
+    assert "no test or typecheck harness" in (res.checks[0].output_summary or "").lower()
+    # Strict gate: unverified repo must remain untouched even with apply=True
+    assert (repo / "client.py").read_text(encoding="utf-8") == orig_code
+
+    # CLI exits 1 on NEEDS_REVIEW
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("patchpr.pipeline.generate_patches", lambda *a, **kw: mock_patcher("").edits)
+        code = main(["run", "--old", old_spec, "--new", new_spec, "--repo", str(repo)])
+        assert code == 1
+
+
+def test_verify_in_sandbox_records_check_results_and_apply_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify CheckResult details for failure and APPLY_FAILED when real repo apply fails."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "client.py").write_text("VALUE = 'old'\n", encoding="utf-8")
+    (repo / "test_client.py").write_text(
+        "from client import VALUE\ndef test_val(): assert VALUE == 'new'\n",
+        encoding="utf-8",
+    )
+
+    # 1. Failing check records failed CheckResult + VERIFICATION_FAILED
+    bad_edit = PatchEdit(file_path="client.py", search_block="VALUE = 'old'", replace_block="VALUE = 'wrong'")
+    fail_res = verify_in_sandbox(repo_path=repo, edits=[bad_edit], max_retries=0)
+    assert fail_res.verification_passed is False
+    assert fail_res.outcome == MigrationOutcome.VERIFICATION_FAILED
+    assert len(fail_res.checks) == 1
+    assert fail_res.checks[0].status == "failed"
+    assert fail_res.checks[0].duration_seconds is not None and fail_res.checks[0].duration_seconds >= 0.0
+    assert fail_res.checks[0].command is not None
+
+    # 2. Passing sandbox check followed by real-repo apply failure -> APPLY_FAILED
+    good_edit = PatchEdit(file_path="client.py", search_block="VALUE = 'old'", replace_block="VALUE = 'new'")
+    import patchpr.verifier as verifier_mod
+    real_apply = verifier_mod.apply_edits_safely
+
+    def fail_on_real_repo(work_dir: Path, edits, strict: bool = False, errors=None):
+        if Path(work_dir).resolve() == repo.resolve():
+            if errors is not None:
+                errors.append("Simulated read-only target failure")
+            return []
+        return real_apply(work_dir, edits, strict=strict, errors=errors)
+
+    monkeypatch.setattr(verifier_mod, "apply_edits_safely", fail_on_real_repo)
+    apply_fail_res = verify_in_sandbox(repo_path=repo, edits=[good_edit], apply_to_repo=True, max_retries=0)
+    assert apply_fail_res.outcome == MigrationOutcome.APPLY_FAILED
+    assert apply_fail_res.checks[0].status == "passed"
+    assert "Apply to repository failed" in apply_fail_res.verification_output
 
 
 def test_generate_patches_empty_and_missing_api_key(monkeypatch):
@@ -1014,6 +1126,9 @@ def test_verify_in_sandbox_subprocess_timeout(tmp_path: Path, monkeypatch):
         max_retries=0,
     )
     assert result.verification_passed is False
+    assert result.outcome == MigrationOutcome.VERIFICATION_FAILED
+    assert len(result.checks) == 1
+    assert result.checks[0].status == "timed_out"
     assert "timed out after 60s" in result.verification_output
 
 

@@ -3,9 +3,9 @@
 from pathlib import Path
 from typing import Any, Optional
 
-from patchpr.differ import diff_openapi_specs, load_spec
+from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
-from patchpr.models import MigrationResult
+from patchpr.models import MigrationOutcome, MigrationResult
 from patchpr.patcher import generate_patches
 from patchpr.verifier import verify_in_sandbox
 
@@ -33,8 +33,8 @@ def run_pipeline(
 
     # Step 1: Deterministic OpenAPI Differ
     print(f"{CYAN}{BOLD}🔍 [Step 1/3] Detecting breaking OpenAPI changes...{RESET}")
-    old_spec = load_spec(old_spec_source)
-    new_spec = load_spec(new_spec_source)
+    old_spec, old_spec_sha256 = load_spec_with_sha256(old_spec_source)
+    new_spec, new_spec_sha256 = load_spec_with_sha256(new_spec_source)
     changes = diff_openapi_specs(old_spec, new_spec)
     print(f"   Found {len(changes)} breaking change(s).")
     for c in changes:
@@ -43,7 +43,13 @@ def run_pipeline(
 
     if not changes:
         print(f"{GREEN}✅ No breaking changes detected. Repository is up-to-date.{RESET}")
-        return MigrationResult(changes=[], verification_passed=True)
+        return MigrationResult(
+            changes=[],
+            verification_passed=False,
+            outcome=MigrationOutcome.NO_CHANGES,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+        )
 
     # Step 2: Multi-Language AST Locator
     print(f"\n{CYAN}{BOLD}📍 [Step 2/3] Locating affected call sites and models via AST...{RESET}")
@@ -59,8 +65,11 @@ def run_pipeline(
         return MigrationResult(
             changes=changes,
             targets_found=0,
-            verification_passed=True,
+            verification_passed=False,
             verification_output="No call sites or models matched breaking changes.",
+            outcome=MigrationOutcome.NO_IMPACT,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
         )
 
     # Step 3: Constrained AI Patcher & Verification Sandbox
@@ -78,15 +87,32 @@ def run_pipeline(
         max_retries=1,
         apply_to_repo=apply,
         sandbox_mode=sandbox_mode,
+    ).model_copy(
+        update={
+            "old_spec_sha256": old_spec_sha256,
+            "new_spec_sha256": new_spec_sha256,
+        }
     )
 
     # Report Summary
-    status_str = f"{GREEN}{BOLD}PASSED{RESET}" if result.verification_passed else f"{RED}{BOLD}FAILED{RESET}"
-    applied_str = f"{GREEN}YES (written to {resolved_repo}){RESET}" if (apply and result.verification_passed) else "NO (dry-run sandbox only)"
+    if result.outcome == MigrationOutcome.VERIFIED:
+        status_str = f"{GREEN}{BOLD}PASSED{RESET}"
+    elif result.outcome == MigrationOutcome.NEEDS_REVIEW:
+        status_str = f"{YELLOW}{BOLD}NEEDS REVIEW{RESET}"
+    elif result.outcome == MigrationOutcome.APPLY_FAILED:
+        status_str = f"{RED}{BOLD}APPLY FAILED{RESET}"
+    else:
+        status_str = f"{RED}{BOLD}FAILED{RESET}"
+    applied_str = (
+        f"{GREEN}YES (written to {resolved_repo}){RESET}"
+        if (apply and result.verification_passed and result.outcome == MigrationOutcome.VERIFIED)
+        else "NO (dry-run sandbox only)"
+    )
 
     print(f"\n{BOLD}{'=' * 56}{RESET}")
     print(f"{BOLD}             PATCHPR MIGRATION REPORT{RESET}")
     print(f"{BOLD}{'=' * 56}{RESET}")
+    print(f"Outcome:           {result.outcome.value}")
     print(f"Breaking Changes:  {len(result.changes)}")
     print(f"Targets Found:     {result.targets_found}")
     print(f"Edits Applied:     {len(result.edits_applied)}")

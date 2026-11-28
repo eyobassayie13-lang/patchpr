@@ -113,6 +113,28 @@ class MigrationWorker:
             kwargs["sandbox_mode"] = self.sandbox_mode
         if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
             kwargs["lease_check"] = lease_check
+        if accepts_var_kw or "on_specs_fetched" in sig.parameters:
+            def _on_specs_fetched(
+                *,
+                old_spec_text: str,
+                new_spec_text: str,
+                old_spec_sha256: str,
+                new_spec_sha256: str,
+                retrieved_at: datetime,
+            ) -> None:
+                self.manager.record_spec_provenance(
+                    job_id=job.id,
+                    old_spec_sha256=old_spec_sha256,
+                    new_spec_sha256=new_spec_sha256,
+                    old_spec_text=old_spec_text,
+                    new_spec_text=new_spec_text,
+                    old_spec_source=job.old_spec_source,
+                    new_spec_source=job.new_spec_source,
+                    retrieved_at=retrieved_at,
+                    expected_claimed_by=self.worker_id,
+                )
+
+            kwargs["on_specs_fetched"] = _on_specs_fetched
         with _scoped_sandbox_mode(self.sandbox_mode):
             return self.runner(**kwargs)
 
@@ -124,10 +146,16 @@ class MigrationWorker:
             details["base_branch"] = result.base_branch
         if result.migration_branch:
             details["migration_branch"] = result.migration_branch
+        if result.old_spec_sha256:
+            details["old_spec_sha256"] = result.old_spec_sha256
+        if result.new_spec_sha256:
+            details["new_spec_sha256"] = result.new_spec_sha256
         if result.migration_result is not None:
             mr = result.migration_result
             details.update(
                 {
+                    "outcome": mr.outcome.value,
+                    "checks": [c.model_dump(mode="json") for c in mr.checks],
                     "changes_count": len(mr.changes),
                     "changes": [c.model_dump(mode="json") for c in mr.changes],
                     "targets_found": mr.targets_found,
@@ -138,6 +166,10 @@ class MigrationWorker:
                     ),
                 }
             )
+            if mr.old_spec_sha256:
+                details["old_spec_sha256"] = mr.old_spec_sha256
+            if mr.new_spec_sha256:
+                details["new_spec_sha256"] = mr.new_spec_sha256
         return details
 
     def _can_resume_pr_only(
@@ -244,6 +276,10 @@ class MigrationWorker:
         self, job: MigrationJob, result: GitHubMigrationResult
     ) -> MigrationJob:
         details = self._verification_details(result)
+        mr = result.migration_result
+        old_sha = result.old_spec_sha256 or (mr.old_spec_sha256 if mr else None)
+        new_sha = result.new_spec_sha256 or (mr.new_spec_sha256 if mr else None)
+        retrieved_at = result.spec_retrieved_at
 
         if result.status == GitHubRunStatus.PR_CREATED:
             if not result.pr_url or not result.migration_branch:
@@ -256,6 +292,9 @@ class MigrationWorker:
                 migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                old_spec_sha256=old_sha,
+                new_spec_sha256=new_sha,
+                spec_retrieved_at=retrieved_at,
             )
             return self.manager.mark_pr_created(
                 job.id,
@@ -276,6 +315,9 @@ class MigrationWorker:
                 migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                old_spec_sha256=old_sha,
+                new_spec_sha256=new_sha,
+                spec_retrieved_at=retrieved_at,
             )
             default_stage = (
                 "push"
@@ -306,6 +348,9 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                old_spec_sha256=old_sha,
+                new_spec_sha256=new_sha,
+                spec_retrieved_at=retrieved_at,
             )
 
         if result.status == GitHubRunStatus.VERIFIED_DRY_RUN:
@@ -315,6 +360,9 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                old_spec_sha256=old_sha,
+                new_spec_sha256=new_sha,
+                spec_retrieved_at=retrieved_at,
             )
 
         if result.status == GitHubRunStatus.NEEDS_REVIEW:
@@ -329,6 +377,9 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                old_spec_sha256=old_sha,
+                new_spec_sha256=new_sha,
+                spec_retrieved_at=retrieved_at,
             )
 
         raise ValueError(f"Unsupported GitHubRunStatus: {result.status}")

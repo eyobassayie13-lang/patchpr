@@ -3,7 +3,13 @@
 from datetime import datetime
 from typing import Any, Optional
 
-from patchpr.models import JobEvent, JobStatus, MigrationJob, PullRequestRecord
+from patchpr.models import (
+    JobEvent,
+    JobStatus,
+    MigrationJob,
+    PullRequestRecord,
+    SpecSnapshot,
+)
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository, resolve_repository
 
@@ -21,6 +27,10 @@ class JobManager:
         new_spec_source: str,
         base_branch: Optional[str] = None,
         commit_sha: Optional[str] = None,
+        old_commit_sha: Optional[str] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
         delivery_id: Optional[str] = None,
         event_type: str = "push",
         payload_summary: str | dict[str, Any] = "",
@@ -34,6 +44,10 @@ class JobManager:
             new_spec_source=new_spec_source,
             base_branch=base_branch,
             commit_sha=commit_sha,
+            old_commit_sha=old_commit_sha,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
             delivery_id=delivery_id,
             event_type=event_type,
             payload_summary=payload_summary,
@@ -62,6 +76,50 @@ class JobManager:
     def get_pull_request(self, job_id: str) -> Optional[PullRequestRecord]:
         """Returns the persisted pull request record for a job, if any."""
         return self.repository.get_pull_request_by_job_id(job_id)
+
+    def save_spec_snapshot(
+        self,
+        content_text: str,
+        source_url: Optional[str] = None,
+        sha256: Optional[str] = None,
+        retrieved_at: Optional[datetime] = None,
+    ) -> SpecSnapshot:
+        """Persists a content-addressed OpenAPI spec snapshot."""
+        return self.repository.save_spec_snapshot(
+            content_text=content_text,
+            source_url=source_url,
+            sha256=sha256,
+            retrieved_at=retrieved_at,
+        )
+
+    def get_spec_snapshot(self, sha256: str) -> Optional[SpecSnapshot]:
+        """Fetches a content-addressed OpenAPI spec snapshot by SHA-256."""
+        return self.repository.get_spec_snapshot(sha256)
+
+    def record_spec_provenance(
+        self,
+        job_id: str,
+        old_spec_sha256: str,
+        new_spec_sha256: str,
+        old_spec_text: Optional[str] = None,
+        new_spec_text: Optional[str] = None,
+        old_spec_source: Optional[str] = None,
+        new_spec_source: Optional[str] = None,
+        retrieved_at: Optional[datetime] = None,
+        expected_claimed_by: Optional[str] = None,
+    ) -> Optional[MigrationJob]:
+        """Persists fetched spec snapshots and updates job provenance."""
+        return self.repository.record_spec_provenance(
+            job_id=job_id,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            old_spec_text=old_spec_text,
+            new_spec_text=new_spec_text,
+            old_spec_source=old_spec_source,
+            new_spec_source=new_spec_source,
+            retrieved_at=retrieved_at,
+            expected_claimed_by=expected_claimed_by,
+        )
 
     def renew_job_lease(
         self,
@@ -93,6 +151,9 @@ class JobManager:
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
         migration_branch: Optional[str] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
     ) -> MigrationJob:
         """Transitions a running job to verified and appends an audit event."""
         return self.repository.transition_job(
@@ -103,6 +164,9 @@ class JobManager:
             event_details=details,
             commit_sha=commit_sha,
             migration_branch=migration_branch,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
             expected_claimed_by=expected_claimed_by,
         )
 
@@ -155,6 +219,9 @@ class JobManager:
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
         migration_branch: Optional[str] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
     ) -> MigrationJob:
         """Transitions a job to needs_review without creating a PR."""
         merged_details = dict(details or {})
@@ -172,6 +239,9 @@ class JobManager:
             error_message=reason,
             commit_sha=commit_sha,
             migration_branch=migration_branch,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
             expected_claimed_by=expected_claimed_by,
         )
 

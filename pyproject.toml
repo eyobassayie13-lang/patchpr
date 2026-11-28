@@ -26,3 +26,9 @@ dependencies = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = "-m 'not docker_live and not postgres_live'"
+markers = [
+    "docker_live: live Docker daemon integration tests (opt-in via pytest -m docker_live)",
+    "postgres_live: live PostgreSQL integration tests (opt-in via pytest -m postgres_live)",
+    "benchmark: deterministic migration accuracy and performance benchmark suite",
+]

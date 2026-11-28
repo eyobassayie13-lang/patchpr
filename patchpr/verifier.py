@@ -2,15 +2,24 @@
 
 import difflib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Optional
+import time
+from typing import Any, Literal, Optional
 
 from patchpr.locator import locate_affected_targets
-from patchpr.models import BreakingChange, CodeTarget, MigrationResult, PatchEdit
+from patchpr.models import (
+    BreakingChange,
+    CheckResult,
+    CodeTarget,
+    MigrationOutcome,
+    MigrationResult,
+    PatchEdit,
+)
 from patchpr.patcher import apply_edits_safely, generate_patches, resolve_contained_path
 from patchpr.sandbox.executor import (
     BLOCKED_ENV_VARS,
@@ -29,8 +38,22 @@ def _copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
     copy_repo_to_sandbox(src, dst, mode=mode)
 
 
-def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> str:
-    """Auto-detects the appropriate test/typecheck command for the sandbox repository."""
+def _has_python_test_files(root: Path) -> bool:
+    """Returns True if root contains Python test files outside ignored directories."""
+    ignored = {
+        ".git", "venv", ".venv", "__pycache__", "node_modules",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
+    }
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in ignored and not d.startswith(".git")]
+        for fname in filenames:
+            if fname.endswith(".py") and (fname.startswith("test_") or fname.endswith("_test.py")):
+                return True
+    return False
+
+
+def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> Optional[str]:
+    """Auto-detects the appropriate test/typecheck command, or None if no harness is found."""
     mode = resolve_sandbox_mode(sandbox_mode)
 
     # 1. TypeScript / Node project indicators
@@ -76,15 +99,14 @@ def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> str:
     if (
         (sandbox_path / "pytest.ini").exists()
         or (sandbox_path / "pyproject.toml").exists()
+        or (sandbox_path / "tox.ini").exists()
         or (sandbox_path / "tests").is_dir()
+        or (sandbox_path / "test").is_dir()
+        or _has_python_test_files(sandbox_path)
     ):
         return f"{py_bin} -m pytest"
 
-    # Fallback to pytest if python files are present
-    if list(sandbox_path.glob("**/*.py")):
-        return f"{py_bin} -m pytest"
-
-    return f"{py_bin} -m pytest"
+    return None
 
 
 def _is_subproject_candidate(d: Path) -> bool:
@@ -151,13 +173,15 @@ def detect_verifiers(
                         subdirs[rel] = sub_cand
 
     if subdirs:
-        sorted_keys = sorted(subdirs.keys())
-        return [
-            (k, subdirs[k], detect_test_command(subdirs[k], sandbox_mode=mode))
-            for k in sorted_keys
-        ]
+        verifiers: list[tuple[str, Path, str]] = []
+        for k in sorted(subdirs.keys()):
+            cmd = detect_test_command(subdirs[k], sandbox_mode=mode)
+            if cmd:
+                verifiers.append((k, subdirs[k], cmd))
+        return verifiers
 
-    return [(".", sandbox_path, detect_test_command(sandbox_path, sandbox_mode=mode))]
+    root_cmd = detect_test_command(sandbox_path, sandbox_mode=mode)
+    return [(".", sandbox_path, root_cmd)] if root_cmd else []
 
 
 def _get_target_subproject(file_path: str, verifier_names: list[str]) -> str:
@@ -272,6 +296,17 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
     return found_files
 
 
+def _summarize_check_output(output: str, max_chars: int = 2000) -> Optional[str]:
+    """Trims and bounds check output for CheckResult summaries."""
+    trimmed = (output or "").strip()
+    if not trimmed:
+        return None
+    if len(trimmed) <= max_chars:
+        return trimmed
+    half = (max_chars - 25) // 2
+    return f"{trimmed[:half]}\n...[truncated]...\n{trimmed[-half:]}"
+
+
 def verify_in_sandbox(
     repo_path: Path,
     edits: list[PatchEdit],
@@ -288,11 +323,14 @@ def verify_in_sandbox(
     mode = resolve_sandbox_mode(sandbox_mode)
     executor = create_executor(mode)
     current_edits = list(edits)
+    explicit_cmd = test_cmd.strip() if isinstance(test_cmd, str) and test_cmd.strip() else None
 
     attempt = 0
     last_output = ""
     last_passed = False
     last_applied: list[PatchEdit] = []
+    last_checks: list[CheckResult] = []
+    last_outcome = MigrationOutcome.VERIFICATION_FAILED
     diff_str = ""
 
     while attempt <= max_retries:
@@ -311,30 +349,68 @@ def verify_in_sandbox(
                     active_targets = locate_affected_targets(resolved_repo, changes)
 
                 verifiers = (
-                    [(".", sandbox_path, test_cmd)]
-                    if test_cmd
+                    [(".", sandbox_path, explicit_cmd)]
+                    if explicit_cmd
                     else detect_verifiers(sandbox_path, targets=active_targets, sandbox_mode=mode)
                 )
                 verifier_names = [v[0] for v in verifiers]
 
                 verifier_results: dict[str, dict[str, Any]] = {}
+                attempt_checks: list[CheckResult] = []
                 all_passed = True
                 any_timed_out = False
                 output_parts: list[str] = []
 
-                for name, cwd, cmd in verifiers:
-                    print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
-                    exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
-                    v_passed = exec_res.returncode == 0 and not exec_res.timed_out
-                    v_output = exec_res.output
-                    if exec_res.timed_out:
-                        any_timed_out = True
-                    status = "PASSED" if v_passed else "FAILED"
-                    print(f"   {'✅' if v_passed else '❌'} Sandbox verification [{name}] {status}.", flush=True)
-                    verifier_results[name] = {"passed": v_passed, "output": v_output}
-                    if not v_passed:
-                        all_passed = False
-                    output_parts.append(f"[{name}] {status}:\n{v_output}")
+                if not verifiers:
+                    no_harness_msg = (
+                        "No test or typecheck harness was detected in the repository; "
+                        "manual review required."
+                    )
+                    attempt_checks.append(
+                        CheckResult(
+                            name="auto-detect",
+                            status="skipped",
+                            command=None,
+                            duration_seconds=0.0,
+                            output_summary=no_harness_msg,
+                        )
+                    )
+                    all_passed = False
+                    output_parts.append(f"[auto-detect] SKIPPED:\n{no_harness_msg}")
+                    print(f"   ⚠️  {no_harness_msg}", flush=True)
+                else:
+                    for name, cwd, cmd in verifiers:
+                        print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
+                        t0 = time.perf_counter()
+                        exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
+                        duration = round(time.perf_counter() - t0, 4)
+                        v_passed = exec_res.returncode == 0 and not exec_res.timed_out
+                        v_output = exec_res.output
+                        if exec_res.timed_out:
+                            any_timed_out = True
+                            check_status: Literal["passed", "failed", "timed_out", "skipped"] = "timed_out"
+                        elif v_passed:
+                            check_status = "passed"
+                        else:
+                            check_status = "failed"
+                        attempt_checks.append(
+                            CheckResult(
+                                name=name,
+                                status=check_status,
+                                command=cmd,
+                                duration_seconds=duration,
+                                output_summary=_summarize_check_output(v_output),
+                            )
+                        )
+                        status_label = "PASSED" if v_passed else "FAILED"
+                        print(
+                            f"   {'✅' if v_passed else '❌'} Sandbox verification [{name}] {status_label}.",
+                            flush=True,
+                        )
+                        verifier_results[name] = {"passed": v_passed, "output": v_output}
+                        if not v_passed:
+                            all_passed = False
+                        output_parts.append(f"[{name}] {status_label}:\n{v_output}")
 
                 if edit_errors:
                     all_passed = False
@@ -346,11 +422,27 @@ def verify_in_sandbox(
                                 if name == "." or f" in {name}/" in err or f" for {name}/" in err or f" {name}/" in err:
                                     verifier_results[name]["passed"] = False
 
-                last_passed = all_passed and (len(edit_errors) == 0)
+                has_real_check = any(c.status != "skipped" for c in attempt_checks)
+                last_checks = attempt_checks
+                last_passed = (
+                    has_real_check
+                    and all(c.status == "passed" for c in attempt_checks)
+                    and all_passed
+                    and (len(edit_errors) == 0)
+                )
+                if not has_real_check:
+                    last_outcome = MigrationOutcome.NEEDS_REVIEW
+                elif last_passed:
+                    last_outcome = MigrationOutcome.VERIFIED
+                else:
+                    last_outcome = MigrationOutcome.VERIFICATION_FAILED
+
                 last_output = "\n\n".join(output_parts)
                 diff_str = _compute_unified_diff(resolved_repo, sandbox_path, applied)
 
                 if last_passed or any_timed_out:
+                    break
+                if not has_real_check and not edit_errors:
                     break
 
                 # If verification failed and retries remain, attempt self-correction
@@ -447,13 +539,40 @@ def verify_in_sandbox(
                 break
         except subprocess.TimeoutExpired as e:
             last_passed = False
+            last_outcome = MigrationOutcome.VERIFICATION_FAILED
             last_output = f"Test execution timed out after {e.timeout}s: {e}"
+            if not last_checks:
+                last_checks = [
+                    CheckResult(
+                        name="sandbox",
+                        status="timed_out",
+                        command=explicit_cmd,
+                        duration_seconds=float(e.timeout) if e.timeout else None,
+                        output_summary=_summarize_check_output(last_output),
+                    )
+                ]
             print(f"   ❌ Verification timed out after {e.timeout}s.", flush=True)
             break
 
+    # Strict verification rule: never mark VERIFIED / verification_passed=True without real checks
+    if not last_checks or all(c.status == "skipped" for c in last_checks):
+        last_passed = False
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+
     # If verification succeeded and user requested --apply, write to real repo
     if last_passed and apply_to_repo:
-        apply_edits_safely(resolved_repo, last_applied)
+        apply_errors: list[str] = []
+        try:
+            real_applied = apply_edits_safely(resolved_repo, last_applied, errors=apply_errors)
+        except Exception as exc:
+            apply_errors.append(str(exc))
+            real_applied = []
+        if apply_errors or len(real_applied) != len(last_applied):
+            last_outcome = MigrationOutcome.APPLY_FAILED
+            apply_err_summary = "Apply to repository failed:\n" + "\n".join(
+                f"- {e}" for e in apply_errors
+            )
+            last_output = f"{last_output}\n\n{apply_err_summary}".strip()
 
     targets_count = len(targets) if targets is not None else (
         len(locate_affected_targets(resolved_repo, changes)) if changes else 0
@@ -466,4 +585,6 @@ def verify_in_sandbox(
         verification_passed=last_passed,
         verification_output=last_output,
         unified_diff=diff_str,
+        outcome=last_outcome,
+        checks=last_checks,
     )

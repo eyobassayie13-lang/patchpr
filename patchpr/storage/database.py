@@ -137,8 +137,14 @@ class Database:
                 self._conn = conn
                 return conn
 
-            import psycopg2
-            from psycopg2.extras import RealDictCursor
+            try:
+                import psycopg2
+                from psycopg2.extras import RealDictCursor
+            except ImportError as exc:
+                raise ImportError(
+                    "psycopg2-binary is required for PostgreSQL persistence. "
+                    "Install with: pip install 'patchpr[postgres]'"
+                ) from exc
 
             self._pg_dict_cursor_factory = RealDictCursor
             conn = psycopg2.connect(self.database_url)

@@ -1,5 +1,7 @@
 """PatchPR: Deterministic OpenAPI 3.x Breaking Change Differ and Self-Maintaining API Engine."""
 
+__version__ = "0.6.0"
+
 from patchpr.differ import compute_spec_sha256, diff_openapi_specs, load_spec, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
 from patchpr.models import (
@@ -16,6 +18,7 @@ from patchpr.patcher import apply_edits_safely, filter_changes, generate_patches
 from patchpr.verifier import verify_in_sandbox
 
 __all__ = [
+    "__version__",
     "BreakingChange",
     "ChangeType",
     "CheckResult",

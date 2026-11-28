@@ -26,7 +26,12 @@ jobs:
       - name: Install PatchPR and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest
+          pip install -e ".[all,dev]"
+
+      - name: Verify console script entrypoints
+        run: |
+          patchpr --help
+          patchpr-worker --help
 
       - name: Install TypeScript demo fixture dependencies
         working-directory: examples/ts_demo/client_repo

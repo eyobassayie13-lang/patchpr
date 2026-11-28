@@ -13,9 +13,21 @@ from urllib.parse import ParseResult, unquote, urljoin, urlparse
 
 from dotenv import find_dotenv, load_dotenv
 import httpx
-import jwt
 
 from patchpr.models import is_disallowed_ip, validate_https_url_syntax
+
+
+def _import_jwt():
+    """Lazily imports PyJWT/cryptography or raises an actionable install message."""
+    try:
+        import cryptography  # noqa: F401
+        import jwt
+    except ImportError as exc:
+        raise ImportError(
+            "PyJWT and cryptography are required for GitHub App authentication. "
+            "Install with: pip install 'patchpr[github]'"
+        ) from exc
+    return jwt
 
 MAX_SPEC_BYTES = 15 * 1024 * 1024
 MAX_SPEC_REDIRECTS = 3
@@ -183,6 +195,7 @@ class GitHubAppAuth:
 
     def create_jwt(self, expiration_seconds: int = 600) -> str:
         """Generates an RS256 JWT for GitHub App authentication."""
+        jwt = _import_jwt()
         now = int(time.time())
         payload = {
             "iat": now - 60,

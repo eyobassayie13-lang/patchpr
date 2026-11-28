@@ -5,8 +5,17 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
 from dotenv import find_dotenv, load_dotenv
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+
+try:
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+except ImportError as exc:
+    raise ImportError(
+        "FastAPI is required for the PatchPR API server. "
+        "Install with: pip install 'patchpr[server]'"
+    ) from exc
+
+from patchpr import __version__
 
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.webhooks import router as webhooks_router
@@ -156,7 +165,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="PatchPR Webhook Gateway",
-        version="0.2.0",
+        version=__version__,
         lifespan=lifespan,
     )
     fastapi_app.state.db = db

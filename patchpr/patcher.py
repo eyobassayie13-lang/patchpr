@@ -9,11 +9,22 @@ import re
 import time
 from typing import Any, Optional
 
-from google import genai
-from google.genai import types
 import httpx
 
 from patchpr.models import BreakingChange, CodeTarget, PatchBatch, PatchEdit
+
+
+def _import_gemini():
+    """Lazily imports google-genai SDK or raises an actionable install message."""
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as exc:
+        raise ImportError(
+            "google-genai is required for Gemini patching. "
+            "Install with: pip install 'patchpr[gemini]'"
+        ) from exc
+    return genai, types
 
 DEFAULT_MODEL = "gemini-3.8-flash"
 FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
@@ -157,6 +168,7 @@ def _invoke_gemini(
             try:
                 # 1. GenAI Client instance or mock object with .models.generate_content
                 if hasattr(client, "models") and hasattr(client.models, "generate_content"):
+                    _, types = _import_gemini()
                     kwargs: dict[str, Any] = {
                         "response_mime_type": "application/json",
                         "response_schema": PatchBatch,
@@ -445,6 +457,7 @@ def _invoke_groq(
                         flush=True,
                     )
                     gemini_key = os.environ["GEMINI_API_KEY"]
+                    genai, types = _import_gemini()
                     http_retry_opts = (
                         types.HttpRetryOptions(attempts=1)
                         if hasattr(types, "HttpRetryOptions")
@@ -624,6 +637,7 @@ def generate_patches(
     if client is None and not use_groq:
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY environment variable is not set.")
+        genai, types = _import_gemini()
         http_retry_opts = (
             types.HttpRetryOptions(attempts=1)
             if hasattr(types, "HttpRetryOptions")

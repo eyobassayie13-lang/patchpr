@@ -2,11 +2,26 @@ name: CI
 
 on:
   push:
+    branches: [main, master]
   pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_live_external:
+        description: "Run controlled live external dry-run against PATCHPR_LIVE_TEST_REPO"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  standard-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -32,16 +47,192 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
 
+      - name: Install TypeScript demo fixture dependencies
+        run: npm --prefix examples/ts_demo/client_repo install --ignore-scripts
+
+      - name: Verify dependency consistency and bytecode compilation
+        run: |
+          python -m pip check
+          python -m compileall -q patchpr tests
+
       - name: Verify console script entrypoints
         run: |
           patchpr --help
           patchpr-worker --help
 
-      - name: Install TypeScript demo fixture dependencies
-        run: npm --prefix examples/ts_demo/client_repo install --ignore-scripts
-
-      - name: Verify dependency consistency
-        run: python -m pip check
-
-      - name: Run offline unit, security, adversarial, and benchmark tests
+      - name: Run offline unit, security, adversarial, packaging, and benchmark tests
         run: pytest -v
+
+  docker-integration:
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install PatchPR and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+
+      - name: Build pinned Docker sandbox image
+        run: docker build -f docker/Dockerfile.sandbox -t patchpr-sandbox:latest .
+
+      - name: Run live Docker security and runtime tests
+        run: pytest -v -o addopts="" -m docker_live
+
+      - name: Verify zero leaked sandbox containers
+        if: always()
+        run: |
+          leaked="$(docker ps -a --filter "name=patchpr-sbx-" --format "{{.ID}}")"
+          if [ -n "$leaked" ]; then
+            echo "ERROR: Leaked sandbox container(s) detected:"
+            docker ps -a --filter "name=patchpr-sbx-"
+            exit 1
+          fi
+          echo "Verified zero leaked patchpr-sbx-* containers."
+
+  postgres-integration:
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: patchpr_ci_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d patchpr_ci_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PATCHPR_TEST_DATABASE_URL: postgresql://postgres:testpass@127.0.0.1:5432/patchpr_ci_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install PatchPR and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+
+      - name: Run live PostgreSQL integration tests
+        run: pytest -v -o addopts="" -m postgres_live
+
+  live-external:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_live_external == true) ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check required live external secrets
+        id: check_secrets
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_INSTALLATION_ID: ${{ secrets.GITHUB_APP_INSTALLATION_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+          PATCHPR_LIVE_TEST_REPO: ${{ secrets.PATCHPR_LIVE_TEST_REPO }}
+          PATCHPR_LIVE_OLD_SPEC: ${{ secrets.PATCHPR_LIVE_OLD_SPEC }}
+          PATCHPR_LIVE_NEW_SPEC: ${{ secrets.PATCHPR_LIVE_NEW_SPEC }}
+        run: |
+          missing=""
+          for var in GROQ_API_KEY GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY PATCHPR_LIVE_TEST_REPO PATCHPR_LIVE_OLD_SPEC PATCHPR_LIVE_NEW_SPEC; do
+            if [ -z "${!var:-}" ]; then
+              missing="${missing} ${var}"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice::Skipping live-external run: missing GitHub Actions secret(s):${missing}"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "All required live-external secrets are configured."
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install PatchPR and dependencies
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+
+      - name: Build pinned Docker sandbox image
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: docker build -f docker/Dockerfile.sandbox -t patchpr-sandbox:latest .
+
+      - name: Write GitHub App private key to 0600 temp file
+        id: write_key
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+        run: |
+          umask 077
+          key_file="$(mktemp "${RUNNER_TEMP:-/tmp}/patchpr-github-app-XXXXXX.pem")"
+          chmod 600 "$key_file"
+          printf '%s\n' "$GITHUB_APP_PRIVATE_KEY" > "$key_file"
+          echo "key_file=$key_file" >> "$GITHUB_OUTPUT"
+
+      - name: Run controlled dry-run github-pr migration
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_INSTALLATION_ID: ${{ secrets.GITHUB_APP_INSTALLATION_ID }}
+          GITHUB_APP_PRIVATE_KEY_PATH: ${{ steps.write_key.outputs.key_file }}
+          PATCHPR_LIVE_TEST_REPO: ${{ secrets.PATCHPR_LIVE_TEST_REPO }}
+          PATCHPR_LIVE_OLD_SPEC: ${{ secrets.PATCHPR_LIVE_OLD_SPEC }}
+          PATCHPR_LIVE_NEW_SPEC: ${{ secrets.PATCHPR_LIVE_NEW_SPEC }}
+        run: |
+          patchpr github-pr \
+            --old "$PATCHPR_LIVE_OLD_SPEC" \
+            --new "$PATCHPR_LIVE_NEW_SPEC" \
+            --repo "$PATCHPR_LIVE_TEST_REPO" \
+            --dry-run \
+            --sandbox docker
+
+      - name: Remove temporary GitHub App private key file
+        if: always() && steps.write_key.outputs.key_file != ''
+        env:
+          KEY_FILE: ${{ steps.write_key.outputs.key_file }}
+        run: rm -f "$KEY_FILE"

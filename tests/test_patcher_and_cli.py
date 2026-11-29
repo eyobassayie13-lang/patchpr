@@ -813,8 +813,10 @@ def test_verify_in_sandbox_retry_loop_self_correction(tmp_path: Path):
     assert "base_fee" in (repo_dir / "client.py").read_text(encoding="utf-8")
 
 
-def test_detect_test_command(tmp_path: Path):
+def test_detect_test_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Test auto-detection of test commands for Python and TypeScript/Node."""
+    import json
+
     # 1. Python repo with tests/
     py_repo = tmp_path / "py_repo"
     py_repo.mkdir()
@@ -827,12 +829,37 @@ def test_detect_test_command(tmp_path: Path):
     (py_proj / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
     assert "pytest" in detect_test_command(py_proj)
 
-    # 3. TypeScript repo with tsconfig.json
+    # 3. TypeScript repo without node_modules and without global tsc:
+    # even when npx is on PATH, detect_test_command must NEVER emit bare `npx tsc`
     ts_repo = tmp_path / "ts_repo"
     ts_repo.mkdir()
     (ts_repo / "tsconfig.json").write_text("{}", encoding="utf-8")
-    cmd = detect_test_command(ts_repo)
-    assert "tsc" in cmd or "pytest" in cmd
+    monkeypatch.setattr(
+        "patchpr.verifier.shutil.which",
+        lambda name: "/usr/bin/npx" if name == "npx" else None,
+    )
+    assert detect_test_command(ts_repo) is None
+
+    # Even if tests/ exists alongside tsconfig.json without tsc/npm test, never fall through to pytest
+    (ts_repo / "tests").mkdir()
+    assert detect_test_command(ts_repo) is None
+
+    # With a real package.json test script and no tsc, runs npm test cleanly without npx tsc
+    (ts_repo / "package.json").write_text(
+        json.dumps({"name": "ts-app", "scripts": {"test": "node --experimental-strip-types --test"}}),
+        encoding="utf-8",
+    )
+    assert detect_test_command(ts_repo) == "npm test"
+
+    # With global tsc on PATH (no node_modules), chains global tsc with npm test
+    monkeypatch.setattr(
+        "patchpr.verifier.shutil.which",
+        lambda name: "/usr/bin/tsc" if name == "tsc" else None,
+    )
+    assert detect_test_command(ts_repo) == "tsc --noEmit && npm test"
+
+    (ts_repo / "package.json").unlink()
+    assert detect_test_command(ts_repo) == "tsc --noEmit"
 
 
 def test_cli_run_pipeline_end_to_end(tmp_path: Path):
@@ -1402,6 +1429,76 @@ def test_typescript_sandbox_symlink_and_command_detection(tmp_path: Path):
     )
     cmd_placeholder = detect_test_command(sandbox)
     assert cmd_placeholder == "./node_modules/.bin/tsc --noEmit"
+
+
+def test_typescript_without_tsc_never_emits_npx_and_handles_npm_test_or_needs_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Ensure TS repos without node_modules or global tsc never invoke bare `npx tsc`."""
+    import json
+
+    monkeypatch.setattr(
+        "patchpr.verifier.shutil.which",
+        lambda name: "/usr/bin/npx" if name == "npx" else None,
+    )
+
+    # 1. tsconfig.json + placeholder package.json, no node_modules, no global tsc -> skipped + NEEDS_REVIEW
+    ts_only = tmp_path / "ts_only"
+    ts_only.mkdir()
+    (ts_only / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (ts_only / "package.json").write_text(
+        json.dumps({"name": "ts-only", "scripts": {"test": 'echo "Error: no test specified" && exit 1'}}),
+        encoding="utf-8",
+    )
+    assert detect_test_command(ts_only) is None
+
+    res_skip = verify_in_sandbox(repo_path=ts_only, edits=[], max_retries=0, sandbox_mode="local")
+    assert res_skip.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert res_skip.verification_passed is False
+    assert len(res_skip.checks) == 1
+    assert res_skip.checks[0].status == "skipped"
+    assert res_skip.checks[0].command is None
+    assert "npx tsc" not in res_skip.verification_output
+    summary_lower = (res_skip.checks[0].output_summary or "").lower()
+    assert "typescript" in summary_lower and "tsc" in summary_lower and "not installed" in summary_lower
+
+    # 2. tsconfig.json + real test script, no node_modules, no global tsc -> runs `npm test` cleanly
+    ts_with_test = tmp_path / "ts_with_test"
+    ts_with_test.mkdir()
+    (ts_with_test / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (ts_with_test / "package.json").write_text(
+        json.dumps({"name": "ts-with-test", "scripts": {"test": 'node -e "process.exit(0)"'}}),
+        encoding="utf-8",
+    )
+    assert detect_test_command(ts_with_test) == "npm test"
+
+    res_npm = verify_in_sandbox(repo_path=ts_with_test, edits=[], max_retries=0, sandbox_mode="local")
+    assert res_npm.outcome == MigrationOutcome.VERIFIED
+    assert res_npm.verification_passed is True
+    assert len(res_npm.checks) == 1
+    assert res_npm.checks[0].status == "passed"
+    assert res_npm.checks[0].command == "npm test"
+    assert "npx tsc" not in res_npm.verification_output
+
+    # 3. Monorepo: passing backend/ + unverified frontend/ (missing tsc & no test script) -> NEEDS_REVIEW
+    mono = tmp_path / "mono_missing_tsc"
+    mono.mkdir()
+    backend = mono / "backend"
+    backend.mkdir()
+    (backend / "pyproject.toml").write_text("[project]\nname='b'\n", encoding="utf-8")
+    (backend / "test_ok.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    frontend = mono / "frontend"
+    frontend.mkdir()
+    (frontend / "tsconfig.json").write_text("{}", encoding="utf-8")
+
+    res_mono = verify_in_sandbox(repo_path=mono, edits=[], max_retries=0, sandbox_mode="local")
+    assert res_mono.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert res_mono.verification_passed is False
+    checks_by_name = {c.name: c for c in res_mono.checks}
+    assert checks_by_name["backend"].status == "passed"
+    assert checks_by_name["frontend"].status == "skipped"
+    assert checks_by_name["frontend"].command is None
+    assert "tsc" in (checks_by_name["frontend"].output_summary or "").lower()
 
 
 def test_dependency_ordering_three_tiers_and_unified_diff_injection(monkeypatch):

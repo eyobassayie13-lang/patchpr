@@ -52,6 +52,24 @@ def _has_python_test_files(root: Path) -> bool:
     return False
 
 
+_MISSING_TSC_MSG = (
+    "TypeScript (tsc) is not installed (no ./node_modules/.bin/tsc or global tsc) "
+    "and no package.json test script was found; manual review required."
+)
+
+
+def _has_real_npm_test(package_json: Path) -> bool:
+    """Returns True if package.json defines a non-placeholder scripts.test command."""
+    if not package_json.exists():
+        return False
+    try:
+        data = json.loads(package_json.read_text(encoding="utf-8"))
+        test_script = str(data.get("scripts", {}).get("test", "")).strip()
+        return bool(test_script and "no test specified" not in test_script.lower())
+    except Exception:
+        return False
+
+
 def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> Optional[str]:
     """Auto-detects the appropriate test/typecheck command, or None if no harness is found."""
     mode = resolve_sandbox_mode(sandbox_mode)
@@ -62,36 +80,25 @@ def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> Opti
     has_package_json = package_json.exists()
 
     if has_tsconfig or has_package_json:
-        has_real_test = False
-        if has_package_json:
-            try:
-                data = json.loads(package_json.read_text(encoding="utf-8"))
-                test_script = str(data.get("scripts", {}).get("test", "")).strip()
-                if test_script and "no test specified" not in test_script.lower():
-                    has_real_test = True
-            except Exception:
-                pass
+        has_real_test = _has_real_npm_test(package_json)
 
-        if mode == "docker":
-            tsc_cmd = "tsc --noEmit"
-        else:
-            # Determine tsc invocation: prefer local ./node_modules/.bin/tsc
+        tsc_cmd: Optional[str] = None
+        if has_tsconfig:
             local_tsc = sandbox_path / "node_modules" / ".bin" / "tsc"
             if local_tsc.exists():
                 tsc_cmd = "./node_modules/.bin/tsc --noEmit"
-            elif shutil.which("tsc"):
+            elif mode == "docker" or shutil.which("tsc"):
                 tsc_cmd = "tsc --noEmit"
-            elif shutil.which("npx"):
-                tsc_cmd = "npx tsc --noEmit"
-            else:
-                tsc_cmd = "./node_modules/.bin/tsc --noEmit"
 
-        if has_tsconfig and has_real_test:
+        if tsc_cmd and has_real_test:
             return f"{tsc_cmd} && npm test"
-        if has_tsconfig:
+        if tsc_cmd:
             return tsc_cmd
         if has_real_test:
             return "npm test"
+        if has_tsconfig:
+            # Never emit bare `npx tsc --noEmit` or fall through to Python tests on TS repos
+            return None
 
     py_bin = "python" if mode == "docker" else sys.executable
 
@@ -137,16 +144,11 @@ def _is_subproject_candidate(d: Path) -> bool:
     return has_node or has_py or has_test_files
 
 
-def detect_verifiers(
+def _discover_subproject_dirs(
     sandbox_path: Path,
     targets: Optional[list[CodeTarget]] = None,
-    sandbox_mode: str = "local",
-) -> list[tuple[str, Path, str]]:
-    """Detects verification commands for root or sub-projects in a repository.
-
-    Returns a list of tuples: (subproject_name, working_dir, command).
-    """
-    mode = resolve_sandbox_mode(sandbox_mode)
+) -> dict[str, Path]:
+    """Discovers independent sub-project directories under sandbox_path."""
     subdirs: dict[str, Path] = {}
 
     # 1. Inspect direct child directories of the sandbox root
@@ -171,6 +173,21 @@ def detect_verifiers(
                     if _is_subproject_candidate(sub_cand):
                         rel = f"{parts[0]}/{parts[1]}"
                         subdirs[rel] = sub_cand
+
+    return subdirs
+
+
+def detect_verifiers(
+    sandbox_path: Path,
+    targets: Optional[list[CodeTarget]] = None,
+    sandbox_mode: str = "local",
+) -> list[tuple[str, Path, str]]:
+    """Detects verification commands for root or sub-projects in a repository.
+
+    Returns a list of tuples: (subproject_name, working_dir, command).
+    """
+    mode = resolve_sandbox_mode(sandbox_mode)
+    subdirs = _discover_subproject_dirs(sandbox_path, targets=targets)
 
     if subdirs:
         verifiers: list[tuple[str, Path, str]] = []
@@ -361,7 +378,73 @@ def verify_in_sandbox(
                 any_timed_out = False
                 output_parts: list[str] = []
 
-                if not verifiers:
+                subdirs = (
+                    {}
+                    if explicit_cmd
+                    else _discover_subproject_dirs(sandbox_path, targets=active_targets)
+                )
+
+                for name, cwd, cmd in verifiers:
+                    print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
+                    t0 = time.perf_counter()
+                    exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
+                    duration = round(time.perf_counter() - t0, 4)
+                    v_passed = exec_res.returncode == 0 and not exec_res.timed_out
+                    v_output = exec_res.output
+                    if exec_res.timed_out:
+                        any_timed_out = True
+                        check_status: Literal["passed", "failed", "timed_out", "skipped"] = "timed_out"
+                    elif v_passed:
+                        check_status = "passed"
+                    else:
+                        check_status = "failed"
+                    attempt_checks.append(
+                        CheckResult(
+                            name=name,
+                            status=check_status,
+                            command=cmd,
+                            duration_seconds=duration,
+                            output_summary=_summarize_check_output(v_output),
+                        )
+                    )
+                    status_label = "PASSED" if v_passed else "FAILED"
+                    print(
+                        f"   {'✅' if v_passed else '❌'} Sandbox verification [{name}] {status_label}.",
+                        flush=True,
+                    )
+                    verifier_results[name] = {"passed": v_passed, "output": v_output}
+                    if not v_passed:
+                        all_passed = False
+                    output_parts.append(f"[{name}] {status_label}:\n{v_output}")
+
+                # Record skipped checks for TS projects/subprojects lacking tsc & npm test
+                missing_ts_names = (
+                    [
+                        k for k in sorted(subdirs)
+                        if k not in verifier_results and (subdirs[k] / "tsconfig.json").exists()
+                    ]
+                    if subdirs
+                    else (
+                        ["auto-detect"]
+                        if not verifiers and not explicit_cmd and (sandbox_path / "tsconfig.json").exists()
+                        else []
+                    )
+                )
+                for name in missing_ts_names:
+                    attempt_checks.append(
+                        CheckResult(
+                            name=name,
+                            status="skipped",
+                            command=None,
+                            duration_seconds=0.0,
+                            output_summary=_MISSING_TSC_MSG,
+                        )
+                    )
+                    all_passed = False
+                    output_parts.append(f"[{name}] SKIPPED:\n{_MISSING_TSC_MSG}")
+                    print(f"   ⚠️  [{name}] {_MISSING_TSC_MSG}", flush=True)
+
+                if not attempt_checks:
                     no_harness_msg = (
                         "No test or typecheck harness was detected in the repository; "
                         "manual review required."
@@ -378,39 +461,6 @@ def verify_in_sandbox(
                     all_passed = False
                     output_parts.append(f"[auto-detect] SKIPPED:\n{no_harness_msg}")
                     print(f"   ⚠️  {no_harness_msg}", flush=True)
-                else:
-                    for name, cwd, cmd in verifiers:
-                        print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
-                        t0 = time.perf_counter()
-                        exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
-                        duration = round(time.perf_counter() - t0, 4)
-                        v_passed = exec_res.returncode == 0 and not exec_res.timed_out
-                        v_output = exec_res.output
-                        if exec_res.timed_out:
-                            any_timed_out = True
-                            check_status: Literal["passed", "failed", "timed_out", "skipped"] = "timed_out"
-                        elif v_passed:
-                            check_status = "passed"
-                        else:
-                            check_status = "failed"
-                        attempt_checks.append(
-                            CheckResult(
-                                name=name,
-                                status=check_status,
-                                command=cmd,
-                                duration_seconds=duration,
-                                output_summary=_summarize_check_output(v_output),
-                            )
-                        )
-                        status_label = "PASSED" if v_passed else "FAILED"
-                        print(
-                            f"   {'✅' if v_passed else '❌'} Sandbox verification [{name}] {status_label}.",
-                            flush=True,
-                        )
-                        verifier_results[name] = {"passed": v_passed, "output": v_output}
-                        if not v_passed:
-                            all_passed = False
-                        output_parts.append(f"[{name}] {status_label}:\n{v_output}")
 
                 if edit_errors:
                     all_passed = False
@@ -423,14 +473,19 @@ def verify_in_sandbox(
                                     verifier_results[name]["passed"] = False
 
                 has_real_check = any(c.status != "skipped" for c in attempt_checks)
+                has_skipped_check = any(c.status == "skipped" for c in attempt_checks)
+                has_failed_check = any(c.status in ("failed", "timed_out") for c in attempt_checks)
                 last_checks = attempt_checks
                 last_passed = (
                     has_real_check
+                    and not has_skipped_check
                     and all(c.status == "passed" for c in attempt_checks)
                     and all_passed
                     and (len(edit_errors) == 0)
                 )
-                if not has_real_check:
+                if not has_real_check or (
+                    has_skipped_check and not has_failed_check and not any_timed_out and len(edit_errors) == 0
+                ):
                     last_outcome = MigrationOutcome.NEEDS_REVIEW
                 elif last_passed:
                     last_outcome = MigrationOutcome.VERIFIED
@@ -442,7 +497,7 @@ def verify_in_sandbox(
 
                 if last_passed or any_timed_out:
                     break
-                if not has_real_check and not edit_errors:
+                if (not has_real_check or not has_failed_check) and not edit_errors:
                     break
 
                 # If verification failed and retries remain, attempt self-correction
@@ -558,6 +613,10 @@ def verify_in_sandbox(
     if not last_checks or all(c.status == "skipped" for c in last_checks):
         last_passed = False
         last_outcome = MigrationOutcome.NEEDS_REVIEW
+    elif any(c.status == "skipped" for c in last_checks):
+        last_passed = False
+        if not any(c.status in ("failed", "timed_out") for c in last_checks):
+            last_outcome = MigrationOutcome.NEEDS_REVIEW
 
     # If verification succeeded and user requested --apply, write to real repo
     if last_passed and apply_to_repo:

@@ -104,7 +104,7 @@ def test_lease_renewal_heartbeat_and_stale_worker_aborts_before_push(tmp_path: P
     try:
         # 1. renew_job_lease extends expiry for active worker, returns False after reclaim
         job, _ = queue.enqueue_job("acme/hb", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
-        t0 = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime.now(timezone.utc)
         claimed = queue.claim_next_job("worker-1", lease_seconds=30, now=t0)
         assert claimed is not None
         assert claimed.lease_expires_at == t0 + timedelta(seconds=30)

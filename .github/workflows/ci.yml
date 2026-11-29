@@ -7,15 +7,19 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       - name: Set up Node.js 22
@@ -34,8 +38,7 @@ jobs:
           patchpr-worker --help
 
       - name: Install TypeScript demo fixture dependencies
-        working-directory: examples/ts_demo/client_repo
-        run: npm ci
+        run: npm --prefix examples/ts_demo/client_repo install --ignore-scripts
 
       - name: Verify dependency consistency
         run: python -m pip check

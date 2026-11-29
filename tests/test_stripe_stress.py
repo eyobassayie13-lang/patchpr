@@ -739,9 +739,10 @@ def test_stripe_typescript_client_stress(tmp_path: Path):
     assert res.verification_passed is True
     assert len(res.edits_applied) == 3
 
-    # Direct tsc typecheck and npm test on applied repo
-    tsc_proc = subprocess.run("./node_modules/.bin/tsc --noEmit", shell=True, cwd=ts_repo, capture_output=True, text=True)
-    assert tsc_proc.returncode == 0, f"TypeScript compiler failed on applied repo: {tsc_proc.stderr}"
+    # Direct tsc typecheck (when node_modules is installed) and npm test on applied repo
+    if (ts_repo / "node_modules/.bin/tsc").exists():
+        tsc_proc = subprocess.run("./node_modules/.bin/tsc --noEmit", shell=True, cwd=ts_repo, capture_output=True, text=True)
+        assert tsc_proc.returncode == 0, f"TypeScript compiler failed on applied repo: {tsc_proc.stderr}"
 
     test_proc = subprocess.run("npm test", shell=True, cwd=ts_repo, capture_output=True, text=True)
     assert test_proc.returncode == 0, f"TypeScript test failed on applied repo: {test_proc.stderr}"

@@ -7,7 +7,7 @@ import uuid
 
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
 from patchpr.integrations.github.clone import _build_git_env, git_askpass_env
-from patchpr.models import LeaseLostError, PatchEdit, validate_repo_slug
+from patchpr.models import LeaseLostError, PatchEdit, StaleBaseCommitError, validate_repo_slug
 from patchpr.patcher import apply_edits_safely, resolve_contained_path
 
 _CONTROLLED_DEP_DIRS = frozenset({"node_modules", ".patchpr_pydeps"})
@@ -42,6 +42,64 @@ def _git_status_entries(workspace_path: Path, git_env: dict[str, str]) -> dict[s
     return entries
 
 
+def verify_remote_base_commit(
+    workspace_path: Path,
+    base_branch: str,
+    expected_base_sha: str,
+    token: Optional[str] = None,
+    remote_name: str = "origin",
+    remote_env: Optional[dict[str, str]] = None,
+) -> None:
+    """Verifies remote base branch HEAD still matches expected_base_sha before push or PR creation."""
+    if not base_branch or base_branch == "HEAD":
+        return
+    if base_branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in base_branch):
+        raise ValueError(f"Invalid base_branch: '{base_branch}'")
+
+    base_ref = f"refs/heads/{base_branch}"
+    ls_cmd = ["git", "-C", str(workspace_path), "ls-remote", "--heads", "--", remote_name, base_ref]
+    git_env = _build_git_env()
+
+    def _run_ls(env: dict[str, str], secrets_list: list[Optional[str]]) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            ls_cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            err_msg = redact_secret(proc.stderr or proc.stdout, secrets_list)
+            raise RuntimeError(f"git ls-remote failed for base branch '{base_branch}' (exit code {proc.returncode}): {err_msg}")
+        return proc
+
+    if remote_env is not None:
+        ls_proc = _run_ls(remote_env, secrets_for_redaction(token))
+    else:
+        with git_askpass_env(git_env, token) as (scoped_env, secrets_list):
+            ls_proc = _run_ls(scoped_env, secrets_list)
+
+    remote_sha: Optional[str] = None
+    for line in ls_proc.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        sha_part, ref_part = line.split("\t", 1)
+        if ref_part.strip() == base_ref:
+            remote_sha = sha_part.strip()
+            break
+
+    if remote_sha is None:
+        raise StaleBaseCommitError(
+            f"Base branch '{base_branch}' was not found on remote '{remote_name}' "
+            f"(expected SHA {expected_base_sha}); aborting publication."
+        )
+    if remote_sha != expected_base_sha:
+        raise StaleBaseCommitError(
+            f"Base branch '{base_branch}' advanced from {expected_base_sha} to {remote_sha} "
+            "since clone; aborting publication."
+        )
+
+
 def prepare_and_push_migration_branch(
     workspace_path: Path,
     base_commit_sha: str,
@@ -51,6 +109,7 @@ def prepare_and_push_migration_branch(
     branch_name_override: Optional[str] = None,
     remote_name: str = "origin",
     lease_check: Optional[Callable[[], bool]] = None,
+    base_branch: Optional[str] = None,
 ) -> str:
     """Creates a PatchPR migration branch, commits verified edits, and pushes idempotently.
 
@@ -251,6 +310,16 @@ def prepare_and_push_migration_branch(
             if lease_check is not None and not lease_check():
                 raise LeaseLostError("Worker lease lost before git push; aborting.")
 
+            if base_branch:
+                verify_remote_base_commit(
+                    workspace_path=workspace_path,
+                    base_branch=base_branch,
+                    expected_base_sha=base_commit_sha,
+                    token=token,
+                    remote_name=remote_name,
+                    remote_env=remote_env,
+                )
+
             proc = subprocess.run(
                 push_cmd,
                 env=remote_env,
@@ -262,7 +331,7 @@ def prepare_and_push_migration_branch(
                 err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
                 raise RuntimeError(f"git push failed (exit code {proc.returncode}): {err_msg}")
     except Exception as exc:
-        if isinstance(exc, (LeaseLostError, RuntimeError)):
+        if isinstance(exc, (LeaseLostError, StaleBaseCommitError, RuntimeError)):
             raise
         err_msg = redact_secret(str(exc), secrets_to_redact)
         raise RuntimeError(f"git push error: {err_msg}") from exc

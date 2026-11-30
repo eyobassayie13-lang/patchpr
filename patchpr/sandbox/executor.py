@@ -1,21 +1,31 @@
-"""Hardened sandbox command execution (local subprocess & ADR-002 Docker container)."""
+"""Hardened sandbox command execution (streaming bounded Popen & ADR-002 Docker container)."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
-from typing import Optional
+import threading
+import time
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 import uuid
 
 MAX_OUTPUT_BYTES = 64 * 1024
+MAX_TOTAL_OUTPUT_BYTES = 2 * 1024 * 1024
 DEFAULT_DOCKER_IMAGE = "patchpr-sandbox:latest"
+DEFAULT_DOCKER_WORKSPACE_MB = 128
+DEFAULT_DOCKER_MAX_FILES = 10_000
+DEFAULT_DOCKER_NR_INODES = 16_384
 CONTAINER_UID_GID = "10001:10001"
 CONTAINER_WORKSPACE = "/workspace"
+CONTAINER_SRC_MOUNT = "/workspace_src"
+_OUTPUT_LIMIT_NOTICE = "[OUTPUT TRUNCATED / LIMIT EXCEEDED]"
 
 SAFE_ENV_ALLOWLIST = frozenset({
     "PATH",
@@ -96,6 +106,19 @@ def resolve_sandbox_mode(sandbox_mode: Optional[str] = None) -> str:
             f"Unsupported sandbox mode {raw!r}; expected 'local' or 'docker'."
         )
     return normalized
+
+
+def _resolve_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
 
 
 def _build_sandbox_env(
@@ -183,8 +206,8 @@ def _truncate_output(text: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
     return f"{head}{marker}{tail}"
 
 
-def _format_output(raw_output: str) -> str:
-    return _truncate_output(_redact_secrets(raw_output))
+def _format_output(raw_output: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
+    return _truncate_output(_redact_secrets(raw_output), max_bytes=max_bytes)
 
 
 def rewrite_command_for_container(cmd: str) -> str:
@@ -204,12 +227,253 @@ def rewrite_command_for_container(cmd: str) -> str:
     return rewritten
 
 
+def _wrap_container_command(
+    container_cmd: str,
+    *,
+    container_workdir: str,
+    max_files: int,
+) -> str:
+    """Copies read-only /workspace_src into bounded tmpfs /workspace, checks file count, then executes."""
+    quoted_wd = shlex.quote(container_workdir)
+    return (
+        "file_count=$(find /workspace_src \\( -type f -o -type l \\) | wc -l) && "
+        f'if [ "$file_count" -gt {max_files} ]; then '
+        f'echo "Workspace file count quota exceeded: $file_count > {max_files}" >&2; exit 1; '
+        "fi && "
+        "for entry in /workspace_src/* /workspace_src/.[!.]* /workspace_src/..?*; do "
+        '[ -e "$entry" ] || [ -L "$entry" ] || continue; '
+        'cp -a "$entry" /workspace/ || exit 1; '
+        "done && "
+        f"cd {quoted_wd} && "
+        f"{container_cmd}"
+    )
+
+
 def _decode_timeout_stream(stream: Optional[str | bytes]) -> str:
     if stream is None:
         return ""
     if isinstance(stream, bytes):
         return stream.decode("utf-8", errors="replace")
     return stream
+
+
+def _terminate_popen_process(proc: Any) -> None:
+    """Terminates a Popen process (and its POSIX process group when detached) cleanly."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "posix" and isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+class _BoundedStreamBuffer:
+    """Thread-safe ring buffer capping retained memory to max_captured_bytes while tracking total emitted."""
+
+    def __init__(self, max_captured_bytes: int, max_total_bytes: int) -> None:
+        self.max_captured_bytes = max(256, max_captured_bytes)
+        self.max_total_bytes = max(self.max_captured_bytes, max_total_bytes)
+        self._head_budget = self.max_captured_bytes // 2
+        self._tail_budget = self.max_captured_bytes - self._head_budget
+        self._head = bytearray()
+        self._tail = bytearray()
+        self.total_emitted_bytes = 0
+        self.truncated = False
+        self.limit_exceeded = False
+        self._lock = threading.Lock()
+
+    def append(self, chunk: bytes) -> bool:
+        """Appends chunk up to memory cap; returns True if max_total_bytes was just exceeded."""
+        if not chunk:
+            return False
+        with self._lock:
+            self.total_emitted_bytes += len(chunk)
+            if self.total_emitted_bytes > self.max_total_bytes:
+                was_exceeded = self.limit_exceeded
+                self.limit_exceeded = True
+                self.truncated = True
+                return not was_exceed
+
+            remaining_head = self._head_budget - len(self._head)
+            if remaining_head > 0:
+                head_slice = chunk[:remaining_head]
+                self._head.extend(head_slice)
+                remainder = chunk[remaining_head:]
+            else:
+                remainder = chunk
+
+            if remainder:
+                self._tail.extend(remainder)
+                if len(self._tail) > self._tail_budget:
+                    self.truncated = True
+                    del self._tail[: len(self._tail) - self._tail_budget]
+            return False
+
+    def render(self) -> str:
+        with self._lock:
+            head_text = self._head.decode("utf-8", errors="replace")
+            tail_text = self._tail.decode("utf-8", errors="replace")
+            if self.truncated:
+                return f"{head_text}\n...[output truncated]...\n{tail_text}"
+            return f"{head_text}{tail_text}"
+
+
+def _stream_popen_process(
+    cmd: str | list[str],
+    *,
+    shell: bool,
+    cwd: Optional[Path] = None,
+    env: Optional[dict[str, str]] = None,
+    timeout: int = 60,
+    max_captured_bytes: int = MAX_OUTPUT_BYTES,
+    max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES,
+    on_abort: Optional[Callable[[], None]] = None,
+) -> tuple[int, str, bool, bool]:
+    """Runs command with Popen + concurrent pipe reader threads, enforcing output & timeout caps."""
+    popen_kwargs: dict[str, Any] = {
+        "shell": shell,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if cwd is not None:
+        popen_kwargs["cwd"] = cwd
+    if env is not None:
+        popen_kwargs["env"] = env
+    if os.name == "posix" and shell:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    capture = _BoundedStreamBuffer(
+        max_captured_bytes=max_captured_bytes,
+        max_total_bytes=max_total_output_bytes,
+    )
+    abort_event = threading.Event()
+    eof_count = 0
+    eof_lock = threading.Lock()
+    all_streams_closed = threading.Event()
+
+    def _drain_stream(stream: Any, is_stderr: bool = False) -> None:
+        nonlocal eof_count
+        sep_added = False
+        try:
+            while stream is not None:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk_bytes = chunk.encode("utf-8", errors="replace")
+                else:
+                    chunk_bytes = bytes(chunk)
+                if is_stderr and not sep_added:
+                    sep_added = True
+                    if capture.total_emitted_bytes > 0 and not chunk_bytes.startswith(b"\n"):
+                        chunk_bytes = b"\n" + chunk_bytes
+                if capture.append(chunk_bytes):
+                    abort_event.set()
+        except Exception:
+            pass
+        finally:
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+            with eof_lock:
+                eof_count += 1
+                if eof_count >= 2:
+                    all_streams_closed.set()
+
+    t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, False), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, True), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    limit_exceeded = False
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    returncode: Optional[int] = None
+
+    try:
+        while True:
+            if abort_event.is_set():
+                limit_exceeded = True
+                if on_abort is not None:
+                    on_abort()
+                _terminate_popen_process(proc)
+                returncode = -1
+                break
+
+            try:
+                returncode = proc.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired as exc:
+                if exc.stdout is not None or exc.stderr is not None:
+                    # Handle mocked Popen.wait() raising TimeoutExpired immediately with streams.
+                    partial_out = _decode_timeout_stream(exc.stdout)
+                    partial_err = _decode_timeout_stream(exc.stderr)
+                    if partial_out:
+                        capture.append(partial_out.encode("utf-8", errors="replace"))
+                    if partial_err:
+                        capture.append(("\n" + partial_err).encode("utf-8", errors="replace"))
+                    timed_out = True
+                    if on_abort is not None:
+                        on_abort()
+                    _terminate_popen_process(proc)
+                    returncode = -1
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    if on_abort is not None:
+                        on_abort()
+                    _terminate_popen_process(proc)
+                    returncode = -1
+                    break
+    finally:
+        all_streams_closed.wait(timeout=2.0)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    if capture.limit_exceeded and not limit_exceeded:
+        limit_exceeded = True
+        if returncode == 0:
+            returncode = -1
+
+    rendered = capture.render()
+    if limit_exceeded:
+        notice = (
+            f"{_OUTPUT_LIMIT_NOTICE} Output exceeded {max_total_output_bytes} bytes; "
+            "process terminated.\n"
+        )
+        rendered = _format_output(
+            f"{notice}{rendered}",
+            max_bytes=max_captured_bytes,
+        )
+    elif timed_out:
+        timeout_msg = f"Test execution timed out after {timeout}s"
+        combined = f"{timeout_msg}\n{rendered}".strip() if rendered.strip() else timeout_msg
+        rendered = _format_output(combined, max_bytes=max_captured_bytes)
+    else:
+        rendered = _format_output(rendered, max_bytes=max_captured_bytes)
+
+    return (returncode if returncode is not None else -1), rendered, timed_out, limit_exceeded
 
 
 class SandboxExecutor(ABC):
@@ -227,7 +491,15 @@ class SandboxExecutor(ABC):
 
 
 class LocalSubprocessExecutor(SandboxExecutor):
-    """Local subprocess executor preserving sanitized allowlist env, timeout, and output cap."""
+    """Local subprocess executor with streaming bounded output capture, allowlist env, and timeouts."""
+
+    def __init__(
+        self,
+        max_captured_bytes: int = MAX_OUTPUT_BYTES,
+        max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES,
+    ) -> None:
+        self.max_captured_bytes = max_captured_bytes
+        self.max_total_output_bytes = max_total_output_bytes
 
     def execute(
         self,
@@ -238,45 +510,58 @@ class LocalSubprocessExecutor(SandboxExecutor):
     ) -> ExecutionResult:
         env = _build_sandbox_env(working_dir=working_dir, sandbox_path=sandbox_path)
         try:
-            proc = subprocess.run(
+            returncode, output, timed_out, _ = _stream_popen_process(
                 cmd,
                 shell=True,
                 cwd=working_dir,
                 env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
                 timeout=timeout,
+                max_captured_bytes=self.max_captured_bytes,
+                max_total_output_bytes=self.max_total_output_bytes,
             )
-            output = proc.stdout or ""
-            if proc.stderr:
-                output += ("\n" if output else "") + proc.stderr
             return ExecutionResult(
-                returncode=proc.returncode,
-                output=_format_output(output),
-                timed_out=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return ExecutionResult(
-                returncode=-1,
-                output=f"Test execution timed out after {exc.timeout}s",
-                timed_out=True,
+                returncode=returncode,
+                output=output,
+                timed_out=timed_out,
             )
         except Exception as exc:
             return ExecutionResult(
                 returncode=-1,
-                output=_format_output(f"Test execution command failed: {exc}"),
+                output=_format_output(
+                    f"Test execution command failed: {exc}",
+                    max_bytes=self.max_captured_bytes,
+                ),
                 timed_out=False,
             )
 
 
 class DockerSandboxExecutor(SandboxExecutor):
-    """Hardened Docker container executor enforcing ADR-002 security controls."""
+    """Hardened Docker container executor enforcing ADR-002 security and bounded tmpfs controls."""
 
-    def __init__(self, image: Optional[str] = None, check_daemon: bool = True) -> None:
+    def __init__(
+        self,
+        image: Optional[str] = None,
+        check_daemon: bool = True,
+        max_workspace_mb: Optional[int] = None,
+        max_workspace_files: Optional[int] = None,
+        max_captured_bytes: int = MAX_OUTPUT_BYTES,
+        max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES,
+    ) -> None:
         env_image = os.environ.get("PATCHPR_SANDBOX_IMAGE", "").strip()
         self.image = (image or env_image or DEFAULT_DOCKER_IMAGE).strip()
         self.check_daemon = check_daemon
+        self.max_workspace_mb = (
+            max_workspace_mb
+            if max_workspace_mb is not None
+            else _resolve_positive_int_env("PATCHPR_MAX_WORKSPACE_MB", DEFAULT_DOCKER_WORKSPACE_MB)
+        )
+        self.max_workspace_files = (
+            max_workspace_files
+            if max_workspace_files is not None
+            else _resolve_positive_int_env("PATCHPR_MAX_FILE_COUNT", DEFAULT_DOCKER_MAX_FILES)
+        )
+        self.max_captured_bytes = max_captured_bytes
+        self.max_total_output_bytes = max_total_output_bytes
 
     def ensure_available(self) -> None:
         """Fails closed with RuntimeError when docker CLI or daemon is unavailable."""
@@ -307,6 +592,20 @@ class DockerSandboxExecutor(SandboxExecutor):
                 f"Docker sandbox mode selected, but Docker daemon is unavailable: {detail or 'non-zero exit'}"
             )
 
+    def _force_remove_container(self, container_name: str) -> None:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+
     def _build_docker_run_argv(
         self,
         container_name: str,
@@ -336,6 +635,16 @@ class DockerSandboxExecutor(SandboxExecutor):
             if root_pydeps not in pydeps_paths:
                 pydeps_paths.append(root_pydeps)
 
+        workspace_tmpfs = f"{CONTAINER_WORKSPACE}:rw,exec,nosuid,nodev,size={self.max_workspace_mb}m"
+        if sys.platform.startswith("linux"):
+            workspace_tmpfs = f"{workspace_tmpfs},nr_inodes={DEFAULT_DOCKER_NR_INODES}"
+
+        wrapped_cmd = _wrap_container_command(
+            container_cmd,
+            container_workdir=container_workdir,
+            max_files=self.max_workspace_files,
+        )
+
         argv = [
             "docker",
             "run",
@@ -346,6 +655,8 @@ class DockerSandboxExecutor(SandboxExecutor):
             "--read-only",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=64m",
+            "--tmpfs",
+            workspace_tmpfs,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges:true",
             "--user",
@@ -355,9 +666,9 @@ class DockerSandboxExecutor(SandboxExecutor):
             "--memory-swap=512m",
             "--pids-limit=128",
             "-v",
-            f"{sandbox_root}:{CONTAINER_WORKSPACE}:rw",
+            f"{sandbox_root}:{CONTAINER_SRC_MOUNT}:ro",
             "-w",
-            container_workdir,
+            CONTAINER_WORKSPACE,
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
@@ -375,7 +686,7 @@ class DockerSandboxExecutor(SandboxExecutor):
             self.image,
             "sh",
             "-c",
-            container_cmd,
+            wrapped_cmd,
         ])
         return argv
 
@@ -398,38 +709,23 @@ class DockerSandboxExecutor(SandboxExecutor):
 
         cleanup_required = True
         try:
-            proc = subprocess.run(
+            returncode, output, timed_out, limit_exceeded = _stream_popen_process(
                 argv,
                 shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
                 timeout=timeout,
+                max_captured_bytes=self.max_captured_bytes,
+                max_total_output_bytes=self.max_total_output_bytes,
+                on_abort=lambda: self._force_remove_container(container_name),
             )
-            cleanup_required = proc.returncode == 125
-            output = proc.stdout or ""
-            if proc.stderr:
-                output += ("\n" if output else "") + proc.stderr
-            formatted = _format_output(output)
-            if proc.returncode == 125:
+            cleanup_required = timed_out or limit_exceeded or (returncode == 125)
+            if returncode == 125 and not timed_out and not limit_exceeded:
                 raise RuntimeError(
-                    f"Docker sandbox failed to run container ({self.image}, exit 125): {formatted.strip()}"
+                    f"Docker sandbox failed to run container ({self.image}, exit 125): {output.strip()}"
                 )
             return ExecutionResult(
-                returncode=proc.returncode,
-                output=formatted,
-                timed_out=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            stdout = _decode_timeout_stream(exc.stdout)
-            stderr = _decode_timeout_stream(exc.stderr)
-            partial = stdout + (("\n" if stdout and stderr else "") + stderr if stderr else "")
-            timeout_msg = f"Test execution timed out after {timeout}s"
-            combined = f"{timeout_msg}\n{partial}".strip() if partial else timeout_msg
-            return ExecutionResult(
-                returncode=-1,
-                output=_format_output(combined),
-                timed_out=True,
+                returncode=returncode,
+                output=output,
+                timed_out=timed_out,
             )
         except OSError as exc:
             raise RuntimeError(
@@ -437,18 +733,7 @@ class DockerSandboxExecutor(SandboxExecutor):
             ) from exc
         finally:
             if cleanup_required:
-                try:
-                    subprocess.run(
-                        ["docker", "rm", "-f", container_name],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
-                except Exception:
-                    pass
+                self._force_remove_container(container_name)
 
 
 def create_executor(sandbox_mode: Optional[str] = None) -> SandboxExecutor:

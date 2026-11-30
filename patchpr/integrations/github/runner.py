@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from patchpr.differ import compute_spec_sha256, diff_openapi_specs, load_spec_with_sha256
-from patchpr.integrations.github.branches import prepare_and_push_migration_branch
+from patchpr.integrations.github.branches import (
+    prepare_and_push_migration_branch,
+    verify_remote_base_commit,
+)
 from patchpr.integrations.github.client import (
     GitHubClient,
     redact_secret,
@@ -24,6 +27,7 @@ from patchpr.models import (
     MigrationOutcome,
     MigrationResult,
     SpecProvenanceMismatchError,
+    StaleBaseCommitError,
     WorkspaceQuotaExceededError,
 )
 from patchpr.pipeline import run_pipeline
@@ -385,7 +389,7 @@ def _execute_github_pr_migration(
                 spec_retrieved_at=spec_retrieved_at,
             )
 
-        # Step 6: Commit and push migration branch (guarded by lease_check)
+        # Step 6: Commit and push migration branch (guarded by lease_check and base SHA check)
         _ensure_lease(lease_check, "git push")
         try:
             migration_branch = prepare_and_push_migration_branch(
@@ -396,9 +400,24 @@ def _execute_github_pr_migration(
                 token=resolved_token,
                 branch_name_override=branch_name_override,
                 lease_check=lease_check,
+                base_branch=resolved_base_branch,
             )
         except LeaseLostError:
             raise
+        except StaleBaseCommitError as exc:
+            err_msg = redact_secret(str(exc), secrets_to_redact)
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                migration_result=migration_res,
+                error_stage="stale_base_commit",
+                error_message=err_msg,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
+            )
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
             return GitHubMigrationResult(
@@ -414,9 +433,15 @@ def _execute_github_pr_migration(
                 spec_retrieved_at=spec_retrieved_at,
             )
 
-        # Step 7: Create pull request on GitHub (guarded by lease_check)
+        # Step 7: Create pull request on GitHub (guarded by lease_check and base SHA check)
         _ensure_lease(lease_check, "pull request creation")
         try:
+            verify_remote_base_commit(
+                workspace_path=repo_path,
+                base_branch=resolved_base_branch,
+                expected_base_sha=base_commit_sha,
+                token=resolved_token,
+            )
             pr_number, pr_url = create_or_find_pull_request(
                 client=gh_client,
                 repo_slug=repo_slug,
@@ -428,6 +453,21 @@ def _execute_github_pr_migration(
             )
         except LeaseLostError:
             raise
+        except StaleBaseCommitError as exc:
+            err_msg = redact_secret(str(exc), secrets_to_redact)
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                migration_branch=migration_branch,
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                migration_result=migration_res,
+                error_stage="stale_base_commit",
+                error_message=err_msg,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
+            )
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
             return GitHubMigrationResult(

@@ -1140,11 +1140,25 @@ def test_verify_in_sandbox_subprocess_timeout(tmp_path: Path, monkeypatch):
     repo.mkdir()
     (repo / "test_dummy.py").write_text("def test_one(): pass\n", encoding="utf-8")
 
+    import io
     import subprocess
-    def mock_subprocess_run(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd="pytest", timeout=60)
 
-    monkeypatch.setattr("subprocess.run", mock_subprocess_run)
+    class TimeoutPopen:
+        def __init__(self, *args, **kwargs):
+            self.pid = 999999
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="pytest", timeout=60)
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr("subprocess.Popen", TimeoutPopen)
 
     result = verify_in_sandbox(
         repo_path=repo,

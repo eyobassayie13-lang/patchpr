@@ -2,7 +2,6 @@
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
 from datetime import datetime
 import inspect
 import logging
@@ -12,7 +11,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Optional
 import uuid
 
 from dotenv import find_dotenv, load_dotenv
@@ -64,21 +63,6 @@ def resolve_worker_concurrency(concurrency: Optional[int] = None) -> int:
             f"PATCHPR_WORKER_CONCURRENCY must be a positive integer, got {raw!r}"
         )
     return parsed
-
-
-@contextmanager
-def _scoped_sandbox_mode(mode: str) -> Iterator[None]:
-    """Applies validated PATCHPR_SANDBOX_MODE for the duration of a worker job."""
-    validated = resolve_sandbox_mode(mode)
-    prev = os.environ.get("PATCHPR_SANDBOX_MODE")
-    os.environ["PATCHPR_SANDBOX_MODE"] = validated
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("PATCHPR_SANDBOX_MODE", None)
-        else:
-            os.environ["PATCHPR_SANDBOX_MODE"] = prev
 
 
 def _default_worker_id() -> str:
@@ -137,6 +121,7 @@ class MigrationWorker:
         self,
         job: MigrationJob,
         lease_check: Optional[Callable[[], bool]] = None,
+        claim_now: Optional[datetime] = None,
     ) -> GitHubMigrationResult:
         old_content, expected_old_sha = self._resolve_spec_replay(
             job.old_spec_sha256, "old"
@@ -202,11 +187,12 @@ class MigrationWorker:
                     new_spec_source=job.new_spec_source,
                     retrieved_at=retrieved_at,
                     expected_claimed_by=self.worker_id,
+                    expected_claim_token=job.claim_token,
+                    now=claim_now,
                 )
 
             kwargs["on_specs_fetched"] = _on_specs_fetched
-        with _scoped_sandbox_mode(self.sandbox_mode):
-            return self.runner(**kwargs)
+        return self.runner(**kwargs)
 
     def _verification_details(self, result: GitHubMigrationResult) -> dict[str, Any]:
         details: dict[str, Any] = {}
@@ -256,6 +242,7 @@ class MigrationWorker:
         job: MigrationJob,
         events: list[JobEvent],
         lease_check: Callable[[], bool],
+        claim_now: Optional[datetime] = None,
     ) -> MigrationJob:
         """Resumes a previously verified, pushed job directly at PR creation."""
         assert job.migration_branch is not None
@@ -321,8 +308,12 @@ class MigrationWorker:
                 migration_branch=job.migration_branch,
                 details={"migration_branch": job.migration_branch},
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
             )
 
+        if not lease_check():
+            raise LeaseLostError("Worker lease lost before final DB transition; aborting.")
         self.manager.mark_verified(
             job.id,
             commit_sha=job.commit_sha,
@@ -332,6 +323,8 @@ class MigrationWorker:
                 "migration_branch": job.migration_branch,
             },
             expected_claimed_by=self.worker_id,
+            expected_claim_token=job.claim_token,
+            now=claim_now,
         )
         return self.manager.mark_pr_created(
             job.id,
@@ -340,11 +333,19 @@ class MigrationWorker:
             branch_name=job.migration_branch,
             migration_branch=job.migration_branch,
             expected_claimed_by=self.worker_id,
+            expected_claim_token=job.claim_token,
+            now=claim_now,
         )
 
     def _handle_result(
-        self, job: MigrationJob, result: GitHubMigrationResult
+        self,
+        job: MigrationJob,
+        result: GitHubMigrationResult,
+        lease_check: Optional[Callable[[], bool]] = None,
+        claim_now: Optional[datetime] = None,
     ) -> MigrationJob:
+        if lease_check is not None and not lease_check():
+            raise LeaseLostError("Worker lease lost before final DB state transition; aborting.")
         details = self._verification_details(result)
         mr = result.migration_result
         old_sha = result.old_spec_sha256 or (mr.old_spec_sha256 if mr else None)
@@ -362,6 +363,8 @@ class MigrationWorker:
                 migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
@@ -373,6 +376,8 @@ class MigrationWorker:
                 branch_name=result.migration_branch,
                 migration_branch=result.migration_branch,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
             )
 
         if result.status in (
@@ -385,6 +390,8 @@ class MigrationWorker:
                 migration_branch=result.migration_branch,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
@@ -409,6 +416,8 @@ class MigrationWorker:
                 migration_branch=result.migration_branch,
                 details=fail_details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
             )
 
         if result.status == GitHubRunStatus.NO_CHANGES:
@@ -418,6 +427,8 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
@@ -430,6 +441,8 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
@@ -447,6 +460,8 @@ class MigrationWorker:
                 commit_sha=result.base_commit_sha,
                 details=details,
                 expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
@@ -463,11 +478,15 @@ class MigrationWorker:
         )
         if job is None:
             return None
-        return self._process_claimed_job(job)
+        return self._process_claimed_job(job, claim_now=now)
 
-    def _process_claimed_job(self, job: MigrationJob) -> Optional[MigrationJob]:
-        """Executes a previously claimed job with background lease heartbeat."""
-
+    def _process_claimed_job(
+        self,
+        job: MigrationJob,
+        claim_now: Optional[datetime] = None,
+    ) -> Optional[MigrationJob]:
+        """Executes a previously claimed job with per-claim fencing token and lease heartbeat."""
+        claim_token = job.claim_token or ""
         hb_stop = threading.Event()
         lease_lost = threading.Event()
         interval = (
@@ -482,6 +501,7 @@ class MigrationWorker:
                     renewed = self.manager.renew_job_lease(
                         job.id,
                         self.worker_id,
+                        claim_token,
                         lease_seconds=self.lease_seconds,
                     )
                     if not renewed:
@@ -499,7 +519,12 @@ class MigrationWorker:
         def _lease_check() -> bool:
             if lease_lost.is_set():
                 return False
-            return self.manager.verify_lease_ownership(job.id, self.worker_id)
+            return self.manager.verify_lease_ownership(
+                job.id,
+                self.worker_id,
+                claim_token,
+                now=claim_now,
+            )
 
         hb_thread = threading.Thread(
             target=_heartbeat_loop,
@@ -510,13 +535,32 @@ class MigrationWorker:
         try:
             events = self.manager.get_job_events(job.id)
             if self._can_resume_pr_only(job, events):
-                return self._resume_pr_creation(job, events, lease_check=_lease_check)
-            result = self._invoke_runner(job, lease_check=_lease_check)
-            return self._handle_result(job, result)
+                return self._resume_pr_creation(
+                    job,
+                    events,
+                    lease_check=_lease_check,
+                    claim_now=claim_now,
+                )
+            result = self._invoke_runner(
+                job,
+                lease_check=_lease_check,
+                claim_now=claim_now,
+            )
+            return self._handle_result(
+                job,
+                result,
+                lease_check=_lease_check,
+                claim_now=claim_now,
+            )
         except LeaseLostError as exc:
             safe_error = sanitize_text(str(exc)) or type(exc).__name__
             logger.warning("Worker %s aborted job %s: %s", self.worker_id, job.id, safe_error)
-            if not self.manager.verify_lease_ownership(job.id, self.worker_id):
+            if not self.manager.verify_lease_ownership(
+                job.id,
+                self.worker_id,
+                claim_token,
+                now=claim_now,
+            ):
                 return None
             try:
                 return self.manager.mark_failed(
@@ -524,13 +568,20 @@ class MigrationWorker:
                     stage="lease",
                     error_message=safe_error,
                     expected_claimed_by=self.worker_id,
+                    expected_claim_token=claim_token,
+                    now=claim_now,
                 )
             except Exception:
                 return None
         except SpecProvenanceMismatchError as exc:
             safe_error = sanitize_text(str(exc)) or type(exc).__name__
             logger.warning("Worker %s provenance mismatch for job %s: %s", self.worker_id, job.id, safe_error)
-            if not self.manager.verify_lease_ownership(job.id, self.worker_id):
+            if not self.manager.verify_lease_ownership(
+                job.id,
+                self.worker_id,
+                claim_token,
+                now=claim_now,
+            ):
                 return None
             try:
                 return self.manager.mark_needs_review(
@@ -538,6 +589,8 @@ class MigrationWorker:
                     reason=safe_error,
                     stage="spec_provenance",
                     expected_claimed_by=self.worker_id,
+                    expected_claim_token=claim_token,
+                    now=claim_now,
                 )
             except Exception:
                 return None
@@ -550,6 +603,8 @@ class MigrationWorker:
                     stage="worker",
                     error_message=safe_error,
                     expected_claimed_by=self.worker_id,
+                    expected_claim_token=claim_token,
+                    now=claim_now,
                 )
             except Exception as persist_exc:
                 safe_persist_err = sanitize_text(str(persist_exc)) or type(persist_exc).__name__

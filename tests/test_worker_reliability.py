@@ -106,11 +106,11 @@ def test_lease_renewal_heartbeat_and_stale_worker_aborts_before_push(tmp_path: P
         job, _ = queue.enqueue_job("acme/hb", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
         t0 = datetime.now(timezone.utc)
         claimed = queue.claim_next_job("worker-1", lease_seconds=30, now=t0)
-        assert claimed is not None
+        assert claimed is not None and claimed.claim_token is not None
         assert claimed.lease_expires_at == t0 + timedelta(seconds=30)
-        assert manager.verify_lease_ownership(job.id, "worker-1") is True
+        assert manager.verify_lease_ownership(job.id, "worker-1", claimed.claim_token, now=t0 + timedelta(seconds=5)) is True
 
-        assert manager.renew_job_lease(job.id, "worker-1", lease_seconds=60, now=t0 + timedelta(seconds=10)) is True
+        assert manager.renew_job_lease(job.id, "worker-1", claimed.claim_token, lease_seconds=60, now=t0 + timedelta(seconds=10)) is True
         renewed_job = manager.get_job(job.id)
         assert renewed_job is not None
         assert renewed_job.lease_expires_at == t0 + timedelta(seconds=70)
@@ -118,18 +118,19 @@ def test_lease_renewal_heartbeat_and_stale_worker_aborts_before_push(tmp_path: P
         # Worker-2 reclaims after lease expires at t0 + 71s
         reclaimed = queue.claim_next_job("worker-2", lease_seconds=120, now=t0 + timedelta(seconds=71))
         assert reclaimed is not None and reclaimed.claimed_by == "worker-2"
-        assert manager.verify_lease_ownership(job.id, "worker-1") is False
-        assert manager.verify_lease_ownership(job.id, "worker-2") is True
-        assert manager.renew_job_lease(job.id, "worker-1", lease_seconds=60) is False
+        assert reclaimed.claim_token is not None and reclaimed.claim_token != claimed.claim_token
+        assert manager.verify_lease_ownership(job.id, "worker-1", claimed.claim_token) is False
+        assert manager.verify_lease_ownership(job.id, "worker-2", reclaimed.claim_token) is True
+        assert manager.renew_job_lease(job.id, "worker-1", claimed.claim_token, lease_seconds=60) is False
 
         # 2. Worker daemon heartbeat thread actively renews lease while job runs and stops cleanly
         hb_job, _ = queue.enqueue_job("acme/hb2", "https://example.com/v1.yaml", "https://example.com/v2.yaml")
         renew_spy_calls: list[str] = []
         orig_renew = manager.renew_job_lease
 
-        def spy_renew(job_id: str, worker_id: str, lease_seconds: int = 300, now=None) -> bool:
+        def spy_renew(job_id: str, worker_id: str, claim_token: str, lease_seconds: int = 300, now=None) -> bool:
             renew_spy_calls.append(worker_id)
-            return orig_renew(job_id, worker_id, lease_seconds=lease_seconds, now=now)
+            return orig_renew(job_id, worker_id, claim_token, lease_seconds=lease_seconds, now=now)
 
         manager.renew_job_lease = spy_renew  # type: ignore[method-assign]
         try:
@@ -826,5 +827,300 @@ def test_retry_oversized_spec_without_snapshot_fails_closed_when_remote_mutates(
         assert res2.old_spec_sha256 == expected_old_sha
         assert res2.error_message is not None
         assert "snapshot" in res2.error_message.lower()
+    finally:
+        db.close()
+
+
+def test_same_worker_two_threads_fencing_claim_token_rejects_stale_thread(
+    tmp_path: Path,
+):
+    """Two threads in the same worker process (same worker_id): expired Thread 1 is fenced by claim_token."""
+    db, _repo, queue, manager = _setup_db(tmp_path / "same_worker_fence")
+    bare_path, _ = _create_bare_repo(tmp_path / "same_worker_git")
+    try:
+        job, _ = queue.enqueue_job(
+            "acme/same-worker-fence",
+            "https://example.com/v1.yaml",
+            "https://example.com/v2.yaml",
+            base_branch="main",
+        )
+        t0 = datetime.now(timezone.utc)
+        claim1 = queue.claim_next_job("shared-worker", lease_seconds=20, now=t0)
+        assert claim1 is not None and claim1.claim_token is not None
+
+        # Simulate lease expiry and Thread 2 in the SAME worker_id reclaiming the job
+        claim2 = queue.claim_next_job(
+            "shared-worker",
+            lease_seconds=120,
+            now=t0 + timedelta(seconds=25),
+        )
+        assert claim2 is not None and claim2.claim_token is not None
+        assert claim2.claimed_by == "shared-worker"
+        assert claim2.claim_token != claim1.claim_token
+
+        # Thread 1 (old claim_token) is rejected by lease renewal, ownership verify, and DB transition
+        assert manager.verify_lease_ownership(job.id, "shared-worker", claim1.claim_token) is False
+        assert manager.verify_lease_ownership(job.id, "shared-worker", claim2.claim_token) is True
+        assert manager.renew_job_lease(job.id, "shared-worker", claim1.claim_token, lease_seconds=60) is False
+
+        with pytest.raises(LeaseLostError):
+            manager.mark_verified(
+                job.id,
+                expected_claimed_by="shared-worker",
+                expected_claim_token=claim1.claim_token,
+            )
+
+        # Also prove Thread 1 running run_github_pr_migration is blocked before git push and PR creation
+        pr_calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pulls") and request.method == "POST":
+                pr_calls.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(201, json={"number": 1, "html_url": "url"})
+            return httpx.Response(200, json=[])
+
+        mock_client = GitHubClient(
+            token="ghs_same_worker_tok",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        mock_edits = [
+            PatchEdit(
+                file_path="client.py",
+                search_block='    return "/v1/users"',
+                replace_block='    return "/v2/users"',
+            )
+        ]
+        stale_lease_check = lambda: manager.verify_lease_ownership(
+            job.id, "shared-worker", claim1.claim_token  # type: ignore[arg-type]
+        )
+        with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
+            with pytest.raises(LeaseLostError, match="git push"):
+                run_github_pr_migration(
+                    old_spec_source=OLD_SPEC,
+                    new_spec_source=NEW_SPEC,
+                    repo_slug="acme/same-worker-fence",
+                    token="ghs_same_worker_tok",
+                    base_branch="main",
+                    test_cmd=f"{sys.executable} -m pytest",
+                    clone_url_override=str(bare_path),
+                    client=mock_client,
+                    branch_name_override="patchpr/stale-thread-should-not-push",
+                    sandbox_mode="local",
+                    lease_check=stale_lease_check,
+                )
+
+        assert (
+            subprocess.run(
+                ["git", "-C", str(bare_path), "branch", "--list", "patchpr/*"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            == ""
+        )
+        assert pr_calls == []
+
+        # Thread 2 (active claim_token) completes verified + PR_CREATED cleanly
+        verified2 = manager.mark_verified(
+            job.id,
+            commit_sha="sha-2",
+            migration_branch="patchpr/fresh-thread-2",
+            expected_claimed_by="shared-worker",
+            expected_claim_token=claim2.claim_token,
+        )
+        assert verified2.status == JobStatus.VERIFIED
+        created2 = manager.mark_pr_created(
+            job.id,
+            pr_url="https://github.com/acme/same-worker-fence/pull/12",
+            pr_number=12,
+            branch_name="patchpr/fresh-thread-2",
+            expected_claimed_by="shared-worker",
+            expected_claim_token=claim2.claim_token,
+        )
+        assert created2.status == JobStatus.PR_CREATED
+    finally:
+        db.close()
+
+
+def test_verify_lease_ownership_rejects_expired_lease_even_before_reclaim(tmp_path: Path):
+    """verify_lease_ownership returns False when now >= lease_expires_at even before reclaim."""
+    db, _repo, queue, manager = _setup_db(tmp_path / "expired_ownership")
+    try:
+        job, _ = queue.enqueue_job(
+            "acme/expiry",
+            "https://example.com/v1.yaml",
+            "https://example.com/v2.yaml",
+        )
+        t0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+        claimed = queue.claim_next_job("worker-1", lease_seconds=30, now=t0)
+        assert claimed is not None and claimed.claim_token is not None
+
+        assert (
+            manager.verify_lease_ownership(
+                job.id,
+                "worker-1",
+                claimed.claim_token,
+                now=t0 + timedelta(seconds=29),
+            )
+            is True
+        )
+        assert (
+            manager.verify_lease_ownership(
+                job.id,
+                "worker-1",
+                claimed.claim_token,
+                now=t0 + timedelta(seconds=30),
+            )
+            is False
+        )
+        assert (
+            manager.verify_lease_ownership(
+                job.id,
+                "worker-1",
+                claimed.claim_token,
+                now=t0 + timedelta(seconds=31),
+            )
+            is False
+        )
+        assert (
+            manager.renew_job_lease(
+                job.id,
+                "worker-1",
+                claimed.claim_token,
+                lease_seconds=60,
+                now=t0 + timedelta(seconds=30),
+            )
+            is False
+        )
+    finally:
+        db.close()
+
+
+def test_stale_base_commit_aborts_push_and_returns_needs_review(tmp_path: Path):
+    """Advancing bare remote base branch mid-run aborts push/PR and returns NEEDS_REVIEW (stale_base_commit)."""
+    bare_path, old_sha = _create_bare_repo(tmp_path / "stale_base")
+
+    pr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pulls") and request.method == "POST":
+            pr_calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"number": 1, "html_url": "url"})
+        return httpx.Response(200, json=[])
+
+    mock_client = GitHubClient(
+        token="ghs_stale_base_tok",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    mock_edits = [
+        PatchEdit(
+            file_path="client.py",
+            search_block='    return "/v1/users"',
+            replace_block='    return "/v2/users"',
+        )
+    ]
+
+    advanced_sha_holder: list[str] = []
+
+    def advance_remote_during_patch(*args, **kwargs):
+        pusher = tmp_path / "concurrent_pusher"
+        subprocess.run(["git", "clone", str(bare_path), str(pusher)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "config", "user.name", "Other"], check=True)
+        subprocess.run(["git", "-C", str(pusher), "config", "user.email", "other@example.com"], check=True)
+        (pusher / "README.md").write_text("concurrent base advance\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(pusher), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(pusher), "commit", "-m", "advance base"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
+        new_sha = subprocess.run(
+            ["git", "-C", str(pusher), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        advanced_sha_holder.append(new_sha)
+        return mock_edits
+
+    with patch("patchpr.pipeline.generate_patches", side_effect=advance_remote_during_patch):
+        res = run_github_pr_migration(
+            old_spec_source=OLD_SPEC,
+            new_spec_source=NEW_SPEC,
+            repo_slug="acme/stale-base",
+            token="ghs_stale_base_tok",
+            base_branch="main",
+            test_cmd=f"{sys.executable} -m pytest",
+            clone_url_override=str(bare_path),
+            client=mock_client,
+            branch_name_override="patchpr/should-not-push-stale",
+            sandbox_mode="local",
+        )
+
+    assert len(advanced_sha_holder) == 1
+    new_sha = advanced_sha_holder[0]
+    assert new_sha != old_sha
+    assert res.status == GitHubRunStatus.NEEDS_REVIEW
+    assert res.error_stage == "stale_base_commit"
+    assert res.error_message is not None
+    assert old_sha in res.error_message
+    assert new_sha in res.error_message
+    assert (
+        subprocess.run(
+            ["git", "-C", str(bare_path), "branch", "--list", "patchpr/*"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        == ""
+    )
+    assert pr_calls == []
+
+
+def test_worker_does_not_mutate_os_environ_sandbox_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """MigrationWorker passes sandbox_mode explicitly and never mutates os.environ['PATCHPR_SANDBOX_MODE']."""
+    import os
+
+    db, _repo, queue, manager = _setup_db(tmp_path / "env_immut")
+    try:
+        for i in range(4):
+            queue.enqueue_job(
+                f"acme/env-{i}",
+                "https://example.com/v1.yaml",
+                "https://example.com/v2.yaml",
+            )
+
+        monkeypatch.setenv("PATCHPR_SANDBOX_MODE", "sentinel_mode")
+        seen_env_during_run: list[tuple[str | None, str | None]] = []
+        stop_event = threading.Event()
+        lock = threading.Lock()
+
+        def spy_runner(**kw):
+            time.sleep(0.03)
+            with lock:
+                seen_env_during_run.append(
+                    (os.environ.get("PATCHPR_SANDBOX_MODE"), kw.get("sandbox_mode"))
+                )
+                if len(seen_env_during_run) >= 4:
+                    stop_event.set()
+            return GitHubMigrationResult(
+                repo_slug=kw["repo_slug"],
+                base_branch="main",
+                status=GitHubRunStatus.NO_CHANGES,
+            )
+
+        worker = MigrationWorker(
+            queue=queue,
+            manager=manager,
+            runner=spy_runner,
+            worker_id="w-env-safe",
+            poll_interval=0.01,
+            sandbox_mode="docker",
+            concurrency=2,
+        )
+        worker.run_forever(stop_event=stop_event)
+
+        assert len(seen_env_during_run) == 4
+        assert all(env_val == "sentinel_mode" and kw_val == "docker" for env_val, kw_val in seen_env_during_run)
+        assert os.environ.get("PATCHPR_SANDBOX_MODE") == "sentinel_mode"
     finally:
         db.close()

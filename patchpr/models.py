@@ -242,6 +242,10 @@ class WorkspaceQuotaExceededError(RuntimeError):
     """Raised when repository or sandbox workspace size or file count exceeds configured quotas."""
 
 
+class StaleBaseCommitError(RuntimeError):
+    """Raised when the remote base branch advanced beyond base_commit_sha before publication."""
+
+
 class JobStatus(str, Enum):
     """Persistent migration job lifecycle states (ADR-004)."""
 
@@ -273,6 +277,7 @@ class MigrationJob(BaseModel):
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
     claimed_by: Optional[str] = None
+    claim_token: Optional[str] = None
     lease_expires_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime

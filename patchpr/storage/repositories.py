@@ -14,6 +14,7 @@ from patchpr.integrations.github.client import redact_secret
 from patchpr.models import (
     JobEvent,
     JobStatus,
+    LeaseLostError,
     MigrationJob,
     PullRequestRecord,
     SpecProvenanceMismatchError,
@@ -109,7 +110,7 @@ def sanitize_details(
         for k, v in value.items():
             key_str = str(k)
             lowered = key_str.lower()
-            if any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS):
+            if key_str != "claim_token" and any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS):
                 cleaned[key_str] = "[REDACTED]"
             else:
                 cleaned[key_str] = sanitize_details(v, extra_secrets)
@@ -210,6 +211,7 @@ class JobRepository:
             error_stage=row["error_stage"],
             error_message=row["error_message"],
             claimed_by=row["claimed_by"],
+            claim_token=row.get("claim_token"),
             lease_expires_at=_from_ts(row["lease_expires_at"]),
             created_at=_from_ts(row["created_at"]),  # type: ignore[arg-type]
             updated_at=_from_ts(row["updated_at"]),  # type: ignore[arg-type]
@@ -347,14 +349,14 @@ class JobRepository:
             job_id = str(uuid.uuid4())
             job_row = tx.fetchone(
                 """
-                INSERT INTO migration_jobs (
-                    id, delivery_id, repo_slug, base_branch,
-                    old_spec_source, new_spec_source, commit_sha,
-                    old_commit_sha, old_spec_sha256, new_spec_sha256, spec_retrieved_at,
-                    migration_branch, status, error_stage, error_message,
-                    claimed_by, lease_expires_at, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)
+                    INSERT INTO migration_jobs (
+                        id, delivery_id, repo_slug, base_branch,
+                        old_spec_source, new_spec_source, commit_sha,
+                        old_commit_sha, old_spec_sha256, new_spec_sha256, spec_retrieved_at,
+                        migration_branch, status, error_stage, error_message,
+                        claimed_by, claim_token, lease_expires_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT (delivery_id) DO NOTHING
                 RETURNING *
                 """,
@@ -474,21 +476,23 @@ class JobRepository:
 
             prev_status = str(candidate["status"])
             prev_claimed_by = candidate["claimed_by"]
+            claim_token = str(uuid.uuid4())
 
             updated = tx.fetchone(
                 """
                 UPDATE migration_jobs
-                SET status = ?, claimed_by = ?, lease_expires_at = ?, updated_at = ?
+                SET status = ?, claimed_by = ?, claim_token = ?, lease_expires_at = ?, updated_at = ?
                 WHERE id = ?
                 RETURNING *
                 """,
-                (JobStatus.RUNNING.value, worker_id, lease_ts, now_ts, candidate["id"]),
+                (JobStatus.RUNNING.value, worker_id, claim_token, lease_ts, now_ts, candidate["id"]),
             )
             assert updated is not None
 
             details: dict[str, Any] = {
                 "status": JobStatus.RUNNING.value,
                 "worker_id": worker_id,
+                "claim_token": claim_token,
                 "lease_seconds": lease_seconds,
                 "lease_expires_at": lease_ts,
             }
@@ -509,12 +513,15 @@ class JobRepository:
         self,
         job_id: str,
         worker_id: str,
+        claim_token: str,
         lease_seconds: int = 300,
         now: Optional[datetime] = None,
     ) -> bool:
-        """Atomically extends lease_expires_at only if job is still running and owned by worker_id."""
+        """Atomically extends lease_expires_at only if running, unexpired, and owned by (worker_id, claim_token)."""
         if not worker_id or not worker_id.strip():
             raise ValueError("worker_id must be a non-empty string")
+        if not claim_token or not claim_token.strip():
+            raise ValueError("claim_token must be a non-empty string")
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
 
@@ -522,32 +529,91 @@ class JobRepository:
             renew_time = now or _utc_now()
             now_ts = _to_ts(renew_time)
             lease_ts = _to_ts(renew_time + timedelta(seconds=lease_seconds))
-            updated = tx.fetchone(
-                """
-                UPDATE migration_jobs
-                SET lease_expires_at = ?, updated_at = ?
-                WHERE id = ? AND status = ? AND claimed_by = ?
-                RETURNING id
-                """,
-                (lease_ts, now_ts, job_id, JobStatus.RUNNING.value, worker_id),
-            )
+            if self.db.backend == "postgres":
+                updated = tx.fetchone(
+                    """
+                    UPDATE migration_jobs
+                    SET lease_expires_at = ?, updated_at = ?
+                    WHERE id = ?
+                      AND status = ?
+                      AND claimed_by = ?
+                      AND claim_token = ?
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at > ?
+                    RETURNING id
+                    """,
+                    (
+                        lease_ts,
+                        now_ts,
+                        job_id,
+                        JobStatus.RUNNING.value,
+                        worker_id,
+                        claim_token,
+                        now_ts,
+                    ),
+                )
+            else:
+                updated = tx.fetchone(
+                    """
+                    UPDATE migration_jobs
+                    SET lease_expires_at = ?, updated_at = ?
+                    WHERE id = ?
+                      AND status = ?
+                      AND claimed_by = ?
+                      AND claim_token = ?
+                      AND lease_expires_at IS NOT NULL
+                      AND (
+                          julianday(lease_expires_at) > julianday(?)
+                          OR (
+                              julianday(lease_expires_at) = julianday(?)
+                              AND lease_expires_at > ?
+                          )
+                      )
+                    RETURNING id
+                    """,
+                    (
+                        lease_ts,
+                        now_ts,
+                        job_id,
+                        JobStatus.RUNNING.value,
+                        worker_id,
+                        claim_token,
+                        now_ts,
+                        now_ts,
+                        now_ts,
+                    ),
+                )
             return updated is not None
 
-    def verify_lease_ownership(self, job_id: str, worker_id: str) -> bool:
-        """Returns True iff job_id is currently running and claimed by worker_id."""
-        if not worker_id or not worker_id.strip():
+    def verify_lease_ownership(
+        self,
+        job_id: str,
+        worker_id: str,
+        claim_token: str,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Returns True iff job_id is running, unexpired, and owned by (worker_id, claim_token)."""
+        if not worker_id or not worker_id.strip() or not claim_token or not claim_token.strip():
             return False
+        check_now = _from_ts(now) if now is not None else _utc_now()
+        assert check_now is not None
         with self.db.transaction() as tx:
             row = tx.fetchone(
-                "SELECT status, claimed_by FROM migration_jobs WHERE id = ?",
+                "SELECT status, claimed_by, claim_token, lease_expires_at FROM migration_jobs WHERE id = ?",
                 (job_id,),
             )
             if row is None:
                 return False
-            return (
-                row["status"] == JobStatus.RUNNING.value
-                and row["claimed_by"] == worker_id
-            )
+            if row["status"] != JobStatus.RUNNING.value:
+                return False
+            if row["claimed_by"] != worker_id:
+                return False
+            if row.get("claim_token") != claim_token:
+                return False
+            lease_dt = _from_ts(row.get("lease_expires_at"))
+            if lease_dt is None or lease_dt <= check_now:
+                return False
+            return True
 
     def requeue_job(self, job_id: str) -> MigrationJob:
         """Requeues a failed or needs_review job back to queued without erasing prior audit history."""
@@ -579,6 +645,7 @@ class JobRepository:
                 UPDATE migration_jobs
                 SET status = ?,
                     claimed_by = NULL,
+                    claim_token = NULL,
                     lease_expires_at = NULL,
                     updated_at = ?
                 WHERE id = ?
@@ -619,6 +686,8 @@ class JobRepository:
         pull_request: Optional[dict[str, Any]] = None,
         clear_lease: bool = True,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> MigrationJob:
         """Validates and executes a state transition, optional PR write, and audit event."""
         with self.db.transaction() as tx:
@@ -645,7 +714,27 @@ class JobRepository:
                     f"not '{expected_claimed_by}'"
                 )
 
+            if (
+                expected_claim_token is not None
+                and current_row.get("claim_token") != expected_claim_token
+            ):
+                raise LeaseLostError(
+                    f"Fencing claim_token mismatch for job '{job_id}'; stale worker transition rejected."
+                )
+
             current_status = JobStatus(current_row["status"])
+            if (
+                current_status == JobStatus.RUNNING
+                and (expected_claimed_by is not None or expected_claim_token is not None)
+            ):
+                check_now = _from_ts(now) if now is not None else _utc_now()
+                assert check_now is not None
+                lease_dt = _from_ts(current_row.get("lease_expires_at"))
+                if lease_dt is None or lease_dt <= check_now:
+                    raise LeaseLostError(
+                        f"Lease expired for job '{job_id}' before transition to '{target_status.value}'."
+                    )
+
             if current_status not in allowed_from:
                 raise InvalidJobTransitionError(
                     f"Invalid transition for job '{job_id}': "
@@ -951,6 +1040,8 @@ class JobRepository:
         new_spec_source: Optional[str] = None,
         retrieved_at: Optional[datetime] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> Optional[MigrationJob]:
         """Persists fetched spec snapshots and updates provenance columns on migration_jobs."""
         ts_dt = retrieved_at or _utc_now()
@@ -973,6 +1064,19 @@ class JobRepository:
                 and current_row["claimed_by"] != expected_claimed_by
             ):
                 return None
+            if (
+                expected_claim_token is not None
+                and current_row.get("claim_token") != expected_claim_token
+            ):
+                return None
+            if expected_claimed_by is not None or expected_claim_token is not None:
+                if current_row["status"] != JobStatus.RUNNING.value:
+                    return None
+                check_now = _from_ts(now) if now is not None else _utc_now()
+                assert check_now is not None
+                lease_dt = _from_ts(current_row.get("lease_expires_at"))
+                if lease_dt is None or lease_dt <= check_now:
+                    return None
 
             existing_old = current_row.get("old_spec_sha256")
             existing_new = current_row.get("new_spec_sha256")

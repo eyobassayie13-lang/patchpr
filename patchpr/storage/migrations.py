@@ -139,6 +139,18 @@ def _apply_0003_jobs_cursor_pagination_index(tx: Transaction, backend: str) -> N
     )
 
 
+def _apply_0004_claim_token_fencing(tx: Transaction, backend: str) -> None:
+    if backend == "postgres":
+        tx.execute("ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS claim_token TEXT")
+    else:
+        existing_cols = {
+            str(r["name"])
+            for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
+        }
+        if "claim_token" not in existing_cols:
+            tx.execute("ALTER TABLE migration_jobs ADD COLUMN claim_token TEXT")
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -154,6 +166,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0003_jobs_cursor_pagination_index",
         description="Add composite (created_at DESC, id DESC) index for cursor pagination",
         apply=_apply_0003_jobs_cursor_pagination_index,
+    ),
+    SchemaMigration(
+        version="0004_claim_token_fencing",
+        description="Add fencing claim_token column to migration_jobs for per-claim lease ownership",
+        apply=_apply_0004_claim_token_fencing,
     ),
 )
 

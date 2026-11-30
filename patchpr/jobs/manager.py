@@ -120,6 +120,8 @@ class JobManager:
         new_spec_source: Optional[str] = None,
         retrieved_at: Optional[datetime] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> Optional[MigrationJob]:
         """Persists fetched spec snapshots and updates job provenance."""
         return self.repository.record_spec_provenance(
@@ -132,26 +134,41 @@ class JobManager:
             new_spec_source=new_spec_source,
             retrieved_at=retrieved_at,
             expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
         )
 
     def renew_job_lease(
         self,
         job_id: str,
         worker_id: str,
+        claim_token: str,
         lease_seconds: int = 300,
         now: Optional[datetime] = None,
     ) -> bool:
-        """Atomically extends a running job's lease only if owned by worker_id."""
+        """Atomically extends a running job's lease only if unexpired and owned by (worker_id, claim_token)."""
         return self.repository.renew_job_lease(
             job_id=job_id,
             worker_id=worker_id,
+            claim_token=claim_token,
             lease_seconds=lease_seconds,
             now=now,
         )
 
-    def verify_lease_ownership(self, job_id: str, worker_id: str) -> bool:
-        """Returns True iff job_id is running and owned by worker_id."""
-        return self.repository.verify_lease_ownership(job_id=job_id, worker_id=worker_id)
+    def verify_lease_ownership(
+        self,
+        job_id: str,
+        worker_id: str,
+        claim_token: str,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Returns True iff job_id is running, unexpired, and owned by (worker_id, claim_token)."""
+        return self.repository.verify_lease_ownership(
+            job_id=job_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            now=now,
+        )
 
     def requeue_job(self, job_id: str) -> MigrationJob:
         """Requeues a failed or needs_review job back to queued."""
@@ -163,6 +180,8 @@ class JobManager:
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
         migration_branch: Optional[str] = None,
         old_spec_sha256: Optional[str] = None,
         new_spec_sha256: Optional[str] = None,
@@ -181,6 +200,8 @@ class JobManager:
             new_spec_sha256=new_spec_sha256,
             spec_retrieved_at=spec_retrieved_at,
             expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
         )
 
     def mark_pr_created(
@@ -191,6 +212,8 @@ class JobManager:
         branch_name: str,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
         migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Records pull request metadata and transitions a verified job to pr_created."""
@@ -221,6 +244,8 @@ class JobManager:
                 "status": "open",
             },
             expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
         )
 
     def mark_needs_review(
@@ -231,6 +256,8 @@ class JobManager:
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
         migration_branch: Optional[str] = None,
         old_spec_sha256: Optional[str] = None,
         new_spec_sha256: Optional[str] = None,
@@ -256,6 +283,8 @@ class JobManager:
             new_spec_sha256=new_spec_sha256,
             spec_retrieved_at=spec_retrieved_at,
             expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
         )
 
     def mark_failed(
@@ -266,6 +295,8 @@ class JobManager:
         commit_sha: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
         expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
         migration_branch: Optional[str] = None,
     ) -> MigrationJob:
         """Transitions a job to failed while preserving prior append-only events."""
@@ -292,4 +323,6 @@ class JobManager:
             commit_sha=commit_sha,
             migration_branch=migration_branch,
             expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
         )

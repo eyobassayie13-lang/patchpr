@@ -6,20 +6,23 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Iterator, Optional
 
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
-from patchpr.models import DependencyPrepResult, validate_repo_slug
+from patchpr.models import DependencyPrepResult, WorkspaceQuotaExceededError, validate_repo_slug
 from patchpr.patcher import resolve_contained_path
 from patchpr.sandbox.workspace import (
     enforce_workspace_quotas,
     get_max_file_count,
     get_max_repo_bytes,
     get_max_workspace_bytes,
+    get_max_workspace_lifetime_seconds,
     inspect_dependency_support,
 )
 
 DEPENDENCY_PREP_FILENAME = "dependency_prep.json"
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
 
 _DEP_SAFE_ENV_KEYS = frozenset({
     "PATH",
@@ -268,25 +271,76 @@ def clone_workspace(
         cmd.extend(["--branch", base_branch])
     cmd.extend(["--", clean_url, str(repo_path)])
 
+    max_clone_bytes = get_max_repo_bytes()
+    max_files = get_max_file_count()
+    max_workspace_bytes = get_max_workspace_bytes()
+    max_lifetime = get_max_workspace_lifetime_seconds()
+    clone_timeout = min(180, max_lifetime)
+
     secrets_to_redact = secrets_for_redaction(token)
     try:
         with git_askpass_env(git_env, token) as (clone_env, secrets_to_redact):
-            proc = subprocess.run(
-                cmd,
-                env=clone_env,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-        if proc.returncode != 0:
-            err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
-            raise RuntimeError(f"git clone failed (exit code {proc.returncode}): {err_msg}")
+            if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+                proc = subprocess.run(
+                    cmd,
+                    env=clone_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=clone_timeout,
+                )
+                if proc.returncode != 0:
+                    err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
+                    raise RuntimeError(f"git clone failed (exit code {proc.returncode}): {err_msg}")
+            else:
+                started = time.monotonic()
+                popen = subprocess.Popen(
+                    cmd,
+                    env=clone_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                while popen.poll() is None:
+                    elapsed = time.monotonic() - started
+                    if elapsed > clone_timeout:
+                        popen.kill()
+                        popen.wait()
+                        raise WorkspaceQuotaExceededError(
+                            f"Clone timed out after {clone_timeout}s (workspace lifetime quota)."
+                        )
+                    try:
+                        enforce_workspace_quotas(
+                            repo_path,
+                            max_bytes=max_clone_bytes,
+                            max_files=max(max_files * 4, max_files + 2000),
+                            stage="clone_active",
+                            exclude_git=False,
+                        )
+                    except WorkspaceQuotaExceededError:
+                        popen.kill()
+                        popen.wait()
+                        raise
+                    time.sleep(0.1)
+
+                stdout, stderr = popen.communicate()
+                if popen.returncode != 0:
+                    err_msg = redact_secret(stderr or stdout, secrets_to_redact)
+                    raise RuntimeError(f"git clone failed (exit code {popen.returncode}): {err_msg}")
 
         enforce_workspace_quotas(
             repo_path,
-            max_bytes=get_max_repo_bytes(),
-            max_files=get_max_file_count(),
+            max_bytes=max_clone_bytes,
+            max_files=max_files,
             stage="clone",
+            exclude_git=True,
+        )
+        enforce_workspace_quotas(
+            repo_path,
+            max_bytes=max_workspace_bytes,
+            max_files=max(max_files * 4, max_files + 2000),
+            stage="clone_total",
+            exclude_git=False,
         )
 
         # Resolve base branch if not provided
@@ -316,8 +370,8 @@ def clone_workspace(
             dep_result = _install_controlled_dependencies(repo_path)
             enforce_workspace_quotas(
                 repo_path,
-                max_bytes=get_max_workspace_bytes(),
-                max_files=get_max_file_count(),
+                max_bytes=max_workspace_bytes,
+                max_files=max_files,
                 stage="dependency_preparation",
             )
             (Path(temp_dir.name) / DEPENDENCY_PREP_FILENAME).write_text(

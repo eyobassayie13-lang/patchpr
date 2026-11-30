@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Optional
 
 from patchpr.models import DependencyPrepResult, WorkspaceQuotaExceededError
@@ -19,8 +20,10 @@ from patchpr.sandbox.executor import (
 )
 
 DEFAULT_MAX_REPO_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_CLONE_MB = 100
 DEFAULT_MAX_FILE_COUNT = 10_000
 DEFAULT_MAX_WORKSPACE_BYTES = 300 * 1024 * 1024
+DEFAULT_MAX_WORKSPACE_LIFETIME_SECONDS = 600
 
 IGNORED_WORKSPACE_NAMES = frozenset({
     ".git",
@@ -78,8 +81,14 @@ def _resolve_positive_int_env(name: str, default: int) -> int:
 
 
 def get_max_repo_bytes() -> int:
-    """Returns configured PATCHPR_MAX_REPO_BYTES (default 100 MB)."""
-    return _resolve_positive_int_env("PATCHPR_MAX_REPO_BYTES", DEFAULT_MAX_REPO_BYTES)
+    """Returns configured PATCHPR_MAX_REPO_BYTES or PATCHPR_MAX_CLONE_MB * 1 MiB (default 100 MB)."""
+    raw_bytes = os.environ.get("PATCHPR_MAX_REPO_BYTES", "").strip()
+    if raw_bytes:
+        return _resolve_positive_int_env("PATCHPR_MAX_REPO_BYTES", DEFAULT_MAX_REPO_BYTES)
+    raw_mb = os.environ.get("PATCHPR_MAX_CLONE_MB", "").strip()
+    if raw_mb:
+        return _resolve_positive_int_env("PATCHPR_MAX_CLONE_MB", DEFAULT_MAX_CLONE_MB) * 1024 * 1024
+    return DEFAULT_MAX_REPO_BYTES
 
 
 def get_max_file_count() -> int:
@@ -90,6 +99,14 @@ def get_max_file_count() -> int:
 def get_max_workspace_bytes() -> int:
     """Returns configured PATCHPR_MAX_WORKSPACE_BYTES (default 300 MB)."""
     return _resolve_positive_int_env("PATCHPR_MAX_WORKSPACE_BYTES", DEFAULT_MAX_WORKSPACE_BYTES)
+
+
+def get_max_workspace_lifetime_seconds() -> int:
+    """Returns configured PATCHPR_MAX_WORKSPACE_LIFETIME_SECONDS (default 600s)."""
+    return _resolve_positive_int_env(
+        "PATCHPR_MAX_WORKSPACE_LIFETIME_SECONDS",
+        DEFAULT_MAX_WORKSPACE_LIFETIME_SECONDS,
+    )
 
 
 def enforce_workspace_quotas(
@@ -425,6 +442,7 @@ class SandboxWorkspace:
         repo_path: Path,
         mode: str = "local",
         image: Optional[str] = None,
+        max_workspace_lifetime_seconds: Optional[int] = None,
     ) -> None:
         self.repo_path = Path(repo_path).resolve()
         self.mode = mode.strip().lower()
@@ -434,11 +452,34 @@ class SandboxWorkspace:
             )
         env_image = os.environ.get("PATCHPR_SANDBOX_IMAGE", "").strip()
         self.image = (image or env_image or DEFAULT_DOCKER_IMAGE).strip()
+        self.max_workspace_lifetime_seconds = (
+            max_workspace_lifetime_seconds
+            if max_workspace_lifetime_seconds is not None
+            else get_max_workspace_lifetime_seconds()
+        )
+        self._entered_at: Optional[float] = None
         self._root_dir: Optional[Path] = None
         self.workspace_path: Optional[Path] = None
 
+    def remaining_lifetime_seconds(self) -> float:
+        """Returns seconds left before workspace lifetime budget expires."""
+        if self._entered_at is None:
+            return float(self.max_workspace_lifetime_seconds)
+        elapsed = time.monotonic() - self._entered_at
+        return float(self.max_workspace_lifetime_seconds) - elapsed
+
+    def enforce_lifetime(self, stage: str = "sandbox") -> float:
+        """Raises WorkspaceQuotaExceededError if the workspace outlived its lifetime budget."""
+        remaining = self.remaining_lifetime_seconds()
+        if remaining <= 0:
+            raise WorkspaceQuotaExceededError(
+                f"Workspace lifetime quota ({self.max_workspace_lifetime_seconds}s) exceeded at stage '{stage}'."
+            )
+        return remaining
+
     def __enter__(self) -> Path:
         # Keep outer temp dir 0o700; in docker mode inner workspace dir is chmodded 0o777 for UID 10001.
+        self._entered_at = time.monotonic()
         self._root_dir = Path(tempfile.mkdtemp(prefix="patchpr-sbx-"))
         try:
             workspace = (

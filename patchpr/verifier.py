@@ -401,7 +401,9 @@ def verify_in_sandbox(
                 f"   📦 Copying repository to isolated sandbox (attempt {attempt + 1}, mode={mode})...",
                 flush=True,
             )
-            with SandboxWorkspace(resolved_repo, mode=mode) as sandbox_path:
+            ws = SandboxWorkspace(resolved_repo, mode=mode)
+            with ws as sandbox_path:
+                ws.enforce_lifetime("sandbox_pre_verify")
                 edit_errors: list[str] = []
                 applied = apply_edits_safely(sandbox_path, current_edits, errors=edit_errors)
                 last_applied = applied
@@ -437,9 +439,16 @@ def verify_in_sandbox(
                 )
 
                 for name, cwd, cmd in verifiers:
+                    remaining_s = ws.enforce_lifetime("sandbox_verify")
+                    exec_timeout = max(1, min(60, int(remaining_s)))
                     print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
                     t0 = time.perf_counter()
-                    exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path)
+                    exec_res = executor.execute(
+                        cmd,
+                        cwd,
+                        sandbox_path=sandbox_path,
+                        timeout=exec_timeout,
+                    )
                     duration = round(time.perf_counter() - t0, 4)
                     v_passed = exec_res.returncode == 0 and not exec_res.timed_out
                     v_output = exec_res.output

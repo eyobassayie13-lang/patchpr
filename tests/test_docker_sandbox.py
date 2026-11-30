@@ -1,6 +1,7 @@
 """Offline unit and ADR-002 security tests for PatchPR's Docker & Local sandbox."""
 
 import ast
+import io
 import json
 import os
 from pathlib import Path
@@ -42,8 +43,42 @@ def _extract_env_pairs(argv: list[str]) -> list[str]:
     return pairs
 
 
+def _make_fake_popen(
+    *,
+    returncode: int = 0,
+    stdout: bytes = b"",
+    stderr: bytes = b"",
+    timeout_exc: subprocess.TimeoutExpired | None = None,
+    pid: int = 999999,
+):
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):
+            self.pid = pid
+            self.argv = argv
+            self.kwargs = kwargs
+            self.stdout = io.BytesIO(stdout)
+            self.stderr = io.BytesIO(stderr)
+            self._rc = returncode
+
+        def wait(self, timeout=None):
+            if timeout_exc is not None:
+                raise timeout_exc
+            return self._rc
+
+        def poll(self):
+            return None if timeout_exc is not None else self._rc
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    return _FakePopen
+
+
 def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Mocks subprocess.run and asserts exact ADR-002 security flags and zero leaked secrets."""
+    """Mocks subprocess.run/Popen and asserts exact ADR-002 security flags and zero leaked secrets."""
     workspace = tmp_path / "ws"
     subproj = workspace / "backend"
     subproj.mkdir(parents=True)
@@ -63,15 +98,23 @@ def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
 
-    recorded_calls: list[tuple[list[str], dict]] = []
+    recorded_run_calls: list[tuple[list[str], dict]] = []
+    recorded_popen_calls: list[tuple[list[str], dict]] = []
 
     def fake_run(argv, **kwargs):
-        recorded_calls.append((list(argv), dict(kwargs)))
+        recorded_run_calls.append((list(argv), dict(kwargs)))
         if argv[:2] == ["docker", "info"]:
             return subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr="")
-        return subprocess.CompletedProcess(argv, 0, stdout="2 passed\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    fake_popen_cls = _make_fake_popen(returncode=0, stdout=b"2 passed\n", stderr=b"")
+
+    def fake_popen(argv, **kwargs):
+        recorded_popen_calls.append((list(argv), dict(kwargs)))
+        return fake_popen_cls(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     executor = DockerSandboxExecutor()
     result = executor.execute(
@@ -83,13 +126,11 @@ def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: 
 
     assert result == ExecutionResult(returncode=0, output="2 passed\n", timed_out=False)
 
-    run_calls = [(argv, kw) for argv, kw in recorded_calls if argv[:2] == ["docker", "run"]]
-    assert len(run_calls) == 1
-    argv, kwargs = run_calls[0]
+    assert len(recorded_popen_calls) == 1
+    argv, kwargs = recorded_popen_calls[0]
 
     # Never shell=True on host
     assert kwargs["shell"] is False
-    assert kwargs["timeout"] == 45
     assert "env" not in kwargs  # does not pass host secrets dict directly
 
     # Required ADR-002 flags
@@ -108,9 +149,10 @@ def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: 
 
     assert argv[argv.index("--name") + 1].startswith("patchpr-sbx-")
     assert argv[argv.index("--tmpfs") + 1] == "/tmp:rw,noexec,nosuid,size=64m"
+    assert any(tok.startswith("/workspace:rw,exec,nosuid,nodev,size=128m") for tok in argv)
     assert argv[argv.index("--user") + 1] == "10001:10001"
-    assert argv[argv.index("-v") + 1] == f"{workspace.resolve()}:/workspace:rw"
-    assert argv[argv.index("-w") + 1] == "/workspace/backend"
+    assert argv[argv.index("-v") + 1] == f"{workspace.resolve()}:/workspace_src:ro"
+    assert argv[argv.index("-w") + 1] == "/workspace"
 
     # Only minimal safe -e vars (including tmpfs cache redirects for pytest & npm)
     env_pairs = _extract_env_pairs(argv)
@@ -122,9 +164,13 @@ def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: 
         "npm_config_cache=/tmp/.npm",
     }
 
-    # Image and rewritten container command
+    # Image and wrapped container command referencing subproj & python -m pytest
     img_idx = argv.index("custom-patchpr-sandbox:v1")
-    assert argv[img_idx + 1 :] == ["sh", "-c", "python -m pytest"]
+    assert argv[img_idx + 1 : img_idx + 3] == ["sh", "-c"]
+    wrapped = argv[img_idx + 3]
+    assert "/workspace_src" in wrapped
+    assert "cd /workspace/backend" in wrapped
+    assert "python -m pytest" in wrapped
 
     # Zero host secrets anywhere in argv
     joined_argv = " ".join(argv)
@@ -176,11 +222,14 @@ def test_docker_mode_fails_closed_when_docker_missing(tmp_path: Path, monkeypatc
     def fake_run_125(argv, **kwargs):
         if argv[:2] == ["docker", "info"]:
             return subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr="")
-        if argv[:2] == ["docker", "run"]:
-            return subprocess.CompletedProcess(argv, 125, stdout="", stderr="Unable to find image")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run_125)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_popen(returncode=125, stdout=b"", stderr=b"Unable to find image"),
+    )
     with pytest.raises(RuntimeError, match="125"):
         DockerSandboxExecutor().execute("pytest", repo, repo)
 
@@ -200,23 +249,29 @@ def test_docker_timeout_forces_container_removal(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
 
     calls: list[tuple[list[str], dict]] = []
+    popen_calls: list[list[str]] = []
 
     def fake_run(argv, **kwargs):
         calls.append((list(argv), dict(kwargs)))
         if argv[:2] == ["docker", "info"]:
             return subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr="")
-        if argv[:2] == ["docker", "run"]:
-            raise subprocess.TimeoutExpired(
+        if argv[:3] == ["docker", "rm", "-f"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected docker command: {argv}")
+
+    def fake_popen(argv, **kwargs):
+        popen_calls.append(list(argv))
+        return _make_fake_popen(
+            timeout_exc=subprocess.TimeoutExpired(
                 cmd=argv,
                 timeout=30,
                 output=b"partial stdout",
                 stderr=b"partial stderr",
             )
-        if argv[:3] == ["docker", "rm", "-f"]:
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-        raise AssertionError(f"Unexpected docker command: {argv}")
+        )(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     res = DockerSandboxExecutor().execute("python -m pytest", repo, repo, timeout=30)
     assert res.timed_out is True
@@ -224,17 +279,17 @@ def test_docker_timeout_forces_container_removal(tmp_path: Path, monkeypatch: py
     assert "timed out after 30s" in res.output
     assert "partial stdout" in res.output
 
-    run_calls = [argv for argv, _ in calls if argv[:2] == ["docker", "run"]]
     rm_calls = [(argv, kw) for argv, kw in calls if argv[:3] == ["docker", "rm", "-f"]]
-    assert len(run_calls) == 1
-    assert len(rm_calls) == 1
+    assert len(popen_calls) == 1
+    assert len(rm_calls) >= 1
 
-    container_name = run_calls[0][run_calls[0].index("--name") + 1]
+    container_name = popen_calls[0][popen_calls[0].index("--name") + 1]
     assert rm_calls[0][0] == ["docker", "rm", "-f", container_name]
     assert rm_calls[0][1]["shell"] is False
 
     # Verify verify_in_sandbox does not apply edits when container times out
     calls.clear()
+    popen_calls.clear()
     edit = PatchEdit(file_path="app.py", search_block="x = 1", replace_block="x = 2")
     mig = verify_in_sandbox(
         repo_path=repo,
@@ -253,14 +308,15 @@ def test_docker_timeout_forces_container_removal(tmp_path: Path, monkeypatch: py
 def test_output_truncation_prevents_memory_exhaustion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Asserts huge >64 KB stdout/stderr is truncated cleanly and secrets are redacted."""
     monkeypatch.setenv("GROQ_API_KEY", "gsk_leaky_secret_token_999999999")
-    huge_stdout = ("A" * 90_000) + "\ngsk_leaky_secret_token_999999999\n"
-    huge_stderr = "B" * 90_000
+    huge_stdout = (("A" * 90_000) + "\ngsk_leaky_secret_token_999999999\n").encode("utf-8")
+    huge_stderr = ("B" * 90_000).encode("utf-8")
 
     # 1. LocalSubprocessExecutor
-    def fake_local_run(*args, **kwargs):
-        return subprocess.CompletedProcess(args[0], 1, stdout=huge_stdout, stderr=huge_stderr)
-
-    monkeypatch.setattr(subprocess, "run", fake_local_run)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_popen(returncode=1, stdout=huge_stdout, stderr=huge_stderr),
+    )
     local_res = LocalSubprocessExecutor().execute("echo big", tmp_path, tmp_path)
     assert len(local_res.output.encode("utf-8")) <= MAX_OUTPUT_BYTES
     assert "truncated" in local_res.output
@@ -268,13 +324,16 @@ def test_output_truncation_prevents_memory_exhaustion(tmp_path: Path, monkeypatc
 
     # 2. DockerSandboxExecutor
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
-
-    def fake_docker_run(argv, **kwargs):
-        if argv[:2] == ["docker", "info"]:
-            return subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr="")
-        return subprocess.CompletedProcess(argv, 1, stdout=huge_stdout, stderr=huge_stderr)
-
-    monkeypatch.setattr(subprocess, "run", fake_docker_run)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_popen(returncode=1, stdout=huge_stdout, stderr=huge_stderr),
+    )
     docker_res = DockerSandboxExecutor().execute("pytest", tmp_path, tmp_path)
     assert len(docker_res.output.encode("utf-8")) <= MAX_OUTPUT_BYTES
     assert "truncated" in docker_res.output
@@ -476,16 +535,21 @@ def test_verify_in_sandbox_docker_mode_applies_verified_edits(tmp_path: Path, mo
     def fake_run(argv, **kwargs):
         if argv[:2] == ["docker", "info"]:
             return subprocess.CompletedProcess(argv, 0, stdout="29.0.0\n", stderr="")
-        if argv[:2] == ["docker", "run"]:
-            mount = argv[argv.index("-v") + 1]
-            ws_dir = Path(mount.split(":", 1)[0])
-            observed_mounts.append((ws_dir / "client.py").read_text(encoding="utf-8"))
-            assert argv[argv.index("-w") + 1] == "/workspace"
-            assert argv[-3:] == ["sh", "-c", "python -m pytest"]
-            return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
         raise AssertionError(f"Unexpected command: {argv}")
 
+    def fake_popen(argv, **kwargs):
+        assert argv[:2] == ["docker", "run"]
+        mount = argv[argv.index("-v") + 1]
+        assert mount.endswith(":/workspace_src:ro")
+        ws_dir = Path(mount.split(":", 1)[0])
+        observed_mounts.append((ws_dir / "client.py").read_text(encoding="utf-8"))
+        assert argv[argv.index("-w") + 1] == "/workspace"
+        assert argv[-3:-1] == ["sh", "-c"]
+        assert "python -m pytest" in argv[-1]
+        return _make_fake_popen(returncode=0, stdout=b"1 passed\n")(argv, **kwargs)
+
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     edit = PatchEdit(
         file_path="client.py",
@@ -801,3 +865,48 @@ def test_docker_workspace_preserves_controlled_deps_without_host_symlinks(
         assert not any(f.startswith(("node_modules/", ".patchpr_pydeps/")) or f in ("node_modules", ".patchpr_pydeps") for f in committed_files)
     finally:
         td.cleanup()
+
+
+def test_streaming_executor_kills_runaway_output_without_memory_spike(tmp_path: Path):
+    """Spawns a real >3 MB stdout generator and verifies early kill, 64 KB cap, and non-zero exit."""
+    bomb_cmd = (
+        f'"{sys.executable}" -c '
+        '"import sys; chunk = b\'X\' * 65536; '
+        '[sys.stdout.buffer.write(chunk) or sys.stdout.buffer.flush() for _ in range(64)]"'
+    )
+    res = LocalSubprocessExecutor().execute(bomb_cmd, tmp_path, tmp_path, timeout=30)
+    assert res.returncode != 0
+    assert res.timed_out is False
+    assert "[OUTPUT TRUNCATED / LIMIT EXCEEDED]" in res.output
+    assert len(res.output.encode("utf-8")) <= MAX_OUTPUT_BYTES
+
+
+def test_docker_executor_mounts_host_ro_and_bounded_tmpfs_workspace(tmp_path: Path):
+    """Asserts docker run mounts host workspace :ro at /workspace_src and bounds /workspace tmpfs."""
+    ws = tmp_path / "ws"
+    sub = ws / "packages" / "api"
+    sub.mkdir(parents=True)
+
+    argv = DockerSandboxExecutor(check_daemon=False, max_workspace_mb=128)._build_docker_run_argv(
+        container_name="patchpr-sbx-ro-test",
+        container_cmd="python -m pytest",
+        working_dir=sub,
+        sandbox_path=ws,
+    )
+
+    mount_specs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "-v"]
+    assert mount_specs == [f"{ws.resolve()}:/workspace_src:ro"]
+    assert not any(":rw" in m for m in mount_specs)
+
+    tmpfs_specs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--tmpfs"]
+    assert "/tmp:rw,noexec,nosuid,size=64m" in tmpfs_specs
+    assert any(
+        spec.startswith("/workspace:rw,exec,nosuid,nodev,size=128m")
+        for spec in tmpfs_specs
+    )
+    assert argv[argv.index("-w") + 1] == "/workspace"
+    wrapped = argv[-1]
+    assert "/workspace_src" in wrapped
+    assert "/workspace/" in wrapped
+    assert "cd /workspace/packages/api" in wrapped
+    assert "python -m pytest" in wrapped

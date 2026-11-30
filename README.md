@@ -94,7 +94,7 @@ patchpr-worker --once --sandbox docker
 ```
 
 Endpoints exposed by the gateway:
-- `GET /health`
+- `GET /health` (liveness) and `GET /health/ready` (DB + schema readiness)
 - `POST /webhooks/github` (HMAC-SHA256 `X-Hub-Signature-256` + `X-GitHub-Delivery` deduplication)
 - `GET /jobs`, `GET /jobs/{job_id}`, `POST /jobs`, `POST /jobs/{job_id}/retry` (Bearer `PATCHPR_API_KEY` auth)
 
@@ -128,3 +128,7 @@ Use `--sandbox docker` (default for `github-pr` and `patchpr-worker`) or set `PA
   pytest -m docker_live -v
   PATCHPR_TEST_DATABASE_URL="postgresql://..." pytest -m postgres_live -v
   ```
+
+## License
+
+Proprietary — All Rights Reserved. See [LICENSE](LICENSE) for terms.

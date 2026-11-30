@@ -16,9 +16,11 @@ from patchpr.models import (
     BreakingChange,
     CheckResult,
     CodeTarget,
+    DependencyPrepResult,
     MigrationOutcome,
     MigrationResult,
     PatchEdit,
+    WorkspaceQuotaExceededError,
 )
 from patchpr.patcher import apply_edits_safely, generate_patches, resolve_contained_path
 from patchpr.sandbox.executor import (
@@ -30,7 +32,16 @@ from patchpr.sandbox.executor import (
     create_executor,
     resolve_sandbox_mode,
 )
-from patchpr.sandbox.workspace import SandboxWorkspace, copy_repo_to_sandbox
+from patchpr.sandbox.workspace import (
+    SandboxWorkspace,
+    copy_repo_to_sandbox,
+    detect_missing_dependency_error,
+    enforce_workspace_quotas,
+    get_max_file_count,
+    get_max_workspace_bytes,
+    has_node_lifecycle_build_scripts,
+    inspect_dependency_support,
+)
 
 
 def _copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
@@ -334,6 +345,7 @@ def verify_in_sandbox(
     max_retries: int = 1,
     apply_to_repo: bool = False,
     sandbox_mode: Optional[str] = None,
+    dependency_prep: Optional[DependencyPrepResult] = None,
 ) -> MigrationResult:
     """Verifies edits inside an isolated sandbox with automatic 1-shot retry on failure."""
     resolved_repo = Path(repo_path).resolve()
@@ -350,7 +362,40 @@ def verify_in_sandbox(
     last_outcome = MigrationOutcome.VERIFICATION_FAILED
     diff_str = ""
 
-    while attempt <= max_retries:
+    active_dep_prep = (
+        dependency_prep
+        if dependency_prep is not None
+        else inspect_dependency_support(resolved_repo)
+    )
+    should_verify = True
+    if not active_dep_prep.supported:
+        should_verify = False
+        last_output = active_dep_prep.summary
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+        last_checks = [
+            CheckResult(
+                name="dependency_preparation",
+                status="skipped",
+                command=None,
+                duration_seconds=0.0,
+                output_summary=_summarize_check_output(active_dep_prep.summary),
+            )
+        ]
+    elif dependency_prep is not None and not dependency_prep.complete:
+        should_verify = False
+        last_output = dependency_prep.summary
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+        last_checks = [
+            CheckResult(
+                name="dependency_preparation",
+                status="failed",
+                command=None,
+                duration_seconds=0.0,
+                output_summary=_summarize_check_output(dependency_prep.summary),
+            )
+        ]
+
+    while should_verify and attempt <= max_retries:
         try:
             print(
                 f"   📦 Copying repository to isolated sandbox (attempt {attempt + 1}, mode={mode})...",
@@ -360,6 +405,13 @@ def verify_in_sandbox(
                 edit_errors: list[str] = []
                 applied = apply_edits_safely(sandbox_path, current_edits, errors=edit_errors)
                 last_applied = applied
+
+                enforce_workspace_quotas(
+                    sandbox_path,
+                    max_bytes=get_max_workspace_bytes(),
+                    max_files=get_max_file_count(),
+                    stage="sandbox_pre_verify",
+                )
 
                 active_targets = targets
                 if not active_targets and changes:
@@ -416,6 +468,54 @@ def verify_in_sandbox(
                     if not v_passed:
                         all_passed = False
                     output_parts.append(f"[{name}] {status_label}:\n{v_output}")
+
+                enforce_workspace_quotas(
+                    sandbox_path,
+                    max_bytes=get_max_workspace_bytes(),
+                    max_files=get_max_file_count(),
+                    stage="sandbox_post_verify",
+                )
+
+                dep_incomplete_failure = False
+                if not all_passed:
+                    for name, vres in verifier_results.items():
+                        if vres.get("passed"):
+                            continue
+                        missing_pkg = detect_missing_dependency_error(
+                            vres.get("output", ""), resolved_repo
+                        )
+                        if missing_pkg and (
+                            dependency_prep is None
+                            or not active_dep_prep.complete
+                            or has_node_lifecycle_build_scripts(resolved_repo)
+                        ):
+                            dep_status: Literal["failed", "skipped"] = (
+                                "skipped"
+                                if (
+                                    dependency_prep is None
+                                    and not has_node_lifecycle_build_scripts(resolved_repo)
+                                )
+                                else "failed"
+                            )
+                            dep_msg = (
+                                f"Verification check '{name}' failed due to missing third-party "
+                                f"package '{missing_pkg}' while dependency preparation was "
+                                f"{'skipped' if dep_status == 'skipped' else 'incomplete'}."
+                            )
+                            attempt_checks.append(
+                                CheckResult(
+                                    name="dependency_preparation",
+                                    status=dep_status,
+                                    command=None,
+                                    duration_seconds=0.0,
+                                    output_summary=dep_msg,
+                                )
+                            )
+                            output_parts.append(
+                                f"[dependency_preparation] {dep_status.upper()}:\n{dep_msg}"
+                            )
+                            dep_incomplete_failure = True
+                            break
 
                 # Record skipped checks for TS projects/subprojects lacking tsc & npm test
                 missing_ts_names = (
@@ -483,6 +583,13 @@ def verify_in_sandbox(
                     and all_passed
                     and (len(edit_errors) == 0)
                 )
+                if dep_incomplete_failure:
+                    last_outcome = MigrationOutcome.NEEDS_REVIEW
+                    last_passed = False
+                    last_output = "\n\n".join(output_parts)
+                    diff_str = _compute_unified_diff(resolved_repo, sandbox_path, applied)
+                    break
+
                 if not has_real_check or (
                     has_skipped_check and not has_failed_check and not any_timed_out and len(edit_errors) == 0
                 ):
@@ -592,6 +699,21 @@ def verify_in_sandbox(
                             last_output += f"\n[Patcher Retry Error: {err}]"
                             break
                 break
+        except WorkspaceQuotaExceededError as exc:
+            last_passed = False
+            last_outcome = MigrationOutcome.NEEDS_REVIEW
+            last_output = str(exc)
+            last_checks = [
+                CheckResult(
+                    name="quota_exceeded",
+                    status="failed",
+                    command=explicit_cmd,
+                    duration_seconds=0.0,
+                    output_summary=_summarize_check_output(last_output),
+                )
+            ]
+            print(f"   ❌ Workspace quota exceeded: {last_output}", flush=True)
+            break
         except subprocess.TimeoutExpired as e:
             last_passed = False
             last_outcome = MigrationOutcome.VERIFICATION_FAILED
@@ -610,7 +732,13 @@ def verify_in_sandbox(
             break
 
     # Strict verification rule: never mark VERIFIED / verification_passed=True without real checks
-    if not last_checks or all(c.status == "skipped" for c in last_checks):
+    if any(
+        c.name in ("quota_exceeded", "dependency_preparation") and c.status in ("failed", "skipped")
+        for c in last_checks
+    ):
+        last_passed = False
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+    elif not last_checks or all(c.status == "skipped" for c in last_checks):
         last_passed = False
         last_outcome = MigrationOutcome.NEEDS_REVIEW
     elif any(c.status == "skipped" for c in last_checks):

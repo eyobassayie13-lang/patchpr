@@ -80,6 +80,7 @@ class JobListResponse(BaseModel):
 
     jobs: list[MigrationJob] = Field(default_factory=list)
     count: int
+    next_cursor: Optional[str] = None
 
 
 class JobDetailResponse(BaseModel):
@@ -132,12 +133,24 @@ def _sanitize_pr(pr: Optional[PullRequestRecord]) -> Optional[PullRequestRecord]
 def list_jobs(
     request: Request,
     status_filter: Optional[JobStatus] = Query(default=None, alias="status"),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: Optional[str] = Query(default=None),
 ) -> JobListResponse:
-    """Lists recent migration jobs, optionally filtered by status and limit."""
+    """Lists migration jobs with keyset cursor pagination, optionally filtered by status."""
     manager = resolve_job_manager(request)
-    jobs = [_sanitize_job(j) for j in manager.list_jobs(status=status_filter, limit=limit)]
-    return JobListResponse(jobs=jobs, count=len(jobs))
+    try:
+        raw_jobs, next_cursor = manager.list_jobs_page(
+            status=status_filter,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_text(str(exc)) or "Invalid pagination cursor",
+        ) from exc
+    jobs = [_sanitize_job(j) for j in raw_jobs]
+    return JobListResponse(jobs=jobs, count=len(jobs), next_cursor=next_cursor)
 
 
 @router.get("/{job_id}", response_model=JobDetailResponse)

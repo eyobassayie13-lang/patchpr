@@ -789,6 +789,7 @@ def test_postgres_conninfo_normalization_and_closed_reconnect(monkeypatch: pytes
         def __init__(self) -> None:
             self.closed = 0
             self.autocommit = False
+            self.info = type("_FakeInfo", (), {"transaction_status": 0})()
 
         def cursor(self, cursor_factory=None):
             cur = MagicMock()
@@ -842,6 +843,7 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             conn.close()
 
         assert tables == {
+            "schema_migrations",
             "webhook_deliveries",
             "migration_jobs",
             "job_events",

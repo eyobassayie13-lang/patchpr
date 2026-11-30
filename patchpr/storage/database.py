@@ -1,4 +1,4 @@
-"""Database connection and backend resolution for PatchPR persistence."""
+"""Database connection, PostgreSQL pooling, and transaction management for PatchPR persistence."""
 
 from contextlib import contextmanager
 import os
@@ -8,6 +8,31 @@ import sqlite3
 import threading
 from typing import Any, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+DEFAULT_PG_POOL_MAX = 10
+
+
+def _resolve_pg_pool_max(max_pool_size: Optional[int] = None) -> int:
+    """Resolves bounded PostgreSQL connection pool size from argument or PATCHPR_DB_POOL_MAX."""
+    if max_pool_size is not None:
+        if isinstance(max_pool_size, bool) or not isinstance(max_pool_size, int) or max_pool_size < 1:
+            raise ValueError(f"max_pool_size must be a positive integer, got {max_pool_size!r}")
+        return max_pool_size
+
+    raw = os.environ.get("PATCHPR_DB_POOL_MAX", "").strip()
+    if not raw:
+        return DEFAULT_PG_POOL_MAX
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"PATCHPR_DB_POOL_MAX must be a positive integer, got {raw!r}"
+        ) from exc
+    if parsed < 1:
+        raise ValueError(
+            f"PATCHPR_DB_POOL_MAX must be a positive integer, got {raw!r}"
+        )
+    return parsed
 
 
 def normalize_postgres_url(database_url: str) -> str:
@@ -56,17 +81,21 @@ class Transaction:
 
 
 class Database:
-    """Dual PostgreSQL (psycopg2) and SQLite database connection manager."""
+    """Dual PostgreSQL (ThreadedConnectionPool) and SQLite database connection manager."""
 
     def __init__(
         self,
         database_url: Optional[str] = None,
         db_path: Optional[str | Path] = None,
+        max_pool_size: Optional[int] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._conn: Any = None
-        self._tx_depth = 0
+        self._sqlite_tx_depth = 0
+        self._pg_local = threading.local()
+        self._pg_pool: Any = None
         self._pg_dict_cursor_factory: Any = None
+        self.max_pool_size = _resolve_pg_pool_max(max_pool_size)
 
         if db_path is not None:
             self.backend = "sqlite"
@@ -101,6 +130,19 @@ class Database:
         self.db_path = env_path or str(Path(".patchpr") / "patchpr.db")
         self.database_url = None
 
+    @property
+    def _tx_depth(self) -> int:
+        if self.backend == "postgres":
+            return int(getattr(self._pg_local, "tx_depth", 0))
+        return self._sqlite_tx_depth
+
+    @_tx_depth.setter
+    def _tx_depth(self, value: int) -> None:
+        if self.backend == "postgres":
+            self._pg_local.tx_depth = value
+        else:
+            self._sqlite_tx_depth = value
+
     @classmethod
     def from_env(cls) -> "Database":
         """Constructs a Database configured from DATABASE_URL or PATCHPR_DB_PATH."""
@@ -112,17 +154,59 @@ class Database:
         closed = getattr(conn, "closed", 0)
         return type(closed) is int and closed != 0
 
-    def connect(self) -> Any:
-        """Opens (or returns the active) database connection."""
+    def _ensure_pg_pool(self) -> Any:
         with self._lock:
-            if self._conn is not None:
-                if self._is_postgres_closed(self._conn):
-                    self._conn = None
-                    self._tx_depth = 0
-                else:
-                    return self._conn
+            if self._pg_pool is not None:
+                return self._pg_pool
+            try:
+                import psycopg2  # noqa: F401
+                from psycopg2.extras import RealDictCursor
+                from psycopg2.pool import ThreadedConnectionPool
+            except ImportError as exc:
+                raise ImportError(
+                    "psycopg2-binary is required for PostgreSQL persistence. "
+                    "Install with: pip install 'patchpr[postgres]'"
+                ) from exc
 
-            if self.backend == "sqlite":
+            self._pg_dict_cursor_factory = RealDictCursor
+            self._pg_pool = ThreadedConnectionPool(
+                1,
+                self.max_pool_size,
+                self.database_url,
+            )
+            return self._pg_pool
+
+    def _checkout_pg_conn(self) -> Any:
+        pool = self._ensure_pg_pool()
+        for _ in range(self.max_pool_size + 2):
+            conn = pool.getconn()
+            if self._is_postgres_closed(conn):
+                self._release_pg_conn(conn, close=True)
+                continue
+            conn.autocommit = False
+            return conn
+        raise RuntimeError("Unable to obtain an open PostgreSQL connection from pool")
+
+    def _release_pg_conn(self, conn: Any, *, close: bool = False) -> None:
+        pool = self._pg_pool
+        if pool is None or conn is None:
+            return
+        discard = close or self._is_postgres_closed(conn)
+        try:
+            pool.putconn(conn, close=discard)
+        except Exception:
+            if not discard:
+                try:
+                    pool.putconn(conn, close=True)
+                except Exception:
+                    pass
+
+    def connect(self) -> Any:
+        """Opens (or returns an active) database connection."""
+        if self.backend == "sqlite":
+            with self._lock:
+                if self._conn is not None:
+                    return self._conn
                 assert self.db_path is not None
                 if self.db_path != ":memory:":
                     Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -137,28 +221,42 @@ class Database:
                 self._conn = conn
                 return conn
 
-            try:
-                import psycopg2
-                from psycopg2.extras import RealDictCursor
-            except ImportError as exc:
-                raise ImportError(
-                    "psycopg2-binary is required for PostgreSQL persistence. "
-                    "Install with: pip install 'patchpr[postgres]'"
-                ) from exc
+        active_pg = getattr(self._pg_local, "conn", None)
+        if active_pg is not None and not self._is_postgres_closed(active_pg):
+            return active_pg
 
-            self._pg_dict_cursor_factory = RealDictCursor
-            conn = psycopg2.connect(self.database_url)
-            conn.autocommit = False
+        with self._lock:
+            if self._conn is not None:
+                if self._is_postgres_closed(self._conn):
+                    self._release_pg_conn(self._conn, close=True)
+                    self._conn = None
+                else:
+                    return self._conn
+            conn = self._checkout_pg_conn()
             self._conn = conn
             return conn
 
     def close(self) -> None:
-        """Closes the underlying connection if open."""
+        """Closes SQLite connection or PostgreSQL connection pool if open."""
         with self._lock:
+            if self.backend == "sqlite":
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                    self._sqlite_tx_depth = 0
+                return
+
             if self._conn is not None:
-                self._conn.close()
+                self._release_pg_conn(self._conn, close=True)
                 self._conn = None
-                self._tx_depth = 0
+            if self._pg_pool is not None:
+                try:
+                    self._pg_pool.closeall()
+                except Exception:
+                    pass
+                self._pg_pool = None
+            self._pg_local.conn = None
+            self._pg_local.tx_depth = 0
 
     def __enter__(self) -> "Database":
         self.connect()
@@ -204,44 +302,94 @@ class Database:
             cur.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[Transaction]:
-        """Executes work inside an atomic transaction (with SAVEPOINT nesting)."""
+    def _sqlite_transaction(self) -> Iterator[Transaction]:
         with self._lock:
             conn = self.connect()
-            depth = self._tx_depth
+            depth = self._sqlite_tx_depth
             sp_name = f"sp_{depth}"
 
             if depth == 0:
-                if self.backend == "sqlite":
-                    self._execute_raw(conn, "BEGIN IMMEDIATE")
+                self._execute_raw(conn, "BEGIN IMMEDIATE")
             else:
                 self._execute_raw(conn, f"SAVEPOINT {sp_name}")
 
-            self._tx_depth += 1
+            self._sqlite_tx_depth += 1
             try:
                 yield Transaction(self, conn)
             except BaseException:
-                self._tx_depth -= 1
+                self._sqlite_tx_depth -= 1
                 if depth == 0:
                     try:
-                        if self._is_postgres_closed(conn):
-                            self._conn = None
-                        else:
-                            conn.rollback()
+                        conn.rollback()
                     except Exception:
-                        self._conn = None
+                        pass
                 else:
                     try:
                         self._execute_raw(conn, f"ROLLBACK TO SAVEPOINT {sp_name}")
                         self._execute_raw(conn, f"RELEASE SAVEPOINT {sp_name}")
                     except Exception:
-                        if self._is_postgres_closed(conn):
-                            self._conn = None
-                            self._tx_depth = 0
+                        pass
                 raise
             else:
-                self._tx_depth -= 1
+                self._sqlite_tx_depth -= 1
                 if depth == 0:
                     conn.commit()
                 else:
                     self._execute_raw(conn, f"RELEASE SAVEPOINT {sp_name}")
+
+    @contextmanager
+    def _postgres_transaction(self) -> Iterator[Transaction]:
+        active_conn = getattr(self._pg_local, "conn", None)
+        depth = int(getattr(self._pg_local, "tx_depth", 0))
+
+        if depth == 0:
+            conn = self._checkout_pg_conn()
+            self._pg_local.conn = conn
+            self._pg_local.tx_depth = 1
+            broken = False
+            try:
+                yield Transaction(self, conn)
+                conn.commit()
+            except BaseException:
+                broken = self._is_postgres_closed(conn)
+                if not broken:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        broken = True
+                raise
+            finally:
+                self._pg_local.conn = None
+                self._pg_local.tx_depth = 0
+                self._release_pg_conn(conn, close=broken)
+            return
+
+        assert active_conn is not None
+        sp_name = f"sp_{depth}"
+        self._execute_raw(active_conn, f"SAVEPOINT {sp_name}")
+        self._pg_local.tx_depth = depth + 1
+        try:
+            yield Transaction(self, active_conn)
+        except BaseException:
+            self._pg_local.tx_depth = depth
+            try:
+                self._execute_raw(active_conn, f"ROLLBACK TO SAVEPOINT {sp_name}")
+                self._execute_raw(active_conn, f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                if self._is_postgres_closed(active_conn):
+                    self._pg_local.conn = None
+                    self._pg_local.tx_depth = 0
+            raise
+        else:
+            self._pg_local.tx_depth = depth
+            self._execute_raw(active_conn, f"RELEASE SAVEPOINT {sp_name}")
+
+    @contextmanager
+    def transaction(self) -> Iterator[Transaction]:
+        """Executes work inside an atomic transaction (with SAVEPOINT nesting)."""
+        if self.backend == "postgres":
+            with self._postgres_transaction() as tx:
+                yield tx
+        else:
+            with self._sqlite_transaction() as tx:
+                yield tx

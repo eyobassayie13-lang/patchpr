@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
-from patchpr.models import MigrationOutcome, MigrationResult
+from patchpr.models import DependencyPrepResult, MigrationOutcome, MigrationResult
 from patchpr.patcher import generate_patches
 from patchpr.verifier import verify_in_sandbox
 
@@ -25,6 +25,7 @@ def run_pipeline(
     apply: bool = False,
     client: Any = None,
     sandbox_mode: Optional[str] = None,
+    dependency_prep: Optional[DependencyPrepResult] = None,
 ) -> MigrationResult:
     """Runs the full PatchPR pipeline: diff -> locate -> patch -> sandbox verify."""
     resolved_repo = Path(repo_path).resolve()
@@ -74,8 +75,11 @@ def run_pipeline(
 
     # Step 3: Constrained AI Patcher & Verification Sandbox
     print(f"\n{CYAN}{BOLD}🛠️  [Step 3/3] Generating AI patches and verifying in sandbox...{RESET}", flush=True)
-    initial_edits = generate_patches(changes, targets, client=client)
-    print(f"   Generated {len(initial_edits)} candidate search/replace edit(s).", flush=True)
+    if dependency_prep is not None and (not dependency_prep.supported or not dependency_prep.complete):
+        initial_edits = []
+    else:
+        initial_edits = generate_patches(changes, targets, client=client)
+        print(f"   Generated {len(initial_edits)} candidate search/replace edit(s).", flush=True)
 
     result = verify_in_sandbox(
         repo_path=resolved_repo,
@@ -87,6 +91,7 @@ def run_pipeline(
         max_retries=1,
         apply_to_repo=apply,
         sandbox_mode=sandbox_mode,
+        dependency_prep=dependency_prep,
     ).model_copy(
         update={
             "old_spec_sha256": old_spec_sha256,

@@ -69,6 +69,15 @@ class JobManager:
         """Lists migration jobs, optionally filtered by status."""
         return self.repository.list_jobs(status=status, limit=limit)
 
+    def list_jobs_page(
+        self,
+        status: Optional[JobStatus] = None,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> tuple[list[MigrationJob], Optional[str]]:
+        """Lists a cursor-paginated page of migration jobs."""
+        return self.repository.list_jobs_page(status=status, limit=limit, cursor=cursor)
+
     def get_job_events(self, job_id: str) -> list[JobEvent]:
         """Returns chronological append-only job events."""
         return self.repository.list_job_events(job_id)

@@ -177,6 +177,15 @@ class CheckResult(BaseModel):
     output_summary: Optional[str] = None
 
 
+class DependencyPrepResult(BaseModel):
+    """Outcome of repository dependency layout inspection and controlled preparation."""
+
+    supported: bool
+    complete: bool
+    detected_format: Optional[str] = None
+    summary: str
+
+
 class MigrationResult(BaseModel):
     """Result of breaking change detection, AST targeting, patching, and verification."""
 
@@ -227,6 +236,10 @@ class LeaseLostError(RuntimeError):
 
 class SpecProvenanceMismatchError(RuntimeError):
     """Raised when recorded OpenAPI spec SHA-256 provenance conflicts with new or mutated content."""
+
+
+class WorkspaceQuotaExceededError(RuntimeError):
+    """Raised when repository or sandbox workspace size or file count exceeds configured quotas."""
 
 
 class JobStatus(str, Enum):

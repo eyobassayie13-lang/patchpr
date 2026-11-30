@@ -9,8 +9,17 @@ import tempfile
 from typing import Iterator, Optional
 
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
-from patchpr.models import validate_repo_slug
+from patchpr.models import DependencyPrepResult, validate_repo_slug
 from patchpr.patcher import resolve_contained_path
+from patchpr.sandbox.workspace import (
+    enforce_workspace_quotas,
+    get_max_file_count,
+    get_max_repo_bytes,
+    get_max_workspace_bytes,
+    inspect_dependency_support,
+)
+
+DEPENDENCY_PREP_FILENAME = "dependency_prep.json"
 
 _DEP_SAFE_ENV_KEYS = frozenset({
     "PATH",
@@ -58,9 +67,25 @@ def _build_dep_install_env() -> dict[str, str]:
     return env
 
 
-def _install_controlled_dependencies(repo_path: Path) -> None:
+def load_workspace_dependency_prep(workspace_parent: Path) -> Optional[DependencyPrepResult]:
+    """Loads persisted DependencyPrepResult saved alongside a cloned repo, if present."""
+    meta_path = Path(workspace_parent) / DEPENDENCY_PREP_FILENAME
+    if not meta_path.is_file():
+        return None
+    try:
+        return DependencyPrepResult.model_validate_json(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _install_controlled_dependencies(repo_path: Path) -> DependencyPrepResult:
     """Installs workspace-local JS/Python dependencies under strict ADR-002 policy."""
+    support = inspect_dependency_support(repo_path)
+    if not support.supported:
+        return support
+
     dep_env = _build_dep_install_env()
+    installed_formats: list[str] = []
 
     if (repo_path / "package.json").is_file() and not (repo_path / "node_modules").exists():
         resolve_contained_path(repo_path, "package.json")
@@ -68,22 +93,42 @@ def _install_controlled_dependencies(repo_path: Path) -> None:
         if has_lockfile:
             resolve_contained_path(repo_path, "package-lock.json")
             npm_cmd = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+            fmt = "package-lock.json"
         else:
             npm_cmd = ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
+            fmt = "package.json"
         print(f"   📦 Installing JS dependencies via {' '.join(npm_cmd)}...", flush=True)
-        proc = subprocess.run(
-            npm_cmd,
-            cwd=repo_path,
-            env=dep_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                npm_cmd,
+                cwd=repo_path,
+                env=dep_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            err = redact_secret(str(exc))
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format=fmt,
+                summary=f"Controlled npm dependency preparation ({' '.join(npm_cmd)}) failed: {err}",
+            )
         if proc.returncode != 0:
             err = redact_secret(proc.stderr or proc.stdout)
-            raise RuntimeError(f"npm dependency install failed (exit code {proc.returncode}): {err}")
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format=fmt,
+                summary=(
+                    f"Controlled npm dependency preparation ({' '.join(npm_cmd)}) failed "
+                    f"(exit code {proc.returncode}): {err}"
+                ),
+            )
+        installed_formats.append(fmt)
 
     if (repo_path / "requirements.txt").is_file() and not (repo_path / ".patchpr_pydeps").exists():
         req_file = resolve_contained_path(repo_path, "requirements.txt")
@@ -104,19 +149,55 @@ def _install_controlled_dependencies(repo_path: Path) -> None:
             str(req_file),
         ]
         print("   📦 Installing Python wheel dependencies into .patchpr_pydeps...", flush=True)
-        proc = subprocess.run(
-            pip_cmd,
-            cwd=repo_path,
-            env=dep_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                pip_cmd,
+                cwd=repo_path,
+                env=dep_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            err = redact_secret(str(exc))
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format="requirements.txt",
+                summary=(
+                    "Controlled Python wheel preparation (pip install --no-deps --only-binary=:all:) "
+                    f"failed: {err}"
+                ),
+            )
         if proc.returncode != 0:
             err = redact_secret(proc.stderr or proc.stdout)
-            raise RuntimeError(f"pip dependency install failed (exit code {proc.returncode}): {err}")
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format="requirements.txt",
+                summary=(
+                    "Controlled Python wheel preparation (pip install --no-deps --only-binary=:all:) "
+                    f"failed (exit code {proc.returncode}): {err}"
+                ),
+            )
+        installed_formats.append("requirements.txt")
+
+    if installed_formats:
+        fmt_summary = "+".join(installed_formats)
+        return DependencyPrepResult(
+            supported=True,
+            complete=True,
+            detected_format=fmt_summary,
+            summary=f"Controlled dependency preparation succeeded ({fmt_summary}).",
+        )
+    return DependencyPrepResult(
+        supported=True,
+        complete=True,
+        detected_format=support.detected_format,
+        summary=support.summary,
+    )
 
 
 @contextmanager
@@ -182,7 +263,7 @@ def clone_workspace(
     clean_url = clone_url_override if clone_url_override else f"https://github.com/{repo_slug}.git"
     git_env = _build_git_env()
 
-    cmd = ["git", "clone", "-4"]
+    cmd = ["git", "clone", "-4", "--depth", "1", "--single-branch", "--no-tags"]
     if base_branch:
         cmd.extend(["--branch", base_branch])
     cmd.extend(["--", clean_url, str(repo_path)])
@@ -199,43 +280,55 @@ def clone_workspace(
             )
         if proc.returncode != 0:
             err_msg = redact_secret(proc.stderr or proc.stdout, secrets_to_redact)
-            temp_dir.cleanup()
             raise RuntimeError(f"git clone failed (exit code {proc.returncode}): {err_msg}")
+
+        enforce_workspace_quotas(
+            repo_path,
+            max_bytes=get_max_repo_bytes(),
+            max_files=get_max_file_count(),
+            stage="clone",
+        )
+
+        # Resolve base branch if not provided
+        resolved_branch = base_branch
+        if not resolved_branch:
+            res = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            resolved_branch = res.stdout.strip()
+
+        # Record exact base commit SHA
+        res_sha = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        base_commit_sha = res_sha.stdout.strip()
+
+        # Optional dependency install per ADR-002 + explicit support policy
+        if allow_dependency_install:
+            dep_result = _install_controlled_dependencies(repo_path)
+            enforce_workspace_quotas(
+                repo_path,
+                max_bytes=get_max_workspace_bytes(),
+                max_files=get_max_file_count(),
+                stage="dependency_preparation",
+            )
+            (Path(temp_dir.name) / DEPENDENCY_PREP_FILENAME).write_text(
+                dep_result.model_dump_json(),
+                encoding="utf-8",
+            )
     except Exception as exc:
         temp_dir.cleanup()
         if isinstance(exc, RuntimeError):
             raise
         err_msg = redact_secret(str(exc), secrets_to_redact)
         raise RuntimeError(f"git clone error: {err_msg}") from exc
-
-    # Resolve base branch if not provided
-    resolved_branch = base_branch
-    if not resolved_branch:
-        res = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
-            env=git_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        resolved_branch = res.stdout.strip()
-
-    # Record exact base commit SHA
-    res_sha = subprocess.run(
-        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    base_commit_sha = res_sha.stdout.strip()
-
-    # Optional dependency install per ADR-002
-    if allow_dependency_install:
-        try:
-            _install_controlled_dependencies(repo_path)
-        except Exception:
-            temp_dir.cleanup()
-            raise
 
     return temp_dir, resolved_branch, base_commit_sha

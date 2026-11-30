@@ -5,6 +5,16 @@ All notable changes to PatchPR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-11-29
+
+### Added
+- **Resource & Workspace Disk Quotas (`patchpr/sandbox/workspace.py`, `patchpr/integrations/github/clone.py`, `patchpr/verifier.py`, `patchpr/jobs/worker.py`):** Added `WorkspaceQuotaExceededError` and `enforce_workspace_quotas()` (`PATCHPR_MAX_REPO_BYTES`, `PATCHPR_MAX_FILE_COUNT`, `PATCHPR_MAX_WORKSPACE_BYTES`), shallow single-branch cloning (`--depth 1 --single-branch --no-tags`), pre/post verification quota gating (`NEEDS_REVIEW`, `quota_exceeded`), and bounded `PATCHPR_WORKER_CONCURRENCY` worker execution.
+- **Explicit Dependency Preparation Support Policy (`patchpr/models.py`, `patchpr/sandbox/workspace.py`, `patchpr/integrations/github/clone.py`, `patchpr/verifier.py`):** Added `DependencyPrepResult`, explicit policy enforcement for standard Python (`requirements.txt`, `pyproject.toml`) and Node/TS (`package-lock.json`, `package.json`) layouts, and `NEEDS_REVIEW` + `dependency_preparation` `CheckResult` reporting for unsupported managers or failed/incomplete `--ignore-scripts` / `--only-binary=:all:` installs.
+- **PostgreSQL Connection Pool, Versioned Schema Migrations, Readiness & Cursor Pagination (`patchpr/storage/database.py`, `patchpr/storage/migrations.py`, `patchpr/storage/repositories.py`, `patchpr/api/app.py`, `patchpr/api/routes/jobs.py`):** Added `psycopg2.pool.ThreadedConnectionPool` (`PATCHPR_DB_POOL_MAX`), transactional `schema_migrations` (`0001`–`0003`), `GET /health/ready` readiness probe (`200` / `503`), and Base64 `(created_at, id)` cursor pagination on `GET /jobs`.
+
+### Changed
+- **Proprietary Licensing:** Updated `pyproject.toml`, `README.md`, and `LICENSE` to Proprietary / All Rights Reserved (`v0.6.2`).
+
 ## [0.6.1] - 2026-11-29
 
 ### Fixed

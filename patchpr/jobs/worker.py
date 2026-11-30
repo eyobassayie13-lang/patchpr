@@ -1,6 +1,7 @@
 """Independently executable background migration worker (Milestone 2C)."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 import inspect
@@ -39,6 +40,30 @@ from patchpr.storage.repositories import JobRepository, sanitize_text
 logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., GitHubMigrationResult]
+DEFAULT_WORKER_CONCURRENCY = 1
+
+
+def resolve_worker_concurrency(concurrency: Optional[int] = None) -> int:
+    """Validates and resolves bounded worker concurrency (PATCHPR_WORKER_CONCURRENCY, default 1)."""
+    if concurrency is not None:
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(f"concurrency must be a positive integer, got {concurrency!r}")
+        return concurrency
+
+    raw = os.environ.get("PATCHPR_WORKER_CONCURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_WORKER_CONCURRENCY
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"PATCHPR_WORKER_CONCURRENCY must be a positive integer, got {raw!r}"
+        ) from exc
+    if parsed < 1:
+        raise ValueError(
+            f"PATCHPR_WORKER_CONCURRENCY must be a positive integer, got {raw!r}"
+        )
+    return parsed
 
 
 @contextmanager
@@ -73,6 +98,7 @@ class MigrationWorker:
         poll_interval: float = 2.0,
         sandbox_mode: str = "docker",
         heartbeat_interval: Optional[float] = None,
+        concurrency: Optional[int] = None,
     ) -> None:
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
@@ -88,6 +114,7 @@ class MigrationWorker:
         self.poll_interval = poll_interval
         self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self.heartbeat_interval = heartbeat_interval
+        self.concurrency = resolve_worker_concurrency(concurrency)
 
     def _resolve_spec_replay(
         self, recorded_sha: Optional[str], label: str
@@ -436,6 +463,10 @@ class MigrationWorker:
         )
         if job is None:
             return None
+        return self._process_claimed_job(job)
+
+    def _process_claimed_job(self, job: MigrationJob) -> Optional[MigrationJob]:
+        """Executes a previously claimed job with background lease heartbeat."""
 
         hb_stop = threading.Event()
         lease_lost = threading.Event()
@@ -535,19 +566,65 @@ class MigrationWorker:
 
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously polls the DB queue until stop_event is set."""
-        while not (stop_event and stop_event.is_set()):
-            try:
-                processed = self.process_once()
-            except Exception as exc:
-                safe_err = sanitize_text(str(exc)) or type(exc).__name__
-                logger.error("Worker %s poll error: %s", self.worker_id, safe_err)
-                processed = None
+        if self.concurrency == 1:
+            while not (stop_event and stop_event.is_set()):
+                try:
+                    processed = self.process_once()
+                except Exception as exc:
+                    safe_err = sanitize_text(str(exc)) or type(exc).__name__
+                    logger.error("Worker %s poll error: %s", self.worker_id, safe_err)
+                    processed = None
 
-            if processed is None:
-                if stop_event is not None:
-                    stop_event.wait(self.poll_interval)
-                else:
-                    time.sleep(self.poll_interval)
+                if processed is None:
+                    if stop_event is not None:
+                        stop_event.wait(self.poll_interval)
+                    else:
+                        time.sleep(self.poll_interval)
+            return
+
+        in_flight: set[Future[Optional[MigrationJob]]] = set()
+        with ThreadPoolExecutor(
+            max_workers=self.concurrency,
+            thread_name_prefix=f"patchpr-worker-{self.worker_id}",
+        ) as pool:
+            while not (stop_event and stop_event.is_set()):
+                done = {f for f in in_flight if f.done()}
+                for fut in done:
+                    in_flight.discard(fut)
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        safe_err = sanitize_text(str(exc)) or type(exc).__name__
+                        logger.error("Worker %s task error: %s", self.worker_id, safe_err)
+
+                claimed_any = False
+                while len(in_flight) < self.concurrency and not (
+                    stop_event and stop_event.is_set()
+                ):
+                    try:
+                        job = self.queue.claim_next_job(
+                            self.worker_id,
+                            lease_seconds=self.lease_seconds,
+                        )
+                    except Exception as exc:
+                        safe_err = sanitize_text(str(exc)) or type(exc).__name__
+                        logger.error("Worker %s poll error: %s", self.worker_id, safe_err)
+                        job = None
+                    if job is None:
+                        break
+                    claimed_any = True
+                    in_flight.add(pool.submit(self._process_claimed_job, job))
+
+                if len(in_flight) >= self.concurrency:
+                    wait(in_flight, timeout=self.poll_interval or 0.1, return_when=FIRST_COMPLETED)
+                elif not claimed_any:
+                    if stop_event is not None:
+                        stop_event.wait(self.poll_interval)
+                    else:
+                        time.sleep(self.poll_interval)
+
+            if in_flight:
+                wait(in_flight)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -589,6 +666,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="docker",
         help="Verification sandbox backend (default: 'docker').",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Maximum concurrent jobs per worker process (default: PATCHPR_WORKER_CONCURRENCY or 1).",
+    )
     return parser
 
 
@@ -612,6 +695,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             lease_seconds=args.lease_seconds,
             poll_interval=args.poll_interval,
             sandbox_mode=args.sandbox,
+            concurrency=args.concurrency,
         )
         if args.once:
             worker.process_once()

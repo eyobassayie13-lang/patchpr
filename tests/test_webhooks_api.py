@@ -260,11 +260,13 @@ def test_get_job_details_and_manual_post_job(tmp_path: Path):
 
     try:
         with TestClient(app) as client:
+            from patchpr import __version__
+
             health = client.get("/health")
             assert health.status_code == 200
             assert health.json() == {
                 "status": "ok",
-                "service": "patchpr-webhook-gateway",
+                "version": __version__,
             }
 
             missing = client.get("/jobs/non-existent-id", headers=AUTH_HEADERS)

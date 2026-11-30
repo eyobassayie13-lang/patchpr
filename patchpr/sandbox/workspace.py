@@ -1,18 +1,26 @@
-"""Safe disposable workspace preparation and symlink containment (ADR-002)."""
+"""Safe disposable workspace preparation, quotas, dependency policy, and symlink containment (ADR-002)."""
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from typing import Optional
 
+from patchpr.models import DependencyPrepResult, WorkspaceQuotaExceededError
 from patchpr.sandbox.executor import (
     CONTAINER_UID_GID,
     CONTAINER_WORKSPACE,
     DEFAULT_DOCKER_IMAGE,
 )
+
+DEFAULT_MAX_REPO_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_FILE_COUNT = 10_000
+DEFAULT_MAX_WORKSPACE_BYTES = 300 * 1024 * 1024
 
 IGNORED_WORKSPACE_NAMES = frozenset({
     ".git",
@@ -24,6 +32,270 @@ IGNORED_WORKSPACE_NAMES = frozenset({
     ".ruff_cache",
     "node_modules",
 })
+
+_UNSUPPORTED_DEPENDENCY_FILES: tuple[tuple[str, str], ...] = (
+    ("yarn.lock", "yarn"),
+    ("pnpm-lock.yaml", "pnpm"),
+    ("bun.lockb", "bun"),
+    ("bun.lock", "bun"),
+    ("poetry.lock", "poetry"),
+    ("Pipfile.lock", "pipenv"),
+    ("Pipfile", "pipenv"),
+    ("environment.yml", "conda"),
+    ("environment.yaml", "conda"),
+    ("uv.lock", "uv"),
+)
+
+_NODE_LIFECYCLE_BUILD_SCRIPTS = frozenset({"preinstall", "install", "postinstall", "prepare"})
+_NODE_BUILTIN_MODULES = frozenset({
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http",
+    "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process",
+    "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys",
+    "test", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm",
+    "wasi", "worker_threads", "zlib",
+})
+
+_PY_MISSING_MOD_RE = re.compile(
+    r"(?:ModuleNotFoundError|ImportError):\s+No module named ['\"]?([A-Za-z0-9_.-]+)['\"]?"
+)
+_JS_MISSING_MOD_RE = re.compile(
+    r"(?:TS2307:\s*Cannot find module|Cannot find module|Cannot find package)\s+['\"]([^'\"]+)['\"]"
+)
+
+
+def _resolve_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def get_max_repo_bytes() -> int:
+    """Returns configured PATCHPR_MAX_REPO_BYTES (default 100 MB)."""
+    return _resolve_positive_int_env("PATCHPR_MAX_REPO_BYTES", DEFAULT_MAX_REPO_BYTES)
+
+
+def get_max_file_count() -> int:
+    """Returns configured PATCHPR_MAX_FILE_COUNT (default 10,000)."""
+    return _resolve_positive_int_env("PATCHPR_MAX_FILE_COUNT", DEFAULT_MAX_FILE_COUNT)
+
+
+def get_max_workspace_bytes() -> int:
+    """Returns configured PATCHPR_MAX_WORKSPACE_BYTES (default 300 MB)."""
+    return _resolve_positive_int_env("PATCHPR_MAX_WORKSPACE_BYTES", DEFAULT_MAX_WORKSPACE_BYTES)
+
+
+def enforce_workspace_quotas(
+    root: Path,
+    *,
+    max_bytes: int,
+    max_files: int,
+    stage: str,
+    exclude_git: bool = True,
+) -> tuple[int, int]:
+    """Walks root (without following symlinks) and fails immediately if byte or file limits are exceeded."""
+    if max_bytes < 0 or max_files < 0:
+        raise ValueError("Quota limits max_bytes and max_files must be non-negative")
+
+    root_path = Path(root)
+    if not root_path.exists():
+        return 0, 0
+
+    total_bytes = 0
+    total_files = 0
+
+    for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        if exclude_git:
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+        current_dir = Path(dirpath)
+        for fname in filenames:
+            fpath = current_dir / fname
+            total_files += 1
+            if total_files > max_files:
+                raise WorkspaceQuotaExceededError(
+                    f"Workspace file count quota exceeded at stage '{stage}': "
+                    f"{total_files} files exceeds limit of {max_files}."
+                )
+            try:
+                st = os.lstat(fpath)
+            except FileNotFoundError:
+                continue
+            total_bytes += st.st_size
+            if total_bytes > max_bytes:
+                raise WorkspaceQuotaExceededError(
+                    f"Workspace disk quota exceeded at stage '{stage}': "
+                    f"{total_bytes} bytes exceeds limit of {max_bytes} bytes."
+                )
+
+    return total_bytes, total_files
+
+
+def _package_json_info(pkg_json: Path) -> tuple[Optional[str], list[str]]:
+    """Extracts declared packageManager prefix and lifecycle build scripts from package.json."""
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except Exception:
+        return None, []
+    if not isinstance(data, dict):
+        return None, []
+
+    raw_pm = str(data.get("packageManager") or "").strip().lower()
+    unsupported_pm: Optional[str] = None
+    for pm_name in ("yarn", "pnpm", "bun"):
+        if raw_pm == pm_name or raw_pm.startswith(f"{pm_name}@"):
+            unsupported_pm = pm_name
+            break
+
+    scripts = data.get("scripts")
+    build_scripts: list[str] = []
+    if isinstance(scripts, dict):
+        for script_name in sorted(_NODE_LIFECYCLE_BUILD_SCRIPTS):
+            val = scripts.get(script_name)
+            if isinstance(val, str) and val.strip():
+                build_scripts.append(script_name)
+
+    return unsupported_pm, build_scripts
+
+
+def _candidate_project_dirs(repo_path: Path) -> list[Path]:
+    dirs = [repo_path]
+    try:
+        for child in sorted(repo_path.iterdir()):
+            if (
+                child.is_dir()
+                and not child.is_symlink()
+                and not child.name.startswith(".")
+                and child.name not in IGNORED_WORKSPACE_NAMES
+            ):
+                dirs.append(child)
+    except OSError:
+        pass
+    return dirs
+
+
+def inspect_dependency_support(repo_path: Path) -> DependencyPrepResult:
+    """Evaluates whether repository dependency manifests follow the supported PatchPR policy."""
+    root = Path(repo_path)
+    formats: list[str] = []
+    has_unprepared_manifest = False
+
+    for proj_dir in _candidate_project_dirs(root):
+        for filename, fmt in _UNSUPPORTED_DEPENDENCY_FILES:
+            if (proj_dir / filename).is_file():
+                return DependencyPrepResult(
+                    supported=False,
+                    complete=False,
+                    detected_format=fmt,
+                    summary=(
+                        f"Unsupported dependency manager '{fmt}' ({filename}) detected. "
+                        "PatchPR officially supports standard Python (requirements.txt, pyproject.toml) "
+                        "and Node/TypeScript (package-lock.json, package.json) layouts only."
+                    ),
+                )
+
+        pkg_json = proj_dir / "package.json"
+        has_lock = (proj_dir / "package-lock.json").is_file()
+        if pkg_json.is_file():
+            unsupported_pm, _ = _package_json_info(pkg_json)
+            if unsupported_pm and not has_lock:
+                return DependencyPrepResult(
+                    supported=False,
+                    complete=False,
+                    detected_format=unsupported_pm,
+                    summary=(
+                        f"Unsupported packageManager '{unsupported_pm}' declared in package.json "
+                        "without package-lock.json."
+                    ),
+                )
+            fmt_label = "package-lock.json" if has_lock else "package.json"
+            if fmt_label not in formats:
+                formats.append(fmt_label)
+            if not (proj_dir / "node_modules").exists():
+                has_unprepared_manifest = True
+
+        if (proj_dir / "requirements.txt").is_file():
+            if "requirements.txt" not in formats:
+                formats.append("requirements.txt")
+            if not (proj_dir / ".patchpr_pydeps").exists():
+                has_unprepared_manifest = True
+
+        if (proj_dir / "pyproject.toml").is_file():
+            if "pyproject.toml" not in formats:
+                formats.append("pyproject.toml")
+
+    detected_format = "+".join(formats) if formats else None
+    if not formats:
+        return DependencyPrepResult(
+            supported=True,
+            complete=True,
+            detected_format=None,
+            summary="No external dependency manifest detected.",
+        )
+    if has_unprepared_manifest:
+        return DependencyPrepResult(
+            supported=True,
+            complete=False,
+            detected_format=detected_format,
+            summary=(
+                f"Supported dependency layout ({detected_format}) detected; "
+                "workspace-local dependency preparation was not executed."
+            ),
+        )
+    return DependencyPrepResult(
+        supported=True,
+        complete=True,
+        detected_format=detected_format,
+        summary=f"Supported dependency layout ({detected_format}) prepared.",
+    )
+
+
+def has_node_lifecycle_build_scripts(repo_path: Path) -> bool:
+    """Returns True if any package.json in repo_path defines npm lifecycle build scripts."""
+    for proj_dir in _candidate_project_dirs(Path(repo_path)):
+        pkg_json = proj_dir / "package.json"
+        if pkg_json.is_file():
+            _, build_scripts = _package_json_info(pkg_json)
+            if build_scripts:
+                return True
+    return False
+
+
+def detect_missing_dependency_error(output: str, repo_path: Path) -> Optional[str]:
+    """Identifies missing third-party Python or Node package imports in verification output."""
+    if not output:
+        return None
+    root = Path(repo_path)
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+
+    for mod in _PY_MISSING_MOD_RE.findall(output):
+        top = mod.split(".", 1)[0]
+        if not top or top in stdlib:
+            continue
+        if (
+            (root / f"{top}.py").exists()
+            or (root / top).is_dir()
+            or (root / "src" / f"{top}.py").exists()
+            or (root / "src" / top).is_dir()
+        ):
+            continue
+        return top
+
+    for mod in _JS_MISSING_MOD_RE.findall(output):
+        if mod.startswith((".", "/", "node:")):
+            continue
+        pkg = "/".join(mod.split("/", 2)[:2]) if mod.startswith("@") else mod.split("/", 1)[0]
+        if pkg in _NODE_BUILTIN_MODULES:
+            continue
+        return pkg
+
+    return None
 
 
 def _is_contained_relative_symlink(link_path: Path, src_resolved: Path) -> bool:

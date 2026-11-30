@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Optional
 from dotenv import find_dotenv, load_dotenv
 
 try:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
 except ImportError as exc:
     raise ImportError(
@@ -22,6 +22,7 @@ from patchpr.api.routes.webhooks import router as webhooks_router
 from patchpr.api.security.rate_limit import SlidingWindowRateLimiter
 from patchpr.jobs.manager import JobManager
 from patchpr.storage.database import Database
+from patchpr.storage.migrations import check_database_readiness
 from patchpr.storage.repositories import JobRepository
 
 _cwd_dotenv = find_dotenv(usecwd=True)
@@ -185,7 +186,47 @@ def create_app(
 
     @fastapi_app.get("/health", tags=["health"])
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "patchpr-webhook-gateway"}
+        return {"status": "ok", "version": __version__}
+
+    @fastapi_app.get("/health/ready", tags=["health"])
+    def health_ready(request: Request) -> JSONResponse:
+        active_db = getattr(request.app.state, "db", None)
+        temp_db: Optional[Database] = None
+        if active_db is None:
+            temp_db = Database.from_env()
+            active_db = temp_db
+        try:
+            readiness = check_database_readiness(active_db)
+            if not readiness["ready"]:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "status": "not_ready",
+                        "database": "ok",
+                        "schema_version": readiness["schema_version"],
+                        "pending_migrations": readiness["pending_migrations"],
+                    },
+                )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "ready",
+                    "database": "ok",
+                    "schema_version": readiness["schema_version"],
+                },
+            )
+        except Exception:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "database": "error",
+                    "schema_version": None,
+                },
+            )
+        finally:
+            if temp_db is not None:
+                temp_db.close()
 
     fastapi_app.include_router(webhooks_router)
     fastapi_app.include_router(jobs_router)

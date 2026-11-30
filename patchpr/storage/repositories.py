@@ -1,5 +1,6 @@
 """Persistent repositories and ADR-004 schema for PatchPR jobs, events, and PRs."""
 
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -20,6 +21,7 @@ from patchpr.models import (
     validate_repo_slug,
 )
 from patchpr.storage.database import Database, Transaction
+from patchpr.storage.migrations import run_migrations
 
 MAX_SPEC_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
@@ -137,6 +139,41 @@ def _from_ts(val: Optional[str | datetime]) -> Optional[datetime]:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
+def encode_job_cursor(created_at: datetime, job_id: str) -> str:
+    """Encodes a (created_at, id) keyset cursor into URL-safe Base64."""
+    payload = json.dumps(
+        {"created_at": _to_ts(created_at), "id": job_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_job_cursor(cursor: str) -> tuple[str, str]:
+    """Decodes and validates a URL-safe Base64 (created_at, id) keyset cursor."""
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ValueError("Invalid pagination cursor")
+    token = cursor.strip()
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Invalid pagination cursor")
+    raw_ts = data.get("created_at")
+    raw_id = data.get("id")
+    if not isinstance(raw_ts, str) or not isinstance(raw_id, str) or not raw_id.strip():
+        raise ValueError("Invalid pagination cursor")
+    try:
+        parsed_dt = _from_ts(raw_ts)
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if parsed_dt is None:
+        raise ValueError("Invalid pagination cursor")
+    return _to_ts(parsed_dt), raw_id
+
+
 class JobNotFoundError(ValueError):
     """Raised when a requested migration job ID does not exist."""
 
@@ -152,104 +189,8 @@ class JobRepository:
         self.db = db
 
     def init_schema(self) -> None:
-        """Creates the Milestone 2C tables and indexes if they do not exist."""
-        ts_type = "TIMESTAMPTZ" if self.db.backend == "postgres" else "TEXT"
-        statements = [
-            f"""
-            CREATE TABLE IF NOT EXISTS webhook_deliveries (
-                delivery_id TEXT PRIMARY KEY,
-                event_type TEXT NOT NULL,
-                payload_summary TEXT NOT NULL,
-                outcome TEXT NOT NULL,
-                received_at {ts_type} NOT NULL
-            )
-            """,
-            f"""
-            CREATE TABLE IF NOT EXISTS migration_jobs (
-                id TEXT PRIMARY KEY,
-                delivery_id TEXT UNIQUE,
-                repo_slug TEXT NOT NULL,
-                base_branch TEXT,
-                old_spec_source TEXT NOT NULL,
-                new_spec_source TEXT NOT NULL,
-                commit_sha TEXT,
-                old_commit_sha TEXT,
-                old_spec_sha256 TEXT,
-                new_spec_sha256 TEXT,
-                spec_retrieved_at {ts_type},
-                migration_branch TEXT,
-                status TEXT NOT NULL,
-                error_stage TEXT,
-                error_message TEXT,
-                claimed_by TEXT,
-                lease_expires_at {ts_type},
-                created_at {ts_type} NOT NULL,
-                updated_at {ts_type} NOT NULL
-            )
-            """,
-            f"""
-            CREATE TABLE IF NOT EXISTS spec_snapshots (
-                sha256 TEXT PRIMARY KEY,
-                source_url TEXT,
-                content_text TEXT,
-                size_bytes INTEGER NOT NULL,
-                retrieved_at {ts_type} NOT NULL
-            )
-            """,
-            f"""
-            CREATE TABLE IF NOT EXISTS job_events (
-                id TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL REFERENCES migration_jobs(id) ON DELETE CASCADE,
-                event_type TEXT NOT NULL,
-                details_json TEXT NOT NULL,
-                created_at {ts_type} NOT NULL
-            )
-            """,
-            f"""
-            CREATE TABLE IF NOT EXISTS pull_requests (
-                id TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL UNIQUE REFERENCES migration_jobs(id) ON DELETE CASCADE,
-                branch_name TEXT NOT NULL,
-                github_pr_url TEXT NOT NULL,
-                pr_number INTEGER,
-                status TEXT NOT NULL,
-                created_at {ts_type} NOT NULL
-            )
-            """,
-            """
-            CREATE INDEX IF NOT EXISTS idx_migration_jobs_status_created_at
-            ON migration_jobs (status, created_at)
-            """,
-            """
-            CREATE INDEX IF NOT EXISTS idx_job_events_job_id_created_at
-            ON job_events (job_id, created_at)
-            """,
-        ]
-        migrated_columns = (
-            ("migration_branch", "TEXT"),
-            ("old_spec_sha256", "TEXT"),
-            ("new_spec_sha256", "TEXT"),
-            ("old_commit_sha", "TEXT"),
-            ("spec_retrieved_at", ts_type),
-        )
-        with self.db.transaction() as tx:
-            for stmt in statements:
-                tx.execute(stmt)
-            if self.db.backend == "postgres":
-                for col_name, col_type in migrated_columns:
-                    tx.execute(
-                        f"ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
-                    )
-            else:
-                cols = {
-                    str(r["name"])
-                    for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
-                }
-                for col_name, col_type in migrated_columns:
-                    if col_name not in cols:
-                        tx.execute(
-                            f"ALTER TABLE migration_jobs ADD COLUMN {col_name} {col_type}"
-                        )
+        """Applies versioned, idempotent schema migrations if not yet recorded."""
+        run_migrations(self.db)
 
     def _row_to_job(self, row: dict[str, Any]) -> MigrationJob:
         return MigrationJob(
@@ -858,15 +799,55 @@ class JobRepository:
         with self.db.transaction() as tx:
             if status is not None:
                 rows = tx.fetchall(
-                    "SELECT * FROM migration_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM migration_jobs WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                     (status.value, limit),
                 )
             else:
                 rows = tx.fetchall(
-                    "SELECT * FROM migration_jobs ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM migration_jobs ORDER BY created_at DESC, id DESC LIMIT ?",
                     (limit,),
                 )
             return [self._row_to_job(row) for row in rows]
+
+    def list_jobs_page(
+        self,
+        status: Optional[JobStatus] = None,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> tuple[list[MigrationJob], Optional[str]]:
+        """Lists a keyset-paginated page of migration jobs ordered by (created_at DESC, id DESC)."""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100")
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            where_clauses.append("status = ?")
+            params.append(status.value)
+        if cursor is not None:
+            cursor_ts, cursor_id = decode_job_cursor(cursor)
+            where_clauses.append("(created_at, id) < (?, ?)")
+            params.extend((cursor_ts, cursor_id))
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)} " if where_clauses else ""
+        sql = (
+            f"SELECT * FROM migration_jobs {where_sql}"
+            "ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(limit + 1)
+
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(sql, tuple(params))
+
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        jobs = [self._row_to_job(row) for row in page_rows]
+        next_cursor = (
+            encode_job_cursor(jobs[-1].created_at, jobs[-1].id)
+            if has_more and jobs
+            else None
+        )
+        return jobs, next_cursor
 
     def list_job_events(self, job_id: str) -> list[JobEvent]:
         """Returns the append-only chronological audit trail for a job."""

@@ -1,0 +1,229 @@
+"""Ordered, transactional, idempotent versioned schema migrations for PatchPR."""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from patchpr.storage.database import Database, Transaction
+
+
+@dataclass(frozen=True)
+class SchemaMigration:
+    """Single versioned database schema migration step."""
+
+    version: str
+    description: str
+    apply: Callable[[Transaction, str], None]
+
+
+def _ensure_migrations_table(tx: Transaction) -> None:
+    tx.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            description TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _apply_0001_initial_automation_schema(tx: Transaction, backend: str) -> None:
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    statements = (
+        f"""
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+            delivery_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            payload_summary TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            received_at {ts_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS migration_jobs (
+            id TEXT PRIMARY KEY,
+            delivery_id TEXT UNIQUE,
+            repo_slug TEXT NOT NULL,
+            base_branch TEXT,
+            old_spec_source TEXT NOT NULL,
+            new_spec_source TEXT NOT NULL,
+            commit_sha TEXT,
+            status TEXT NOT NULL,
+            error_stage TEXT,
+            error_message TEXT,
+            claimed_by TEXT,
+            lease_expires_at {ts_type},
+            created_at {ts_type} NOT NULL,
+            updated_at {ts_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS job_events (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL REFERENCES migration_jobs(id) ON DELETE CASCADE,
+            event_type TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            created_at {ts_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS pull_requests (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL UNIQUE REFERENCES migration_jobs(id) ON DELETE CASCADE,
+            branch_name TEXT NOT NULL,
+            github_pr_url TEXT NOT NULL,
+            pr_number INTEGER,
+            status TEXT NOT NULL,
+            created_at {ts_type} NOT NULL
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_migration_jobs_status_created_at
+        ON migration_jobs (status, created_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_job_events_job_id_created_at
+        ON job_events (job_id, created_at)
+        """,
+    )
+    for stmt in statements:
+        tx.execute(stmt)
+
+
+def _apply_0002_spec_provenance_and_snapshots(tx: Transaction, backend: str) -> None:
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    tx.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS spec_snapshots (
+            sha256 TEXT PRIMARY KEY,
+            source_url TEXT,
+            content_text TEXT,
+            size_bytes INTEGER NOT NULL,
+            retrieved_at {ts_type} NOT NULL
+        )
+        """
+    )
+
+    provenance_columns = (
+        ("migration_branch", "TEXT"),
+        ("old_spec_sha256", "TEXT"),
+        ("new_spec_sha256", "TEXT"),
+        ("old_commit_sha", "TEXT"),
+        ("spec_retrieved_at", ts_type),
+    )
+    if backend == "postgres":
+        for col_name, col_type in provenance_columns:
+            tx.execute(
+                f"ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+            )
+    else:
+        existing_cols = {
+            str(r["name"])
+            for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
+        }
+        for col_name, col_type in provenance_columns:
+            if col_name not in existing_cols:
+                tx.execute(
+                    f"ALTER TABLE migration_jobs ADD COLUMN {col_name} {col_type}"
+                )
+
+
+def _apply_0003_jobs_cursor_pagination_index(tx: Transaction, backend: str) -> None:
+    del backend
+    tx.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_migration_jobs_created_at_id_desc
+        ON migration_jobs (created_at DESC, id DESC)
+        """
+    )
+
+
+MIGRATIONS: tuple[SchemaMigration, ...] = (
+    SchemaMigration(
+        version="0001_initial_automation_schema",
+        description="Initial webhook_deliveries, migration_jobs, job_events, and pull_requests tables",
+        apply=_apply_0001_initial_automation_schema,
+    ),
+    SchemaMigration(
+        version="0002_spec_provenance_and_snapshots",
+        description="Add OpenAPI spec provenance columns and content-addressed spec_snapshots table",
+        apply=_apply_0002_spec_provenance_and_snapshots,
+    ),
+    SchemaMigration(
+        version="0003_jobs_cursor_pagination_index",
+        description="Add composite (created_at DESC, id DESC) index for cursor pagination",
+        apply=_apply_0003_jobs_cursor_pagination_index,
+    ),
+)
+
+LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
+EXPECTED_MIGRATION_VERSIONS = tuple(m.version for m in MIGRATIONS)
+
+
+def run_migrations(db: Database) -> list[str]:
+    """Applies all pending schema migrations transactionally and returns applied version IDs."""
+    with db.transaction() as tx:
+        _ensure_migrations_table(tx)
+        applied_rows = tx.fetchall("SELECT version FROM schema_migrations")
+        applied = {str(row["version"]) for row in applied_rows}
+
+    newly_applied: list[str] = []
+    for migration in MIGRATIONS:
+        if migration.version in applied:
+            continue
+        applied_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        with db.transaction() as tx:
+            _ensure_migrations_table(tx)
+            already = tx.fetchone(
+                "SELECT version FROM schema_migrations WHERE version = ?",
+                (migration.version,),
+            )
+            if already is not None:
+                applied.add(migration.version)
+                continue
+            migration.apply(tx, db.backend)
+            tx.execute(
+                """
+                INSERT INTO schema_migrations (version, description, applied_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (version) DO NOTHING
+                """,
+                (migration.version, migration.description, applied_at),
+            )
+        applied.add(migration.version)
+        newly_applied.append(migration.version)
+
+    return newly_applied
+
+
+def check_database_readiness(db: Database) -> dict[str, Any]:
+    """Executes live SELECT 1 and checks that all registered schema migrations are applied."""
+    with db.transaction() as tx:
+        probe = tx.fetchone("SELECT 1 AS ok")
+        if not probe or probe.get("ok") != 1:
+            raise RuntimeError("Database liveness probe SELECT 1 failed")
+        try:
+            rows = tx.fetchall("SELECT version FROM schema_migrations ORDER BY version ASC")
+        except Exception:
+            rows = None
+
+    if rows is None:
+        return {
+            "ready": False,
+            "schema_version": None,
+            "applied_versions": [],
+            "pending_migrations": list(EXPECTED_MIGRATION_VERSIONS),
+        }
+
+    applied_versions = [str(row["version"]) for row in rows]
+    applied_set = set(applied_versions)
+    pending = [v for v in EXPECTED_MIGRATION_VERSIONS if v not in applied_set]
+    schema_version = applied_versions[-1] if applied_versions else None
+
+    return {
+        "ready": len(pending) == 0,
+        "schema_version": schema_version,
+        "applied_versions": applied_versions,
+        "pending_migrations": pending,
+    }

@@ -12,7 +12,10 @@ from patchpr.integrations.github.client import (
     resolve_github_token,
     secrets_for_redaction,
 )
-from patchpr.integrations.github.clone import clone_workspace
+from patchpr.integrations.github.clone import (
+    clone_workspace,
+    load_workspace_dependency_prep,
+)
 from patchpr.integrations.github.pull_requests import create_or_find_pull_request
 from patchpr.models import (
     GitHubMigrationResult,
@@ -21,6 +24,7 @@ from patchpr.models import (
     MigrationOutcome,
     MigrationResult,
     SpecProvenanceMismatchError,
+    WorkspaceQuotaExceededError,
 )
 from patchpr.pipeline import run_pipeline
 from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
@@ -281,6 +285,18 @@ def _execute_github_pr_migration(
             clone_url_override=clone_url_override,
             allow_dependency_install=allow_dependency_install,
         )
+    except WorkspaceQuotaExceededError as exc:
+        err_msg = redact_secret(str(exc), secrets_to_redact)
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.NEEDS_REVIEW,
+            error_stage="quota_exceeded",
+            error_message=err_msg,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
+        )
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
         return GitHubMigrationResult(
@@ -296,18 +312,22 @@ def _execute_github_pr_migration(
 
     with temp_dir:
         repo_path = Path(temp_dir.name) / "repo"
+        dep_prep = load_workspace_dependency_prep(Path(temp_dir.name))
 
         # Step 3: Run programmatic migration pipeline in workspace
         try:
-            migration_res = run_pipeline(
-                old_spec_source=old_spec,
-                new_spec_source=new_spec,
-                repo_path=repo_path,
-                test_cmd=test_cmd,
-                apply=False,
-                client=patcher_client,
-                sandbox_mode=sandbox_mode,
-            ).model_copy(
+            pipeline_kwargs: dict[str, Any] = {
+                "old_spec_source": old_spec,
+                "new_spec_source": new_spec,
+                "repo_path": repo_path,
+                "test_cmd": test_cmd,
+                "apply": False,
+                "client": patcher_client,
+                "sandbox_mode": sandbox_mode,
+            }
+            if dep_prep is not None:
+                pipeline_kwargs["dependency_prep"] = dep_prep
+            migration_res = run_pipeline(**pipeline_kwargs).model_copy(
                 update={
                     "old_spec_sha256": old_spec_sha256,
                     "new_spec_sha256": new_spec_sha256,
@@ -329,14 +349,24 @@ def _execute_github_pr_migration(
 
         # Step 4: Strict safety gate (ADR-002 & ADR-003)
         if not migration_res.verification_passed or not migration_res.edits_applied:
+            failure_stage = "verification"
+            failure_message = "Verification failed or no edits were applied."
+            for check in migration_res.checks:
+                if check.name in ("quota_exceeded", "dependency_preparation") and check.status in (
+                    "failed",
+                    "skipped",
+                ):
+                    failure_stage = check.name
+                    failure_message = check.output_summary or failure_message
+                    break
             return GitHubMigrationResult(
                 repo_slug=repo_slug,
                 base_branch=resolved_base_branch,
                 base_commit_sha=base_commit_sha,
                 status=GitHubRunStatus.NEEDS_REVIEW,
                 migration_result=migration_res,
-                error_stage="verification",
-                error_message="Verification failed or no edits were applied.",
+                error_stage=failure_stage,
+                error_message=failure_message,
                 old_spec_sha256=old_spec_sha256,
                 new_spec_sha256=new_spec_sha256,
                 spec_retrieved_at=spec_retrieved_at,

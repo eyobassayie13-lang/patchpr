@@ -110,6 +110,7 @@ def prepare_and_push_migration_branch(
     remote_name: str = "origin",
     lease_check: Optional[Callable[[], bool]] = None,
     base_branch: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> str:
     """Creates a PatchPR migration branch, commits verified edits, and pushes idempotently.
 
@@ -129,6 +130,13 @@ def prepare_and_push_migration_branch(
     ):
         raise ValueError(f"Invalid branch_name_override: '{branch_name_override}'")
 
+    if run_id is not None and (
+        not run_id.strip()
+        or run_id.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 for ch in run_id)
+    ):
+        raise ValueError(f"Invalid run_id: '{run_id}'")
+
     workspace_root = Path(workspace_path).resolve()
     approved_files = sorted(
         {
@@ -143,7 +151,11 @@ def prepare_and_push_migration_branch(
             raise ValueError(f"Cannot stage protected directory path: '{rel_file}'")
     approved_set = set(approved_files)
 
-    migration_branch = branch_name_override or f"patchpr/api-migration-{uuid.uuid4().hex[:8]}"
+    migration_branch = (
+        branch_name_override
+        or (f"patchpr/api-migration-{run_id[:8]}" if run_id else None)
+        or f"patchpr/api-migration-{uuid.uuid4().hex[:8]}"
+    )
     git_env = _build_git_env()
 
     # Create new branch from base_commit_sha (preserving customer's base branch untouched)

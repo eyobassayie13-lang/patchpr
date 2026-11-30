@@ -1,27 +1,20 @@
 # PatchPR Architecture Decision Records
 
-These ADRs are based on the [PatchPR System Architecture Blueprint](system_architecture_blueprint.md) (November 2026) and the codebase as of v0.2.0.
-
-All five records document accepted architectural boundaries and implementation choices; they reflect the architecture roadmap across Milestones 2B, 2C, and 3.
+These ADRs are based on the [PatchPR System Architecture Blueprint](system_architecture_blueprint.md) and document the accepted and implemented architecture through **v0.7.1** (Core Migration Engine, GitHub PR Automator, FastAPI Webhook Gateway, Durable Worker Queue, Hardened Docker Sandbox, and Pre-SaaS Hardening).
 
 ## Decision index
 
-| ADR | Decision | Implementation timing |
-|---|---|---|
-| [ADR-001](ADR-001-modular-monolith-and-engine-boundaries.md) | Modular monolith and migration-engine boundaries | Establish before Milestone 2B; apply incrementally |
-| [ADR-002](ADR-002-worker-execution-and-sandbox-security.md) | Worker execution and sandbox security | Required safety constraints for 2B; durable worker/queue integration in 2C |
-| [ADR-003](ADR-003-github-integration-and-permissions.md) | GitHub App integration and repository permissions | Milestone 2B |
-| [ADR-004](ADR-004-job-lifecycle-and-webhook-idempotency.md) | Job lifecycle, persistence, and webhook idempotency | Architecture now; implementation in Milestone 2C |
-| [ADR-005](ADR-005-ai-provider-abstraction-and-patch-contract.md) | AI provider abstraction and structured patch contract | Preserve current contract in 2B; extract provider adapters incrementally |
+| ADR | Decision | Status | Primary Implementation & Verification |
+|---|---|---|---|
+| [ADR-001](ADR-001-modular-monolith-and-engine-boundaries.md) | Modular monolith and migration-engine boundaries | Implemented (Verified in v0.7.1) | `patchpr/pipeline.py`, `patchpr/differ.py`, `patchpr/locator.py`, `patchpr/patcher.py`, `patchpr/verifier.py`, `patchpr/cli.py`, `tests/test_jobs_and_storage.py`, `tests/test_differ.py`, `tests/test_locator.py` |
+| [ADR-002](ADR-002-worker-execution-and-sandbox-security.md) | Worker execution and sandbox security | Implemented (Verified in v0.7.1) | `patchpr/sandbox/executor.py`, `patchpr/sandbox/workspace.py`, `patchpr/verifier.py`, `docker/Dockerfile.sandbox`, `tests/test_docker_sandbox.py`, `tests/test_security_boundaries.py`, `tests/test_verification_profiles_and_deps.py`, `tests/integration/test_docker_live.py`, `tests/integration/test_system_acceptance.py` |
+| [ADR-003](ADR-003-github-integration-and-permissions.md) | GitHub App integration and repository permissions | Implemented (Verified in v0.7.1) | `patchpr/integrations/github/client.py`, `patchpr/integrations/github/clone.py`, `patchpr/integrations/github/branches.py`, `patchpr/integrations/github/pull_requests.py`, `patchpr/integrations/github/runner.py`, `tests/test_github_integration.py`, `tests/test_worker_reliability.py`, `tests/integration/test_system_acceptance.py` |
+| [ADR-004](ADR-004-job-lifecycle-and-webhook-idempotency.md) | Job lifecycle, persistence, and webhook idempotency | Implemented (Verified in v0.7.1) | `patchpr/api/app.py`, `patchpr/api/routes/`, `patchpr/api/security/`, `patchpr/storage/`, `patchpr/jobs/`, `tests/test_webhooks_api.py`, `tests/test_api_security.py`, `tests/test_jobs_and_storage.py`, `tests/test_worker_reliability.py`, `tests/integration/test_postgres_live.py`, `tests/integration/test_system_acceptance.py` |
+| [ADR-005](ADR-005-ai-provider-abstraction-and-patch-contract.md) | AI provider abstraction and structured patch contract | Implemented (Verified in v0.7.1) | `patchpr/models.py`, `patchpr/patcher.py`, `patchpr/verifier.py`, `tests/test_patcher_and_cli.py`, `tests/test_patch_policies.py`, `tests/test_packaging.py` |
 
-## Important scope distinction
+## Architecture Summary (v0.7.1)
 
-Milestone 2B is the GitHub PR Automator: obtain a repository, create a migration branch, run the existing engine in a disposable/isolated workspace, verify the result, push only verified changes, and open a pull request. It does **not** require the FastAPI webhook gateway, persistent job queue, delivery deduplication, dashboard, or SaaS data model. Those belong to Milestone 2C or later.
-
-ADR-004 is included because the architecture blueprint lists it as one of the initial ADRs, not because its webhook implementation should be pulled into Milestone 2B.
-
-## Baseline observations as of v0.2.0
-
-As of v0.2.0, the codebase contains `patchpr/models.py`, `differ.py`, `locator.py`, `patcher.py`, `verifier.py`, and `cli.py`, plus tests and examples. It does not yet contain GitHub integration modules, a FastAPI application, persistent job storage, a worker/queue package, or a `providers/` package. The existing `run_pipeline()` orchestration is in `patchpr/cli.py`; `MigrationResult`, `PatchEdit`, and `PatchBatch` are in `patchpr/models.py`.
-
-The current verifier copies a repository to a temporary directory, then runs detected/configured commands using `subprocess.run(..., shell=True)` and a copy of the parent environment. The patch application helper resolves a target path but does not currently reject a resolved path outside the workspace root. These are implementation facts that the security ADR treats as prerequisites to safe automation, not as already-solved protections.
+- **Core Migration Engine (`patchpr/pipeline.py`, `differ.py`, `locator.py`, `patcher.py`, `verifier.py`):** Executes independently via CLI (`patchpr run` / `patchpr diff` / `patchpr locate`) or Python API with zero FastAPI, SQLite/PostgreSQL, or GitHub SDK runtime dependencies.
+- **GitHub PR Automator (`patchpr/integrations/github/`):** Authenticates via least-privilege GitHub App installation tokens, performs shallow single-branch IPv4 clones with SSRF/URL validation and disk quotas, runs isolated verification, pushes verified deterministic branches (`patchpr/api-migration-<run_id>`), and opens or reconciles idempotent pull requests.
+- **Webhook Gateway & Durable Worker (`patchpr/api/`, `patchpr/storage/`, `patchpr/jobs/`):** Verifies HMAC-SHA256 webhook signatures, deduplicates `X-GitHub-Delivery` keys, persists versioned SQLite/PostgreSQL migrations and keyset-paginated jobs, enforces per-claim UUID fencing tokens (`claim_token`) with lease expiry checks, and fails closed when Docker or safety policies abort execution.
+- **Supporting Specifications:** [OpenAPI Support Matrix](openapi_support_matrix.md), [API & Worker Architecture](api_worker_architecture.md), and [Live Integration Testing Guide](live_integration_testing.md).

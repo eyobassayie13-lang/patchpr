@@ -3,6 +3,18 @@ Copyright (c) 2026 Eyob Assayie / PatchPR. All Rights Reserved.
 This software and associated documentation files (the "Software") are the
 proprietary and confidential property of the copyright holders.
 
-Unauthorized copying, modification, distribution, sublicensing, or commercial
-hosting of this Software, via any medium, is strictly prohibited without
-prior written permission from the copyright holders.
+Customer CLI & Agent Skill Execution Grant:
+Authorized customers and licensees who obtain the Software under an active
+PatchPR subscription, evaluation agreement, or written license grant are hereby
+granted a non-exclusive, non-transferable, revocable right to install and
+execute the PatchPR CLI (`patchpr`, `patchpr-worker`), standalone migration
+library APIs, and bundled AI agent skills on their own developer workstations
+and organization-controlled CI/CD runners strictly for automated API migration,
+verification, and pull-request preparation of their internal or licensed
+repositories.
+
+Except as expressly permitted above, unauthorized copying, modification,
+redistribution, sublicensing, reverse engineering for competing commercial
+offerings, or commercial multi-tenant SaaS hosting of this Software, via any
+medium, is strictly prohibited without prior written permission from the
+copyright holders.

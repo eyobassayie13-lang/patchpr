@@ -30,6 +30,7 @@ from patchpr.models import (
     LeaseLostError,
     MigrationJob,
     PatchEdit,
+    SandboxUnavailableError,
     SpecProvenanceMismatchError,
 )
 from patchpr.sandbox.executor import resolve_sandbox_mode
@@ -158,6 +159,8 @@ class MigrationWorker:
             accepts_var_kw or "expected_new_spec_sha256" in sig.parameters
         ):
             kwargs["expected_new_spec_sha256"] = expected_new_sha
+        if accepts_var_kw or "run_id" in sig.parameters:
+            kwargs["run_id"] = job.id
         if accepts_var_kw or "branch_name_override" in sig.parameters:
             kwargs["branch_name_override"] = (
                 job.migration_branch or f"patchpr/api-migration-{job.id[:8]}"
@@ -590,6 +593,27 @@ class MigrationWorker:
                     job.id,
                     reason=safe_error,
                     stage="spec_provenance",
+                    expected_claimed_by=self.worker_id,
+                    expected_claim_token=claim_token,
+                    now=claim_now,
+                )
+            except Exception:
+                return None
+        except SandboxUnavailableError as exc:
+            safe_error = sanitize_text(str(exc)) or type(exc).__name__
+            logger.error("Worker %s sandbox unavailable for job %s: %s", self.worker_id, job.id, safe_error)
+            if not self.manager.verify_lease_ownership(
+                job.id,
+                self.worker_id,
+                claim_token,
+                now=claim_now,
+            ):
+                return None
+            try:
+                return self.manager.mark_failed(
+                    job.id,
+                    stage="sandbox",
+                    error_message=safe_error,
                     expected_claimed_by=self.worker_id,
                     expected_claim_token=claim_token,
                     now=claim_now,

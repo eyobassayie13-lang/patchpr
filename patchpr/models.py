@@ -341,6 +341,10 @@ class StaleBaseCommitError(RuntimeError):
     """Raised when the remote base branch advanced beyond base_commit_sha before publication."""
 
 
+class SandboxUnavailableError(RuntimeError):
+    """Raised when a required isolated sandbox backend (e.g. Docker daemon) is unavailable."""
+
+
 class JobStatus(str, Enum):
     """Persistent migration job lifecycle states (ADR-004)."""
 

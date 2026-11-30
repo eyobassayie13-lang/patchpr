@@ -67,6 +67,7 @@ def create_or_find_pull_request(
     for pr in existing:
         if (
             isinstance(pr, dict)
+            and pr.get("state", "open") == "open"
             and isinstance(pr.get("head"), dict)
             and pr["head"].get("ref") == migration_branch
         ):

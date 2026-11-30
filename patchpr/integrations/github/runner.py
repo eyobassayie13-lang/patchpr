@@ -26,6 +26,7 @@ from patchpr.models import (
     LeaseLostError,
     MigrationOutcome,
     MigrationResult,
+    SandboxUnavailableError,
     SpecProvenanceMismatchError,
     StaleBaseCommitError,
     WorkspaceQuotaExceededError,
@@ -61,6 +62,7 @@ def run_github_pr_migration(
     expected_new_spec_sha256: Optional[str] = None,
     old_spec_content: Optional[str] = None,
     new_spec_content: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -143,6 +145,7 @@ def run_github_pr_migration(
             expected_new_spec_sha256=expected_new_spec_sha256,
             old_spec_content=old_spec_content,
             new_spec_content=new_spec_content,
+            run_id=run_id,
         )
     finally:
         if owns_client:
@@ -193,6 +196,7 @@ def _execute_github_pr_migration(
     expected_new_spec_sha256: Optional[str] = None,
     old_spec_content: Optional[str] = None,
     new_spec_content: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
@@ -352,6 +356,8 @@ def _execute_github_pr_migration(
                     "new_spec_sha256": new_spec_sha256,
                 }
             )
+        except SandboxUnavailableError:
+            raise
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)
             return GitHubMigrationResult(
@@ -411,6 +417,10 @@ def _execute_github_pr_migration(
 
         # Step 6: Commit and push migration branch (guarded by lease_check and base SHA check)
         _ensure_lease(lease_check, "git push")
+        effective_branch = (
+            branch_name_override
+            or (f"patchpr/api-migration-{run_id[:8]}" if run_id else None)
+        )
         try:
             migration_branch = prepare_and_push_migration_branch(
                 workspace_path=repo_path,
@@ -418,9 +428,10 @@ def _execute_github_pr_migration(
                 edits=migration_res.edits_applied,
                 repo_slug=repo_slug,
                 token=resolved_token,
-                branch_name_override=branch_name_override,
+                branch_name_override=effective_branch,
                 lease_check=lease_check,
                 base_branch=resolved_base_branch,
+                run_id=run_id,
             )
         except LeaseLostError:
             raise

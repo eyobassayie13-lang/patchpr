@@ -1,24 +1,16 @@
 # ADR-002: Worker Execution and Sandbox Security
 
-- **Status:** Accepted
-- **Date:** 2026-11-25
+- **Status:** Implemented (Verified in v0.7.1)
+- **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
-- **Related milestones:** 2B, 2C
+- **Related milestones:** 2B, 2C, Pre-SaaS Hardening (`v0.7.1`)
 - **Related ADRs:** ADR-001, ADR-003, ADR-004, ADR-005
 
 ## Context
 
-PatchPR will process repositories that it does not own. Running repository tests, build scripts, package scripts, or other verification commands can execute arbitrary code. AI-generated edits are also untrusted input until they have passed deterministic checks and verification.
+PatchPR processes untrusted repositories where test commands, verification profiles, or dependency manifests can execute arbitrary code, and AI-generated edits must be treated as untrusted proposals until deterministic validation and isolated verification pass.
 
-The current verifier (`patchpr/verifier.py`) copies the target repository into a `TemporaryDirectory` and runs verification commands there. That is useful for preventing ordinary edits from being written directly to the original checkout, but it is not a complete security sandbox. As of v0.2.0:
-
-- `shutil.copytree(..., symlinks=True)` preserves symlinks.
-- Existing `node_modules` directories may be symlinked from the original repository into the temporary workspace.
-- `_run_test()` invokes `subprocess.run()` with `shell=True`.
-- `_run_test()` starts from `os.environ.copy()`, so the child process inherits the parent environment unless explicitly removed.
-- `apply_edits_safely()` resolves `(work_path / edit.file_path)` but does not currently verify that the resolved destination remains under `work_path`.
-
-The architecture blueprint explicitly warns that a temporary directory is not a complete sandbox and calls for OS-level isolation, restricted network access, CPU/memory limits, execution timeouts, and filesystem controls.
+To enforce strict defense in depth beyond simple temporary copies, PatchPR separates workspace staging/quotas (`patchpr/sandbox/workspace.py`) from container/subprocess execution (`patchpr/sandbox/executor.py`) and pins an unprivileged runtime container image (`docker/Dockerfile.sandbox`).
 
 ## Decision
 
@@ -30,23 +22,13 @@ Treat **workspace isolation** and **security isolation** as two different guaran
 4. Before production execution of untrusted repositories, run verification in a separately controllable worker execution environment with restricted privileges and resources.
 5. A migration is eligible for Git push only after every required edit has been applied and every configured verification command has passed. A failure or incomplete result must stop before push/PR creation.
 
-### Milestone boundary
+### Enforced Sandbox Controls (Implemented)
 
-- **2B:** use a disposable clone/workspace and the existing engine verification flow for controlled test repositories. Keep the execution interface separable from GitHub API operations. Do not add a persistent distributed queue merely to complete the PR flow.
-- **2C:** introduce the independently runnable background worker and database-backed job dispatch described by the architecture blueprint. The worker must call the same engine boundary defined by ADR-001.
-- **Before untrusted production execution:** complete the security controls below. A temporary directory alone is not sufficient for this gate.
-
-### Required controls before untrusted repository execution
-
-- Run as a non-root, unprivileged identity with no ambient capabilities.
-- Use container/OS isolation with CPU, memory, process-count, disk, and wall-clock limits.
-- Restrict outbound network access by default; allow only explicitly required destinations when justified.
-- Mount the workspace as the only writable project area; keep runtime/system files read-only where practical.
-- Do not mount the host Docker socket, SSH agent, cloud metadata credentials, developer home directory, or host Git credentials.
-- Pass a minimal, explicit environment allowlist to the verifier. Do not inherit GitHub App private keys, installation tokens, provider API keys, or unrelated host secrets.
-- Do not install dependencies from a repository as an implicit part of verification. Dependency installation requires a separately designed, constrained policy.
-- Enforce command timeouts and resource limits independently of any timeout requested by the repository.
-- Capture and redact logs; never print credentials or authenticated remote URLs.
+- Unprivileged execution (`UID 10001:10001`), `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--read-only` root filesystem, and bounded `--tmpfs` workspace/tmp mounts.
+- Strict offline verification (`--network=none`) with CPU (`--cpus`), RAM (`--memory`), swap, and process-count (`--pids-limit`) caps, plus wall-clock timeouts and container teardown (`docker rm -f`).
+- Pre-execution lockfile & network policy checks (`validate_dependency_manifests()`), rejecting non-public/custom registries/indexes (`package-lock.json`, `.npmrc`, `pip.conf`, `pyproject.toml`, unpinned `requirements.txt`) as `NEEDS_REVIEW` (`dependency_prep_incomplete`) and running dependency fetches only inside an isolated unprivileged dependency container with zero secrets.
+- Workspace size and file-count quota enforcement (`enforce_workspace_quotas()`, `WorkspaceQuotaExceededError`) at clone, sandbox staging, and verification stages.
+- Strict path containment and escaping symlink stripping (`strip_escaping_symlinks`), allowlisted verification profiles (`.patchpr.yaml` / `test_cmd`), bounded streaming output capture/redaction, and fail-closed `SandboxUnavailableError` propagation with zero fallback to `--sandbox local` when Docker mode is required.
 
 ### Patch path and symlink containment
 
@@ -77,10 +59,11 @@ The GitHub integration uses its short-lived token for clone/push/PR API operatio
 - Some repositories may require network access or custom test dependencies; those cases need explicit policy rather than permissive defaults.
 - The current verifier is not production-safe for arbitrary untrusted repository code until the identified controls are implemented and tested.
 
-## Acceptance criteria
+## Implementation & Verification (v0.7.1)
 
-- The 2B PR flow runs only against a disposable clone and a controlled test repository until the stronger sandbox is ready.
-- Path traversal and symlink-escape edits are rejected before a file is modified.
-- Verification subprocesses receive a minimal environment and never receive GitHub credentials or provider API keys.
-- A failed verifier, unapplied edit, timeout, or sandbox error prevents push and PR creation.
-- The worker can later invoke the same engine interface without importing GitHub-specific logic into the engine.
+- **Modules:** [patchpr/sandbox/executor.py](../../patchpr/sandbox/executor.py), [patchpr/sandbox/workspace.py](../../patchpr/sandbox/workspace.py), [patchpr/verifier.py](../../patchpr/verifier.py), [docker/Dockerfile.sandbox](../../docker/Dockerfile.sandbox).
+- **Test suites:**
+  - `tests/test_docker_sandbox.py`: ADR-002 Docker flags, fail-closed missing daemon, timeout container cleanup, output truncation, escaping symlink stripping.
+  - `tests/test_security_boundaries.py`: Path traversal rejection, credential scrubbing/allowlisting, SSRF/quota boundaries.
+  - `tests/test_verification_profiles_and_deps.py`: Lockfile pinning, `.patchpr.yaml` / `test_cmd` allowlist, monorepo root + child subproject verification.
+  - `tests/integration/test_docker_live.py` & `tests/integration/test_system_acceptance.py` (`SYS-04`, `SYS-05`, `SYS-06`, `SYS-07`, `SYS-09`).

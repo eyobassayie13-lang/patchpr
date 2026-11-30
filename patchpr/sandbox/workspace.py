@@ -10,9 +10,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Optional
+import tomllib
+from typing import Any, Optional
 
-from patchpr.models import DependencyPrepResult, WorkspaceQuotaExceededError
+from patchpr.models import (
+    DependencyPrepResult,
+    WorkspaceQuotaExceededError,
+    validate_https_url_syntax,
+)
 from patchpr.sandbox.executor import (
     CONTAINER_UID_GID,
     CONTAINER_WORKSPACE,
@@ -52,6 +57,217 @@ _UNSUPPORTED_DEPENDENCY_FILES: tuple[tuple[str, str], ...] = (
 _PINNED_REQUIREMENT_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9][A-Za-z0-9.*+!_-]*$"
 )
+_RESTRICTED_META_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.aws.internal",
+    "169.254.169.254",
+    "100.100.100.200",
+})
+
+
+def _validate_dependency_url(raw_url: str, *, context: str) -> Optional[str]:
+    """Validates dependency/registry URLs against SSRF (private/loopback/link-local/metadata/non-HTTPS)."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return f"Empty dependency URL in {context}"
+    try:
+        _, host, _ = validate_https_url_syntax(cleaned)
+    except ValueError as exc:
+        return f"Restricted or unsafe network destination in {context} ({cleaned!r}): {exc}"
+    if host in _RESTRICTED_META_HOSTS or host.endswith((".local", ".internal")):
+        return f"Restricted internal/metadata host in {context}: {host}"
+    return None
+
+
+def _validate_node_manifests(proj_dir: Path) -> Optional[DependencyPrepResult]:
+    """Checks package.json, package-lock.json resolved URLs, and .npmrc for restricted network targets."""
+    npmrc_path = proj_dir / ".npmrc"
+    if npmrc_path.is_file():
+        try:
+            npmrc_lines = npmrc_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format="package-lock.json",
+                check_name="dependency_prep_incomplete",
+                summary=f"Failed to read '.npmrc': {exc}",
+            )
+        for line_no, line in enumerate(npmrc_lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            key_lower = stripped.split("=", 1)[0].strip().lower()
+            if (
+                key_lower in ("proxy", "https-proxy", "http-proxy", "script-shell", "registry")
+                or key_lower.endswith(":registry")
+                or (key_lower == "ignore-scripts" and "false" in stripped.lower())
+            ):
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format="package-lock.json",
+                    check_name="dependency_prep_incomplete",
+                    summary=(
+                        f"Disallowed custom registry, proxy, or script directive in "
+                        f".npmrc:{line_no} ({stripped!r}); outbound overrides are denied."
+                    ),
+                )
+
+    pkg_json = proj_dir / "package.json"
+    if not pkg_json.is_file():
+        return None
+
+    try:
+        pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return DependencyPrepResult(
+            supported=True,
+            complete=False,
+            detected_format="package.json",
+            check_name="dependency_prep_incomplete",
+            summary=f"Invalid package.json: {exc}",
+        )
+
+    if isinstance(pkg_data, dict):
+        for dep_section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+            deps = pkg_data.get(dep_section)
+            if not isinstance(deps, dict):
+                continue
+            for pkg_name, ver_spec in deps.items():
+                if not isinstance(ver_spec, str):
+                    continue
+                v_clean = ver_spec.strip()
+                v_lower = v_clean.lower()
+                if (
+                    "://" in v_lower
+                    or v_lower.startswith(("git+", "file:", "github:", "./", "../", "/", "~"))
+                ):
+                    return DependencyPrepResult(
+                        supported=True,
+                        complete=False,
+                        detected_format="package.json",
+                        check_name="dependency_prep_incomplete",
+                        summary=(
+                            f"Disallowed URL or local path dependency '{pkg_name}: {v_clean}' in "
+                            "package.json; restricted/non-registry destinations are denied."
+                        ),
+                    )
+
+    lock_path = proj_dir / "package-lock.json"
+    if not (proj_dir / "node_modules").exists() and not lock_path.is_file():
+        return DependencyPrepResult(
+            supported=True,
+            complete=False,
+            detected_format="package.json",
+            check_name="dependency_prep_incomplete",
+            summary="package-lock.json required for reproducible npm ci",
+        )
+
+    if lock_path.is_file():
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return DependencyPrepResult(
+                supported=True,
+                complete=False,
+                detected_format="package-lock.json",
+                check_name="dependency_prep_incomplete",
+                summary=f"Invalid package-lock.json: {exc}",
+            )
+        stack: list[Any] = [lock_data]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, dict):
+                resolved_url = curr.get("resolved")
+                if isinstance(resolved_url, str) and resolved_url.strip():
+                    url_err = _validate_dependency_url(
+                        resolved_url, context=f"package-lock.json ({curr.get('name', 'package')})"
+                    )
+                    if url_err:
+                        return DependencyPrepResult(
+                            supported=True,
+                            complete=False,
+                            detected_format="package-lock.json",
+                            check_name="dependency_prep_incomplete",
+                            summary=url_err,
+                        )
+                for val in curr.values():
+                    if isinstance(val, (dict, list)):
+                        stack.append(val)
+            elif isinstance(curr, list):
+                for item in curr:
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+
+    return None
+
+
+def _validate_python_dep_configs(proj_dir: Path) -> Optional[DependencyPrepResult]:
+    """Checks pip.conf/pip.ini/pyproject.toml for custom index URLs, proxies, or restricted URLs."""
+    for cfg_name in ("pip.conf", "pip.ini"):
+        cfg_path = proj_dir / cfg_name
+        if cfg_path.is_file():
+            try:
+                lines = cfg_path.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format="requirements.txt",
+                    check_name="dependency_prep_incomplete",
+                    summary=f"Failed to read '{cfg_name}': {exc}",
+                )
+            for line_no, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", ";", "[")):
+                    continue
+                key = stripped.split("=", 1)[0].strip().lower()
+                if key in ("index-url", "extra-index-url", "find-links", "trusted-host", "proxy"):
+                    return DependencyPrepResult(
+                        supported=True,
+                        complete=False,
+                        detected_format="requirements.txt",
+                        check_name="dependency_prep_incomplete",
+                        summary=(
+                            f"Disallowed custom index/proxy setting in {cfg_name}:{line_no} ({stripped!r}); "
+                            "outbound index overrides are denied."
+                        ),
+                    )
+
+    pyproj = proj_dir / "pyproject.toml"
+    if pyproj.is_file():
+        try:
+            data = tomllib.loads(pyproj.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        tools = data.get("tool")
+        if isinstance(tools, dict):
+            stack: list[Any] = [tools]
+            while stack:
+                curr = stack.pop()
+                if isinstance(curr, dict):
+                    for k, v in curr.items():
+                        k_low = str(k).lower()
+                        if k_low in ("index-url", "extra-index-url", "find-links", "url") and isinstance(v, str):
+                            url_err = _validate_dependency_url(v, context=f"pyproject.toml ({k})")
+                            if url_err or k_low in ("index-url", "extra-index-url", "find-links"):
+                                return DependencyPrepResult(
+                                    supported=True,
+                                    complete=False,
+                                    detected_format="pyproject.toml",
+                                    check_name="dependency_prep_incomplete",
+                                    summary=url_err
+                                    or f"Disallowed custom package index '{k}' in pyproject.toml.",
+                                )
+                        elif isinstance(v, (dict, list)):
+                            stack.append(v)
+                elif isinstance(curr, list):
+                    for item in curr:
+                        if isinstance(item, (dict, list)):
+                            stack.append(item)
+
+    return None
 
 
 def validate_requirements_file(req_path: Path) -> Optional[str]:
@@ -100,22 +316,19 @@ def validate_requirements_file(req_path: Path) -> Optional[str]:
 
 
 def validate_dependency_manifests(repo_path: Path) -> Optional[DependencyPrepResult]:
-    """Validates lockfiles and pinned requirement specs before allowing any dependency install."""
+    """Validates lockfiles, network restrictions, and pinned specs before any dependency install."""
     support = inspect_dependency_support(repo_path)
     if not support.supported:
         return support
 
     for proj_dir in _candidate_project_dirs(Path(repo_path)):
-        pkg_json = proj_dir / "package.json"
-        if pkg_json.is_file() and not (proj_dir / "node_modules").exists():
-            if not (proj_dir / "package-lock.json").is_file():
-                return DependencyPrepResult(
-                    supported=True,
-                    complete=False,
-                    detected_format="package.json",
-                    check_name="dependency_prep_incomplete",
-                    summary="package-lock.json required for reproducible npm ci",
-                )
+        node_issue = _validate_node_manifests(proj_dir)
+        if node_issue is not None:
+            return node_issue
+
+        py_cfg_issue = _validate_python_dep_configs(proj_dir)
+        if py_cfg_issue is not None:
+            return py_cfg_issue
 
         req_txt = proj_dir / "requirements.txt"
         if req_txt.is_file() and not (proj_dir / ".patchpr_pydeps").exists():

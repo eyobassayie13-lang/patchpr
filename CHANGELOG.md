@@ -5,6 +5,15 @@ All notable changes to PatchPR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-11-30
+
+### Added & Fixed
+- **Deterministic Run Branch & Crash Reconciliation (`patchpr/jobs/worker.py`, `patchpr/integrations/github/runner.py`, `patchpr/integrations/github/branches.py`, `patchpr/integrations/github/pull_requests.py`):** Passed `run_id=job.id` to derive deterministic migration branches (`patchpr/api-migration-{job.id[:8]}`) and ensured recovery workers detect already-pushed remote branches (`git ls-remote`) and open PRs (`owner:<branch>`) without duplicating pushes or pull requests (`SYS-10`).
+- **Dependency Install Network Policy Enforcement (`patchpr/sandbox/workspace.py`):** Extended `validate_dependency_manifests()` to block private/loopback/link-local/metadata URLs and custom index/proxy overrides in `.npmrc`, `package.json`, `package-lock.json` (`resolved` URLs), `pip.conf`/`pip.ini`, and `pyproject.toml`, routing non-compliant repositories to `NEEDS_REVIEW` (`dependency_prep_incomplete`) (`SYS-07`).
+- **Fail-Closed Mid-Worker Docker Unavailability (`patchpr/models.py`, `patchpr/sandbox/executor.py`, `patchpr/integrations/github/runner.py`, `patchpr/jobs/worker.py`):** Introduced `SandboxUnavailableError` and guaranteed that Docker daemon/container execution failures mid-worker transition jobs to `failed` (`error_stage="sandbox"`) with zero silent fallback to `--sandbox local` (`SYS-09`).
+- **Pre-SaaS System Acceptance Suite (`tests/integration/test_system_acceptance.py`):** Added failure-injection tests `SYS-01` through `SYS-10` covering concurrent lease races, crashed worker reclaim, webhook replay idempotency, untrusted patch/test-tampering rejection, runaway process/output/quota bounds, partial monorepo failure fail-closed guarantees, dependency network isolation, SSRF/external `$ref` blocking, Docker unavailability fail-closed behavior, and GitHub PR crash reconciliation.
+- **PR-Gated CI & Documentation Release Sync (`.github/workflows/ci.yml`, `docs/architecture/`, `LICENSE`, `README.md`):** Enabled `standard-tests`, `package-install-test`, `docker-integration`, and `postgres-integration` on every push/PR; upgraded `live-external` with real Docker PR execution (`dry_run` input) and automatic PR/branch cleanup; updated `ADR-001` through `ADR-005` to `Implemented (Verified in v0.7.1)`; and added the Customer CLI & Agent Skill Execution Grant to `LICENSE`.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

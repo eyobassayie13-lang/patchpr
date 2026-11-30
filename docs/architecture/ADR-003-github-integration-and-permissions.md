@@ -1,18 +1,16 @@
 # ADR-003: GitHub Integration and Repository Permissions
 
-- **Status:** Accepted
-- **Date:** 2026-11-25
+- **Status:** Implemented (Verified in v0.7.1)
+- **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
-- **Related milestone:** 2B
+- **Related milestones:** 2B, 2C, Pre-SaaS Hardening (`v0.7.1`)
 - **Related ADRs:** ADR-001, ADR-002, ADR-004
 
 ## Context
 
-Milestone 2B adds the GitHub PR Automator. The architecture blueprint specifies GitHub App authentication with least-privilege permissions, repository clone/fetch, migration branch creation, invocation of the existing engine in an isolated workspace, pushing only verified changes, and pull-request creation.
+PatchPR's GitHub PR Automator authenticates as a least-privilege GitHub App, clones target repositories into disposable workspaces, runs the isolated migration engine (`patchpr.pipeline.run_pipeline()`), verifies the migration inside the sandbox before pushing, creates or reconciles a deterministic migration branch, and opens an idempotent pull request against the base branch.
 
-As of v0.2.0, the repository does not yet contain GitHub integration modules or GitHub credentials handling. The engine itself is a standalone Python package and should remain independent of GitHub.
-
-PatchPR must not write unverified changes to a customer's default branch. It must also distinguish a successful migration from a successful GitHub push or pull-request operation.
+PatchPR enforces strict separation between migration/verification outcomes (`NEEDS_REVIEW`, `NO_CHANGES`, `VERIFIED_DRY_RUN`) and GitHub publication stages (`VERIFIED_PUSH_FAILED`, `PUSHED_PR_FAILED`, `PR_CREATED`), never mutating the customer's default branch.
 
 ## Decision
 
@@ -26,7 +24,7 @@ Request only the permissions required by the initial workflow:
 - **Contents: read and write** — clone/fetch source and push a dedicated migration branch.
 - **Pull requests: read and write** — inspect/create the pull request and avoid unnecessary duplicates where the flow can identify an existing run.
 
-Do not request administration, workflow, secrets, checks, issues, organization-membership, or other permissions unless a later feature demonstrates a concrete requirement and the permission change is reviewed. Webhook event subscriptions and webhook secret handling are addressed by ADR-004 for Milestone 2C.
+Do not request administration, workflow, secrets, checks, issues, organization-membership, or other permissions unless a later feature demonstrates a concrete requirement and the permission change is reviewed. Webhook event subscriptions and webhook secret handling are governed by ADR-004.
 
 ### Credentials
 
@@ -62,7 +60,9 @@ Treat these as separate outcomes:
 - Branch pushed, but pull-request creation failed.
 - Pull request created successfully.
 
-A verified migration is not equivalent to a created PR. Keep enough structured information to report the failure stage accurately. Durable job-state persistence is deferred to ADR-004/Milestone 2C.
+- A verified migration is not equivalent to a created PR; failure stages are preserved explicitly in `GitHubMigrationResult.error_stage` and durable job state (ADR-004).
+- Deterministic branch naming uses `patchpr/api-migration-<run_id>` (derived from `job.id[:8]` in workers or explicit `--branch` override) with remote branch tree inspection (`git ls-remote`) and open PR lookup (`owner:<branch>`) to prevent duplicate pushes or duplicate PRs across crashes/retries.
+- Pre-push stale base detection (`StaleBaseCommitError`) aborts push if the remote base branch moved ahead of the verified `base_commit_sha`.
 
 ## Alternatives considered
 
@@ -86,11 +86,10 @@ A verified migration is not equivalent to a created PR. Keep enough structured i
 - Git operations and GitHub REST API operations need separate error handling.
 - The system must handle token expiry, rate limits, repository-not-found/permission errors, and races where the base branch changes after the run starts.
 
-## Acceptance criteria
+## Implementation & Verification (v0.7.1)
 
-- A test GitHub App installation can clone a selected test repository using least-privilege permissions.
-- A run creates and pushes a separate migration branch without modifying the base branch.
-- A failed or incomplete verification produces no push and no pull request.
-- A verified non-empty diff can be pushed and opened as a pull request.
-- GitHub credentials are absent from verifier subprocess environments, logs, and committed repository files.
-- Push failure and PR-creation failure are reported separately from migration/verification outcomes.
+- **Modules:** [patchpr/integrations/github/client.py](../../patchpr/integrations/github/client.py), [patchpr/integrations/github/clone.py](../../patchpr/integrations/github/clone.py), [patchpr/integrations/github/branches.py](../../patchpr/integrations/github/branches.py), [patchpr/integrations/github/pull_requests.py](../../patchpr/integrations/github/pull_requests.py), [patchpr/integrations/github/runner.py](../../patchpr/integrations/github/runner.py).
+- **Test suites:**
+  - `tests/test_github_integration.py`: Least-privilege GitHub App RS256 JWT / installation token flow, SSRF/URL validation, shallow clone & push gating, redaction, PR formatting.
+  - `tests/test_worker_reliability.py`: Stale base detection (`StaleBaseCommitError`), idempotent branch push recovery, PR-only resume.
+  - `tests/integration/test_system_acceptance.py` (`SYS-08`, `SYS-10`): SSRF blocking and GitHub push/PR crash reconciliation without duplicate PR creation.

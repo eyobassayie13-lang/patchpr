@@ -1,22 +1,20 @@
 # ADR-004: Job Lifecycle, Persistence, and Webhook Idempotency
 
-- **Status:** Accepted (Implementation deferred to Milestone 2C)
-- **Date:** 2026-11-25
+- **Status:** Implemented (Verified in v0.7.1)
+- **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
-- **Related milestone:** 2C
+- **Related milestones:** 2C, Pre-SaaS Hardening (`v0.7.1`)
 - **Related ADRs:** ADR-001, ADR-002, ADR-003
 
 ## Context
 
-Milestone 2C introduces the webhook gateway, signature verification, persistent jobs, delivery deduplication, and a background worker. The architecture blueprint says webhook requests must be handled quickly: receive the event, verify its signature, check relevance, deduplicate the delivery, persist/enqueue a job, and return. It specifically warns against running a long migration inside the webhook request because GitHub may retry deliveries.
+PatchPR provides a FastAPI webhook gateway and job control API, constant-time HMAC-SHA256 webhook verification, persistent versioned storage (PostgreSQL with bounded `ThreadedConnectionPool` and `FOR UPDATE SKIP LOCKED`, plus SQLite for local dev/testing), `X-GitHub-Delivery` webhook deduplication, keyset cursor pagination (`/jobs`), `/health` readiness checks, and a standalone durable worker (`patchpr-worker`).
 
-The blueprint also distinguishes `Verified` from `PR Created`: a migration can pass verification even when the GitHub push or PR operation later fails. It recommends PostgreSQL for persistence and says a simple database-backed queue is sufficient for the first MVP.
-
-As of v0.2.0, the repository does not yet contain a web API, database, job manager, queue, or worker.
+Every job enforces explicit ADR-004 state transitions, immutable SHA-256 OpenAPI spec snapshots (`spec_snapshots`), and per-claim UUID fencing tokens (`claim_token`) with active lease expiry checks.
 
 ## Decision
 
-For Milestone 2C, use a **FastAPI webhook gateway, PostgreSQL-backed job lifecycle, and separately executable worker**. The webhook handler validates and records an event; it never performs the migration itself.
+PatchPR uses a **FastAPI webhook gateway, PostgreSQL-backed job lifecycle, and separately executable worker**. The webhook handler validates, deduplicates, and records an event; it never performs the migration itself.
 
 ### Webhook acceptance flow
 
@@ -94,15 +92,10 @@ Assume webhook delivery and worker execution are **at least once**, not exactly 
 - At-least-once worker execution requires idempotent GitHub side effects.
 - The webhook secret and database credentials need secure operational handling.
 
-## Implementation scope
+## Implementation & Verification (v0.7.1)
 
-This ADR documents the target architecture; it does **not** expand Milestone 2B. Do not add FastAPI, PostgreSQL, persistent jobs, webhook routes, or a queue just to complete the synchronous test-repository PR flow. Implement this ADR in Milestone 2C after the 2B GitHub path is proven.
-
-## Acceptance criteria for Milestone 2C
-
-- Invalid webhook signatures are rejected.
-- Repeated delivery IDs create at most one job.
-- The webhook handler returns without waiting for migration execution.
-- Accepted jobs and event history survive API/worker restarts.
-- A worker can claim and process queued jobs with recoverable failure states.
-- `verified` and `pr_created` remain distinct, and failed publication does not erase successful verification history.
+- **Modules:** [patchpr/api/app.py](../../patchpr/api/app.py), [patchpr/api/routes/webhooks.py](../../patchpr/api/routes/webhooks.py), [patchpr/api/routes/jobs.py](../../patchpr/api/routes/jobs.py), [patchpr/api/security/auth.py](../../patchpr/api/security/auth.py), [patchpr/api/security/rate_limit.py](../../patchpr/api/security/rate_limit.py), [patchpr/api/security/signatures.py](../../patchpr/api/security/signatures.py), [patchpr/storage/database.py](../../patchpr/storage/database.py), [patchpr/storage/migrations.py](../../patchpr/storage/migrations.py), [patchpr/storage/repositories.py](../../patchpr/storage/repositories.py), [patchpr/jobs/queue.py](../../patchpr/jobs/queue.py), [patchpr/jobs/manager.py](../../patchpr/jobs/manager.py), [patchpr/jobs/worker.py](../../patchpr/jobs/worker.py).
+- **Test suites:**
+  - `tests/test_webhooks_api.py` & `tests/test_api_security.py`: Constant-time HMAC verification, `X-GitHub-Delivery` deduplication, bearer auth, sliding-window rate limiting, body-size limits, cursor pagination, readiness probes.
+  - `tests/test_jobs_and_storage.py` & `tests/test_pre_saas_hardening.py`: Versioned schema migrations (`0001`–`0005`), ADR-004 state-machine transition guards, Postgres connection pooling.
+  - `tests/test_worker_reliability.py`, `tests/integration/test_postgres_live.py`, and `tests/integration/test_system_acceptance.py` (`SYS-01`, `SYS-02`, `SYS-03`, `SYS-09`, `SYS-10`).

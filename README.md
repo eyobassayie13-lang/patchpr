@@ -123,12 +123,15 @@ Use `--sandbox docker` (default for `github-pr` and `patchpr-worker`) or set `PA
 
 - **IPv6 Socket Hangs:** Outbound `httpx` clients and `git` commands force IPv4 (`local_address="0.0.0.0"` and `git -4`). Ensure outbound IPv4 routing is available for LLM and GitHub API calls.
 - **Groq 429 TPM Rate Limits:** Set `PATCHPR_PROVIDER=groq` with `GROQ_API_KEY`. PatchPR automatically parses Groq retry-after intervals (`<= 20s` waits and retries once), falls back from `openai/gpt-oss-120b` to `openai/gpt-oss-20b`, and falls back to Gemini Flash if `GEMINI_API_KEY` is configured.
-- **Live Integration Tests:** `pytest -v` skips `docker_live` and `postgres_live` by default. Run opt-in live suites with:
+- **Live Integration & System Acceptance Tests:** `pytest -v` executes the offline core suite plus `tests/integration/test_system_acceptance.py` (`SYS-01`–`SYS-10` failure-injection acceptance suite) and skips opt-in `docker_live` / `postgres_live` suites by default. Run opt-in live suites with:
   ```bash
   pytest -m docker_live -v
   PATCHPR_TEST_DATABASE_URL="postgresql://..." pytest -m postgres_live -v
   ```
+- **Known Verification Constraints (`v0.7.1`):**
+  - Dependency pre-installation requires `package-lock.json` (`npm ci`) or exact `==` pinned `requirements.txt`, rejects custom indexes or non-public/metadata registry URLs (`NEEDS_REVIEW`), and runs container verification offline (`--network=none`).
+  - Mid-worker Docker unavailability fails closed as `failed` (`error_stage="sandbox"`) with zero silent fallback to `--sandbox local`.
 
 ## License
 
-Proprietary — All Rights Reserved. See [LICENSE](LICENSE) for terms.
+Proprietary — All Rights Reserved, including a **Customer CLI & Agent Skill Execution Grant** for licensed customer developer/CI execution. See [LICENSE](LICENSE) for full terms.

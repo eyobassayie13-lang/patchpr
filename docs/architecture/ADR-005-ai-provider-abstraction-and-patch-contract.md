@@ -1,24 +1,16 @@
 # ADR-005: AI Provider Abstraction and Structured Patch Contract
 
-- **Status:** Accepted
-- **Date:** 2026-11-25
+- **Status:** Implemented (Verified in v0.7.1)
+- **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
-- **Related milestones:** 2A, 2B, 2C
+- **Related milestones:** 2A, 2B, 2C, Pre-SaaS Hardening (`v0.7.1`)
 - **Related ADRs:** ADR-001, ADR-002
 
 ## Context
 
-PatchPR uses AI only to propose constrained source edits. Deterministic OpenAPI diffing and AST discovery identify what changed and where. The verifier, not the model, decides whether a candidate migration passes configured checks.
+PatchPR uses AI only to propose constrained source edits via the provider-neutral `PatchBatch` / `PatchEdit` Pydantic contract in `patchpr/models.py`. Deterministic OpenAPI diffing (`patchpr/differ.py`) and tree-sitter AST discovery (`patchpr/locator.py`) identify what changed and where, while deterministic patch safety policies (`validate_patch_policy()`) and sandbox verification (`patchpr/verifier.py`) decide whether edits are safe and valid.
 
-As of v0.2.0, a provider-neutral Pydantic contract is already defined in `patchpr/models.py`:
-
-- `PatchEdit`: `file_path`, `search_block`, `replace_block`, and optional `rationale`.
-- `PatchBatch`: a list of `PatchEdit` objects.
-- `MigrationResult`: detected changes, target count, edits, verification status/output, and unified diff.
-
-The current `patchpr/patcher.py` contains both patch-generation logic and provider-specific Gemini/Groq networking, retries, fallback behavior, and response parsing. Gemini responses are requested in structured JSON mode; provider responses are converted/validated into `PatchBatch`. There is not yet a separate `providers/` package or a formal provider interface. The project guidance says to keep provider networking, timeouts, retries, and structured-output handling separate from patch logic, while creating an abstraction only when it removes real duplication.
-
-The current `pyproject.toml` imports a direct use of `httpx` in the patcher through the existing implementation, but does not list `httpx` as a direct project dependency. Depending on a transitive dependency is not a reliable dependency contract.
+Both Groq (`openai/gpt-oss-120b` / `openai/gpt-oss-20b` via IPv4 `httpx`) and Gemini (`google-genai` Flash structured output fallback) adhere to the `PatchBatch` contract, with `httpx` declared directly in `pyproject.toml`.
 
 ## Decision
 
@@ -89,17 +81,10 @@ No provider may bypass or override steps 4–6.
 - The shared Pydantic contract must be versioned carefully if future providers need additional capabilities.
 - Direct dependencies and provider-specific timeout/retry tests must be maintained.
 
-## Implementation notes
+## Implementation & Verification (v0.7.1)
 
-- Preserve the current `PatchEdit`, `PatchBatch`, and `MigrationResult` concepts; do not create a second competing patch schema for GitHub automation.
-- Do not refactor provider code merely to create directories. Extract adapters when doing so gives a clear, independently testable boundary.
-- Keep provider credentials and raw responses out of GitHub job persistence.
-
-## Acceptance criteria
-
-- Each configured provider returns a validated `PatchBatch` or a typed/clear failure.
-- Tests can exercise provider response parsing without making live network requests.
-- Provider retry/fallback behavior is bounded and does not weaken schema validation.
-- `apply_edits_safely()` remains the deterministic edit gate and rejects unsafe paths/ambiguous search blocks.
-- Verification independently determines success; provider output alone can never authorize a push or PR.
-- Direct runtime imports are declared as project dependencies.
+- **Modules:** [patchpr/models.py](../../patchpr/models.py), [patchpr/patcher.py](../../patchpr/patcher.py), [patchpr/verifier.py](../../patchpr/verifier.py), [pyproject.toml](../../pyproject.toml).
+- **Test suites:**
+  - `tests/test_patch_policies.py`: Deterministic AI patch safety gates (`validate_patch_policy()` file/line budgets, sensitive path denials, AST target proximity checks, test-assertion weakening rejections).
+  - `tests/test_patcher_and_cli.py` & `tests/test_packaging.py`: Offline Gemini/Groq provider parsing, transient retry/fallback handling, lazy optional imports, and explicit `httpx`/`pydantic` packaging dependencies.
+  - `tests/integration/test_system_acceptance.py` (`SYS-04`): End-to-end verification gate rejecting untrusted/tampered AI edits with `[POLICY VIOLATION]`.

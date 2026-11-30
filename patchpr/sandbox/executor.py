@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 import uuid
 
+from patchpr.models import SandboxUnavailableError
+
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_TOTAL_OUTPUT_BYTES = 2 * 1024 * 1024
 DEFAULT_DOCKER_IMAGE = "patchpr-sandbox:latest"
@@ -582,9 +584,9 @@ class DockerSandboxExecutor(SandboxExecutor):
         self.max_total_output_bytes = max_total_output_bytes
 
     def ensure_available(self) -> None:
-        """Fails closed with RuntimeError when docker CLI or daemon is unavailable."""
+        """Fails closed with SandboxUnavailableError when docker CLI or daemon is unavailable."""
         if shutil.which("docker") is None:
-            raise RuntimeError(
+            raise SandboxUnavailableError(
                 "Docker sandbox mode selected, but 'docker' binary was not found in PATH."
             )
         if not self.check_daemon:
@@ -600,13 +602,13 @@ class DockerSandboxExecutor(SandboxExecutor):
                 timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(
+            raise SandboxUnavailableError(
                 f"Docker sandbox mode selected, but Docker daemon check failed: {_redact_secrets(str(exc))}"
             ) from exc
 
         if probe.returncode != 0:
             detail = _redact_secrets(probe.stderr or probe.stdout).strip()
-            raise RuntimeError(
+            raise SandboxUnavailableError(
                 f"Docker sandbox mode selected, but Docker daemon is unavailable: {detail or 'non-zero exit'}"
             )
 
@@ -737,7 +739,7 @@ class DockerSandboxExecutor(SandboxExecutor):
             )
             cleanup_required = timed_out or limit_exceeded or (returncode == 125)
             if returncode == 125 and not timed_out and not limit_exceeded:
-                raise RuntimeError(
+                raise SandboxUnavailableError(
                     f"Docker sandbox failed to run container ({self.image}, exit 125): {output.strip()}"
                 )
             return ExecutionResult(
@@ -745,8 +747,10 @@ class DockerSandboxExecutor(SandboxExecutor):
                 output=output,
                 timed_out=timed_out,
             )
+        except SandboxUnavailableError:
+            raise
         except OSError as exc:
-            raise RuntimeError(
+            raise SandboxUnavailableError(
                 f"Docker sandbox execution error: {_redact_secrets(str(exc))}"
             ) from exc
         finally:

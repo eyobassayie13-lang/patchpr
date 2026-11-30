@@ -62,6 +62,21 @@ def run_pipeline(
         print(f"   - {t.file_path}:{t.start_line}-{t.end_line}{sym}{caller}")
 
     if not targets:
+        if any(c.requires_review for c in changes):
+            review_msg = (
+                "Manual review required: unsupported or ambiguous OpenAPI changes "
+                "(requires_review=True) have no safe auto-patch targets."
+            )
+            print(f"{YELLOW}⚠️  {review_msg}{RESET}")
+            return MigrationResult(
+                changes=changes,
+                targets_found=0,
+                verification_passed=False,
+                verification_output=review_msg,
+                outcome=MigrationOutcome.NEEDS_REVIEW,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+            )
         print(f"{YELLOW}⚠️  No affected code targets found in repository.{RESET}")
         return MigrationResult(
             changes=changes,
@@ -72,6 +87,24 @@ def run_pipeline(
             old_spec_sha256=old_spec_sha256,
             new_spec_sha256=new_spec_sha256,
         )
+
+    if all(c.requires_review for c in changes):
+        review_msg = (
+            "Manual review required: all detected OpenAPI changes are flagged "
+            "requires_review=True and cannot be safely auto-migrated."
+        )
+        print(f"{YELLOW}⚠️  {review_msg}{RESET}")
+        return MigrationResult(
+            changes=changes,
+            targets_found=len(targets),
+            verification_passed=False,
+            verification_output=review_msg,
+            outcome=MigrationOutcome.NEEDS_REVIEW,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+        )
+
+    has_review_only_changes = any(c.requires_review for c in changes)
 
     # Step 3: Constrained AI Patcher & Verification Sandbox
     print(f"\n{CYAN}{BOLD}🛠️  [Step 3/3] Generating AI patches and verifying in sandbox...{RESET}", flush=True)
@@ -89,7 +122,7 @@ def run_pipeline(
         changes=changes,
         targets=targets,
         max_retries=1,
-        apply_to_repo=apply,
+        apply_to_repo=apply and not has_review_only_changes,
         sandbox_mode=sandbox_mode,
         dependency_prep=dependency_prep,
     ).model_copy(
@@ -98,6 +131,20 @@ def run_pipeline(
             "new_spec_sha256": new_spec_sha256,
         }
     )
+
+    if has_review_only_changes and result.outcome == MigrationOutcome.VERIFIED:
+        review_note = (
+            "Manual review required: detected changes include requires_review=True "
+            "items that cannot be auto-verified without human sign-off."
+        )
+        combined_output = f"{review_note}\n\n{result.verification_output}".strip()
+        result = result.model_copy(
+            update={
+                "verification_passed": False,
+                "verification_output": combined_output,
+                "outcome": MigrationOutcome.NEEDS_REVIEW,
+            }
+        )
 
     # Report Summary
     if result.outcome == MigrationOutcome.VERIFIED:

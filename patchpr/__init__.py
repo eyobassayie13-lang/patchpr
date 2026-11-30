@@ -14,7 +14,7 @@ from patchpr.models import (
     PatchBatch,
     PatchEdit,
 )
-from patchpr.patcher import apply_edits_safely, filter_changes, generate_patches
+from patchpr.patcher import apply_edits_safely, filter_changes, generate_patches, validate_patch_policy
 from patchpr.verifier import verify_in_sandbox
 
 __all__ = [
@@ -35,5 +35,6 @@ __all__ = [
     "load_spec",
     "load_spec_with_sha256",
     "locate_affected_targets",
+    "validate_patch_policy",
     "verify_in_sandbox",
 ]

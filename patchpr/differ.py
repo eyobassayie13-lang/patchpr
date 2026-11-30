@@ -10,7 +10,46 @@ import yaml
 
 from patchpr.models import BreakingChange, ChangeType
 
-HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+_UPPER_CONSTRAINTS = ("maxLength", "maximum", "exclusiveMaximum", "maxItems")
+_LOWER_CONSTRAINTS = ("minLength", "minimum", "exclusiveMinimum", "minItems")
+_SCHEMA_META_KEYS = frozenset({"description", "title", "example", "examples", "deprecated", "readOnly", "writeOnly"})
+
+
+def _val_key(val: Any) -> str:
+    """Stable canonical key for comparing OpenAPI enum/const values without bool/int conflation."""
+    return json.dumps(val, sort_keys=True, default=str)
+
+
+def _direct_external_ref(schema: Any) -> str | None:
+    """Return an external $ref string (not starting with '#/') if directly present on schema."""
+    if isinstance(schema, dict):
+        ref = schema.get("$ref")
+        if isinstance(ref, str) and not ref.startswith("#/"):
+            return ref
+    return None
+
+
+def _has_external_ref(obj: Any, seen: set[int] | None = None) -> bool:
+    """Recursively check whether obj contains any external $ref (not starting with '#/')."""
+    if seen is None:
+        seen = set()
+    if isinstance(obj, dict):
+        obj_id = id(obj)
+        if obj_id in seen:
+            return False
+        seen.add(obj_id)
+        ref = obj.get("$ref")
+        if isinstance(ref, str) and not ref.startswith("#/"):
+            return True
+        return any(_has_external_ref(v, seen) for k, v in obj.items() if k != "$ref")
+    if isinstance(obj, list):
+        obj_id = id(obj)
+        if obj_id in seen:
+            return False
+        seen.add(obj_id)
+        return any(_has_external_ref(item, seen) for item in obj)
+    return False
 
 
 def compute_spec_sha256(raw_text: str) -> str:
@@ -246,52 +285,427 @@ def _collect_parameters(spec: dict, path_item: dict, operation: dict) -> list[di
     return resolved
 
 
+def _resolve_local_ref_only(spec: dict, schema: Any, visited: set[str] | None = None) -> Any:
+    """Resolves local '#/' $ref chains while preserving outer composition keys like oneOf/anyOf."""
+    if not isinstance(schema, dict) or "$ref" not in schema:
+        return schema
+    ref = schema["$ref"]
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return schema
+    if visited is None:
+        visited = set()
+    if ref in visited:
+        return {k: v for k, v in schema.items() if k != "$ref"}
+    parts = ref[2:].split("/")
+    current: Any = spec
+    for part in parts:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return schema
+    resolved = _resolve_local_ref_only(spec, current, visited | {ref})
+    if isinstance(resolved, dict):
+        return {**resolved, **{k: v for k, v in schema.items() if k != "$ref"}}
+    return resolved
+
+
+def _is_null_branch(spec: dict, branch: Any) -> bool:
+    """Return True if a union branch represents only OpenAPI null."""
+    res = _resolve_local_ref_only(spec, branch)
+    return isinstance(res, dict) and res.get("type") == "null"
+
+
+def _branch_identity(spec: dict, branch: Any, visited: set[str] | None = None) -> Any:
+    """Canonical comparable key for a union branch (supports local $ref and inline schemas)."""
+    if isinstance(branch, dict):
+        ref = branch.get("$ref")
+        if isinstance(ref, str):
+            if not ref.startswith("#/"):
+                return ("ext_ref", ref)
+            return ("ref", ref.split("/")[-1].replace("~1", "/").replace("~0", "~"))
+    res = _resolve_local_ref_only(spec, branch, visited)
+    if not isinstance(res, dict):
+        return res
+    cleaned: dict[str, Any] = {}
+    for k in sorted(res.keys()):
+        if k in _SCHEMA_META_KEYS:
+            continue
+        v = res[k]
+        if k == "properties" and isinstance(v, dict):
+            cleaned[k] = {pk: _branch_identity(spec, pv, visited) for pk, pv in sorted(v.items())}
+        elif k == "items":
+            cleaned[k] = _branch_identity(spec, v, visited)
+        elif k in ("oneOf", "anyOf", "allOf") and isinstance(v, list):
+            cleaned[k] = [_branch_identity(spec, item, visited) for item in v]
+        elif k == "required" and isinstance(v, list):
+            cleaned[k] = sorted(v)
+        else:
+            cleaned[k] = v
+    return ("schema", json.dumps(cleaned, sort_keys=True, default=str))
+
+
+def _check_unsupported_or_ambiguous(
+    old_spec: dict,
+    new_spec: dict,
+    old_schema: Any,
+    new_schema: Any,
+    *,
+    method: str,
+    path: str,
+    field_path: str | None,
+    req_ctx: str = "",
+) -> list[BreakingChange]:
+    """Detect external $ref pointers and narrowed multi-branch oneOf/anyOf unions."""
+    old_res = _resolve_local_ref_only(old_spec, old_schema)
+    new_res = _resolve_local_ref_only(new_spec, new_schema)
+
+    old_ext = _direct_external_ref(old_schema) or _direct_external_ref(old_res)
+    new_ext = _direct_external_ref(new_schema) or _direct_external_ref(new_res)
+    if old_ext or new_ext:
+        ref_label = new_ext or old_ext
+        target_label = f"'{field_path}'" if field_path else (path or "schema")
+        return [
+            BreakingChange(
+                change_type=ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE,
+                method=method,
+                path=path,
+                field_path=field_path,
+                old_value=old_ext,
+                new_value=new_ext,
+                summary=f"External $ref '{ref_label}' in {target_label} requires manual review{req_ctx}",
+                requires_review=True,
+            )
+        ]
+
+    if not isinstance(old_res, dict):
+        return []
+
+    for union_key in ("oneOf", "anyOf"):
+        old_raw_branches = old_res.get(union_key)
+        if not isinstance(old_raw_branches, list):
+            continue
+        old_branches = [b for b in old_raw_branches if not _is_null_branch(old_spec, b)]
+        if len(old_branches) < 2:
+            continue
+
+        # Check for external refs inside any branch first
+        for b in old_branches:
+            b_ext = _direct_external_ref(b)
+            if b_ext:
+                target_label = f"'{field_path}'" if field_path else (path or "schema")
+                return [
+                    BreakingChange(
+                        change_type=ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE,
+                        method=method,
+                        path=path,
+                        field_path=field_path,
+                        old_value=b_ext,
+                        new_value=None,
+                        summary=f"External $ref '{b_ext}' in {union_key} of {target_label} requires manual review{req_ctx}",
+                        requires_review=True,
+                    )
+                ]
+
+        if isinstance(new_res, dict) and isinstance(new_res.get(union_key), list):
+            new_branches = [b for b in new_res[union_key] if not _is_null_branch(new_spec, b)]
+        elif isinstance(new_res, dict):
+            other_key = "anyOf" if union_key == "oneOf" else "oneOf"
+            if isinstance(new_res.get(other_key), list):
+                new_branches = [b for b in new_res[other_key] if not _is_null_branch(new_spec, b)]
+            elif new_res and not _is_null_branch(new_spec, new_res):
+                new_branches = [new_res]
+            else:
+                new_branches = []
+        else:
+            new_branches = []
+
+        for b in new_branches:
+            b_ext = _direct_external_ref(b)
+            if b_ext:
+                target_label = f"'{field_path}'" if field_path else (path or "schema")
+                return [
+                    BreakingChange(
+                        change_type=ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE,
+                        method=method,
+                        path=path,
+                        field_path=field_path,
+                        old_value=None,
+                        new_value=b_ext,
+                        summary=f"External $ref '{b_ext}' in {union_key} of {target_label} requires manual review{req_ctx}",
+                        requires_review=True,
+                    )
+                ]
+
+        old_ids = [_branch_identity(old_spec, b) for b in old_branches]
+        new_ids = {_branch_identity(new_spec, b) for b in new_branches}
+        removed_branches = [oid for oid in old_ids if oid not in new_ids]
+        if removed_branches or len(new_branches) < len(old_branches):
+            target_label = f"'{field_path}'" if field_path else (path or "schema")
+            return [
+                BreakingChange(
+                    change_type=ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE,
+                    method=method,
+                    path=path,
+                    field_path=field_path,
+                    old_value=f"{union_key}({len(old_branches)} branches)",
+                    new_value=f"{len(new_branches)} branch(es)",
+                    summary=(
+                        f"{union_key} composition on {target_label} narrowed from "
+                        f"{len(old_branches)} to {len(new_branches)} non-null variant(s) "
+                        f"and requires manual review{req_ctx}"
+                    ),
+                    requires_review=True,
+                )
+            ]
+
+    return []
+
+
+def _check_enum_removal(
+    old_s: dict,
+    new_s: dict,
+    *,
+    method: str,
+    path: str,
+    field_path: str | None,
+    target_label: str,
+    req_ctx: str = "",
+) -> list[BreakingChange]:
+    """Detect removed allowed enum values (excluding single-value enum -> matching const)."""
+    old_enum = old_s.get("enum")
+    if not isinstance(old_enum, list) or not old_enum:
+        return []
+
+    if "enum" in new_s and isinstance(new_s["enum"], list):
+        new_enum = new_s["enum"]
+        new_keys = {_val_key(v) for v in new_enum}
+        removed = [v for v in old_enum if _val_key(v) not in new_keys]
+        if removed:
+            removed_str = ", ".join(map(str, removed))
+            allowed_str = ", ".join(map(str, new_enum))
+            return [
+                BreakingChange(
+                    change_type=ChangeType.ENUM_VALUE_REMOVED,
+                    method=method,
+                    path=path,
+                    field_path=field_path,
+                    old_value=removed_str,
+                    new_value=allowed_str or None,
+                    summary=f"Enum value(s) [{removed_str}] removed from {target_label}{req_ctx}",
+                )
+            ]
+    elif "const" in new_s:
+        new_const = new_s["const"]
+        if len(old_enum) == 1 and _val_key(old_enum[0]) == _val_key(new_const):
+            return []
+        removed = [v for v in old_enum if _val_key(v) != _val_key(new_const)]
+        if removed:
+            removed_str = ", ".join(map(str, removed))
+            return [
+                BreakingChange(
+                    change_type=ChangeType.ENUM_VALUE_REMOVED,
+                    method=method,
+                    path=path,
+                    field_path=field_path,
+                    old_value=removed_str,
+                    new_value=str(new_const),
+                    summary=f"Enum value(s) [{removed_str}] removed from {target_label} (narrowed to const '{new_const}'){req_ctx}",
+                )
+            ]
+    return []
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _check_constraints_tightened(
+    old_s: dict,
+    new_s: dict,
+    *,
+    method: str,
+    path: str,
+    field_path: str | None,
+    target_label: str,
+    req_ctx: str = "",
+) -> list[BreakingChange]:
+    """Detect tightened numeric, length, item, or regex pattern validation constraints."""
+    old_parts: list[str] = []
+    new_parts: list[str] = []
+    descs: list[str] = []
+
+    for key in _UPPER_CONSTRAINTS:
+        old_v = old_s.get(key)
+        new_v = new_s.get(key)
+        if _is_number(new_v):
+            if _is_number(old_v) and new_v < old_v:
+                old_parts.append(f"{key}={old_v}")
+                new_parts.append(f"{key}={new_v}")
+                descs.append(f"{key} decreased {old_v} -> {new_v}")
+            elif old_v is None:
+                old_parts.append(f"{key}=unbounded")
+                new_parts.append(f"{key}={new_v}")
+                descs.append(f"{key}={new_v} added")
+        elif key == "exclusiveMaximum" and new_v is True and old_v is not True:
+            old_parts.append("exclusiveMaximum=false")
+            new_parts.append("exclusiveMaximum=true")
+            descs.append("exclusiveMaximum enabled")
+
+    for key in _LOWER_CONSTRAINTS:
+        old_v = old_s.get(key)
+        new_v = new_s.get(key)
+        if _is_number(new_v):
+            if _is_number(old_v) and new_v > old_v:
+                old_parts.append(f"{key}={old_v}")
+                new_parts.append(f"{key}={new_v}")
+                descs.append(f"{key} increased {old_v} -> {new_v}")
+            elif old_v is None:
+                old_parts.append(f"{key}=unbounded")
+                new_parts.append(f"{key}={new_v}")
+                descs.append(f"{key}={new_v} added")
+        elif key == "exclusiveMinimum" and new_v is True and old_v is not True:
+            old_parts.append("exclusiveMinimum=false")
+            new_parts.append("exclusiveMinimum=true")
+            descs.append("exclusiveMinimum enabled")
+
+    old_pattern = old_s.get("pattern")
+    new_pattern = new_s.get("pattern")
+    if isinstance(new_pattern, str) and old_pattern != new_pattern:
+        if old_pattern is None:
+            old_parts.append("pattern=none")
+            new_parts.append(f"pattern={new_pattern}")
+            descs.append(f"pattern '{new_pattern}' added")
+        else:
+            old_parts.append(f"pattern={old_pattern}")
+            new_parts.append(f"pattern={new_pattern}")
+            descs.append(f"pattern changed '{old_pattern}' -> '{new_pattern}'")
+
+    if not descs:
+        return []
+
+    return [
+        BreakingChange(
+            change_type=ChangeType.CONSTRAINT_TIGHTENED,
+            method=method,
+            path=path,
+            field_path=field_path,
+            old_value="; ".join(old_parts),
+            new_value="; ".join(new_parts),
+            summary=f"Constraint(s) tightened on {target_label}: {'; '.join(descs)}{req_ctx}",
+        )
+    ]
+
+
 def _diff_parameters(
+    old_spec: dict,
+    new_spec: dict,
     method: str,
     path: str,
     old_params: list[dict],
     new_params: list[dict],
+    ctx: "DiffContext | None" = None,
 ) -> list[BreakingChange]:
-    """Check for newly added required parameters."""
+    """Compare query, path, and header parameters for removals, requiredness, type, enum, and constraints."""
     changes: list[BreakingChange] = []
     old_map = {(p["name"], p.get("in", "query")): p for p in old_params}
+    new_map = {(p["name"], p.get("in", "query")): p for p in new_params}
+    norm_cache = getattr(ctx, "norm_cache", None) if ctx else None
 
-    for new_p in new_params:
-        name = new_p["name"]
-        loc = new_p.get("in", "query")
-        key = (name, loc)
-        is_required = bool(new_p.get("required", False) or loc == "path")
-
-        if not is_required:
-            continue
-
-        if key not in old_map:
+    for (name, loc), old_p in old_map.items():
+        if loc in ("query", "path", "header") and (name, loc) not in new_map:
             changes.append(
                 BreakingChange(
-                    change_type=ChangeType.REQUIRED_PARAM_ADDED,
+                    change_type=ChangeType.PARAMETER_REMOVED,
                     method=method,
                     path=path,
                     field_path=name,
-                    old_value=None,
-                    new_value="required",
-                    summary=f"Required {loc} parameter '{name}' was added",
+                    old_value=loc,
+                    new_value=None,
+                    summary=f"{loc.capitalize()} parameter '{name}' was removed",
                 )
             )
-        else:
-            old_p = old_map[key]
-            old_required = bool(old_p.get("required", False) or loc == "path")
-            if not old_required:
+
+    for (name, loc), new_p in new_map.items():
+        is_required = bool(new_p.get("required", False) or loc == "path")
+
+        if (name, loc) not in old_map:
+            if is_required:
                 changes.append(
                     BreakingChange(
                         change_type=ChangeType.REQUIRED_PARAM_ADDED,
                         method=method,
                         path=path,
                         field_path=name,
-                        old_value="optional",
+                        old_value=None,
                         new_value="required",
-                        summary=f"{loc.capitalize()} parameter '{name}' became required",
+                        summary=f"Required {loc} parameter '{name}' was added",
                     )
                 )
+            continue
+
+        old_p = old_map[(name, loc)]
+        old_required = bool(old_p.get("required", False) or loc == "path")
+        if is_required and not old_required:
+            changes.append(
+                BreakingChange(
+                    change_type=ChangeType.REQUIRED_PARAM_ADDED,
+                    method=method,
+                    path=path,
+                    field_path=name,
+                    old_value="optional",
+                    new_value="required",
+                    summary=f"{loc.capitalize()} parameter '{name}' became required",
+                )
+            )
+
+        if loc not in ("query", "path", "header"):
+            continue
+
+        old_p_schema = old_p.get("schema", {})
+        new_p_schema = new_p.get("schema", {})
+
+        ambig = _check_unsupported_or_ambiguous(
+            old_spec,
+            new_spec,
+            old_p_schema,
+            new_p_schema,
+            method=method,
+            path=path,
+            field_path=name,
+        )
+        if ambig:
+            changes.extend(ambig)
+            continue
+
+        old_s = _normalize_schema(old_spec, old_p_schema, norm_cache=norm_cache)
+        new_s = _normalize_schema(new_spec, new_p_schema, norm_cache=norm_cache)
+        if not old_s or not new_s:
+            continue
+
+        old_type = _get_schema_type(old_s)
+        new_type = _get_schema_type(new_s)
+        label = f"{loc} parameter '{name}'"
+        if old_type and new_type and old_type != new_type:
+            changes.append(
+                BreakingChange(
+                    change_type=ChangeType.PARAMETER_TYPE_CHANGED,
+                    method=method,
+                    path=path,
+                    field_path=name,
+                    old_value=str(old_type),
+                    new_value=str(new_type),
+                    summary=f"{loc.capitalize()} parameter '{name}' type changed from '{old_type}' to '{new_type}'",
+                )
+            )
+            continue
+
+        changes.extend(
+            _check_enum_removal(old_s, new_s, method=method, path=path, field_path=name, target_label=label)
+        )
+        changes.extend(
+            _check_constraints_tightened(old_s, new_s, method=method, path=path, field_path=name, target_label=label)
+        )
 
     return changes
 
@@ -414,6 +828,8 @@ def _compute_unchanged_schemas(old_components: dict, new_components: dict) -> tu
         if name not in old_schemas or name not in new_schemas:
             directly_changed.add(name)
         elif old_schemas[name] != new_schemas[name]:
+            directly_changed.add(name)
+        elif _has_external_ref(old_schemas[name]) or _has_external_ref(new_schemas[name]):
             directly_changed.add(name)
 
     reverse_graph: dict[str, set[str]] = defaultdict(set)
@@ -548,7 +964,14 @@ def _adapt_request_change(
         old_f_path = f"{caller_prefix}.{c.old_value}" if caller_prefix else c.old_value
         summary = f"Request field '{old_f_path}' was renamed to '{c.new_value}'{req_ctx}"
     else:
-        summary = f"Request field '{f_path}' changed{req_ctx}"
+        summary = c.summary
+        if caller_prefix:
+            if c.field_path:
+                summary = summary.replace(f"'{c.field_path}'", f"'{f_path}'", 1)
+            elif f_path:
+                summary = summary.replace("in schema", f"in '{f_path}'", 1).replace("on schema", f"on '{f_path}'", 1).replace("from schema", f"from '{f_path}'", 1)
+        if req_ctx and req_ctx not in summary:
+            summary = f"{summary}{req_ctx}"
 
     return BreakingChange(
         change_type=c.change_type,
@@ -558,6 +981,7 @@ def _adapt_request_change(
         old_value=c.old_value,
         new_value=c.new_value,
         summary=summary,
+        requires_review=c.requires_review,
     )
 
 
@@ -576,6 +1000,8 @@ def _adapt_response_change(
         summary = summary.replace("in  response", f"in {status_code} response", 1)
     if caller_prefix and c.field_path:
         summary = summary.replace(f"'{c.field_path}'", f"'{f_path}'", 1)
+    elif caller_prefix and f_path:
+        summary = summary.replace("in schema", f"in '{f_path}'", 1).replace("on schema", f"on '{f_path}'", 1).replace("from schema", f"from '{f_path}'", 1)
     if caller_prefix and c.change_type == ChangeType.RESPONSE_FIELD_RENAMED and c.old_value:
         old_f_path = f"{caller_prefix}.{c.old_value}"
         summary = summary.replace(f"'{c.old_value}'", f"'{old_f_path}'", 1)
@@ -588,6 +1014,7 @@ def _adapt_response_change(
         old_value=c.old_value,
         new_value=c.new_value,
         summary=summary,
+        requires_review=c.requires_review,
     )
 
 
@@ -611,7 +1038,11 @@ def _adapt_schema_change(
         else:
             summary = f"Required schema field '{f_path}' was added to '{schema_name}'"
     else:
-        summary = f"Schema field '{f_path}' changed in '{schema_name}'"
+        summary = c.summary
+        if caller_prefix and c.field_path:
+            summary = summary.replace(f"'{c.field_path}'", f"'{f_path}'", 1)
+        elif caller_prefix and f_path:
+            summary = summary.replace("in schema", f"in '{f_path}'", 1).replace("on schema", f"on '{f_path}'", 1).replace("from schema", f"from '{f_path}'", 1)
 
     return BreakingChange(
         change_type=c.change_type,
@@ -621,6 +1052,7 @@ def _adapt_schema_change(
         old_value=c.old_value,
         new_value=c.new_value,
         summary=summary,
+        requires_review=c.requires_review,
     )
 
 
@@ -642,8 +1074,10 @@ def _diff_request_schema(
     if depth >= ctx.max_depth:
         return []
 
-    # 1. Fast path: exact same $ref pointing to an unchanged schema
-    if isinstance(old_schema, dict) and isinstance(new_schema, dict):
+    has_ext = _has_external_ref(old_schema) or _has_external_ref(new_schema)
+
+    # 1. Fast path: exact same $ref pointing to an unchanged schema (skip if external ref present)
+    if not has_ext and isinstance(old_schema, dict) and isinstance(new_schema, dict):
         old_ref_str = old_schema.get("$ref")
         new_ref_str = new_schema.get("$ref")
         if (
@@ -656,8 +1090,12 @@ def _diff_request_schema(
             if ref_name in ctx.unchanged_refs:
                 return []
 
-    # 2. Short-circuit if schemas are structurally identical and contain no changed refs
-    if old_schema == new_schema and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache):
+    # 2. Short-circuit if schemas are structurally identical and contain no changed/external refs
+    if (
+        not has_ext
+        and old_schema == new_schema
+        and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache)
+    ):
         return []
 
     # 3. Target request property summary context for downstream patching
@@ -666,11 +1104,25 @@ def _diff_request_schema(
         if summary_str and summary_str != "any":
             req_ctx = f" [target request fields: {summary_str}]"
 
+    # 3b. Check unsupported external $ref / narrowed multi-branch oneOf/anyOf before memoization/$ref unwrap
+    ambig = _check_unsupported_or_ambiguous(
+        old_spec,
+        new_spec,
+        old_schema,
+        new_schema,
+        method=method,
+        path=path,
+        field_path=prefix or None,
+        req_ctx=req_ctx,
+    )
+    if ambig:
+        return ambig
+
     # 4. Check memoization on $ref
     old_ref = old_schema.get("$ref") if isinstance(old_schema, dict) else None
     new_ref = new_schema.get("$ref") if isinstance(new_schema, dict) else None
 
-    if old_ref and new_ref:
+    if old_ref and new_ref and old_ref.startswith("#/") and new_ref.startswith("#/"):
         key = (old_ref, new_ref, "request")
         if key in ctx.in_progress:
             return []
@@ -748,21 +1200,61 @@ def _diff_request_schema(
         ]
 
     if old_type == "array" or new_type == "array":
-        array_prefix = f"{prefix}[]" if prefix else "[]"
-        return _diff_request_schema(
-            old_spec,
-            new_spec,
-            method,
-            path,
-            old_s.get("items", {}),
-            new_s.get("items", {}),
-            array_prefix,
-            depth + 1,
-            req_ctx,
-            ctx=ctx,
+        array_changes: list[BreakingChange] = []
+        array_label = f"request field '{prefix}'" if prefix else "request body"
+        array_changes.extend(
+            _check_constraints_tightened(
+                old_s,
+                new_s,
+                method=method,
+                path=path,
+                field_path=prefix or None,
+                target_label=array_label,
+                req_ctx=req_ctx,
+            )
         )
+        array_prefix = f"{prefix}[]" if prefix else "[]"
+        array_changes.extend(
+            _diff_request_schema(
+                old_spec,
+                new_spec,
+                method,
+                path,
+                old_s.get("items", {}),
+                new_s.get("items", {}),
+                array_prefix,
+                depth + 1,
+                req_ctx,
+                ctx=ctx,
+            )
+        )
+        return array_changes
 
     changes: list[BreakingChange] = []
+    req_label = f"request field '{prefix}'" if prefix else "request schema"
+    changes.extend(
+        _check_enum_removal(
+            old_s,
+            new_s,
+            method=method,
+            path=path,
+            field_path=prefix or None,
+            target_label=req_label,
+            req_ctx=req_ctx,
+        )
+    )
+    changes.extend(
+        _check_constraints_tightened(
+            old_s,
+            new_s,
+            method=method,
+            path=path,
+            field_path=prefix or None,
+            target_label=req_label,
+            req_ctx=req_ctx,
+        )
+    )
+
     old_props = old_s.get("properties", {})
     new_props = new_s.get("properties", {})
     old_req = set(old_s.get("required", []))
@@ -892,8 +1384,10 @@ def _diff_response_schema(
     if depth >= ctx.max_depth:
         return []
 
-    # 1. Fast path: exact same $ref pointing to an unchanged schema
-    if isinstance(old_schema, dict) and isinstance(new_schema, dict):
+    has_ext = _has_external_ref(old_schema) or _has_external_ref(new_schema)
+
+    # 1. Fast path: exact same $ref pointing to an unchanged schema (skip if external ref present)
+    if not has_ext and isinstance(old_schema, dict) and isinstance(new_schema, dict):
         old_ref_str = old_schema.get("$ref")
         new_ref_str = new_schema.get("$ref")
         if (
@@ -906,15 +1400,32 @@ def _diff_response_schema(
             if ref_name in ctx.unchanged_refs:
                 return []
 
-    # 2. Short-circuit if schemas are structurally identical and contain no changed refs
-    if old_schema == new_schema and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache):
+    # 2. Short-circuit if schemas are structurally identical and contain no changed/external refs
+    if (
+        not has_ext
+        and old_schema == new_schema
+        and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache)
+    ):
         return []
+
+    # 2b. Check unsupported external $ref / narrowed multi-branch oneOf/anyOf
+    ambig = _check_unsupported_or_ambiguous(
+        old_spec,
+        new_spec,
+        old_schema,
+        new_schema,
+        method=method,
+        path=path,
+        field_path=prefix or None,
+    )
+    if ambig:
+        return ambig
 
     # 3. Check memoization on $ref
     old_ref = old_schema.get("$ref") if isinstance(old_schema, dict) else None
     new_ref = new_schema.get("$ref") if isinstance(new_schema, dict) else None
 
-    if old_ref and new_ref:
+    if old_ref and new_ref and old_ref.startswith("#/") and new_ref.startswith("#/"):
         key = (old_ref, new_ref, "response")
         if key in ctx.in_progress:
             return []
@@ -986,6 +1497,18 @@ def _diff_response_schema(
         )
 
     changes: list[BreakingChange] = []
+    resp_label = f"response field '{prefix}'" if prefix else f"{status_code} response schema"
+    changes.extend(
+        _check_enum_removal(
+            old_s,
+            new_s,
+            method=method,
+            path=path,
+            field_path=prefix or None,
+            target_label=resp_label,
+        )
+    )
+
     old_props = old_s.get("properties", {})
     new_props = new_s.get("properties", {})
 
@@ -1123,8 +1646,10 @@ def _diff_component_schema(
     if depth >= ctx.max_depth:
         return []
 
-    # 1. Fast path: exact same $ref pointing to an unchanged schema
-    if isinstance(old_schema, dict) and isinstance(new_schema, dict):
+    has_ext = _has_external_ref(old_schema) or _has_external_ref(new_schema)
+
+    # 1. Fast path: exact same $ref pointing to an unchanged schema (skip if external ref present)
+    if not has_ext and isinstance(old_schema, dict) and isinstance(new_schema, dict):
         old_ref_str = old_schema.get("$ref")
         new_ref_str = new_schema.get("$ref")
         if (
@@ -1137,15 +1662,32 @@ def _diff_component_schema(
             if ref_name in ctx.unchanged_refs:
                 return []
 
-    # 2. Short-circuit if schemas are structurally identical and contain no changed refs
-    if old_schema == new_schema and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache):
+    # 2. Short-circuit if schemas are structurally identical and contain no changed/external refs
+    if (
+        not has_ext
+        and old_schema == new_schema
+        and not _has_changed_ref(old_schema, ctx.changed_refs, ctx.has_changed_cache)
+    ):
         return []
+
+    # 2b. Check unsupported external $ref / narrowed multi-branch oneOf/anyOf
+    ambig = _check_unsupported_or_ambiguous(
+        old_spec,
+        new_spec,
+        old_schema,
+        new_schema,
+        method="SCHEMA",
+        path=f"components.schemas.{schema_name}",
+        field_path=prefix or None,
+    )
+    if ambig:
+        return ambig
 
     # 3. Check memoization on $ref
     old_ref = old_schema.get("$ref") if isinstance(old_schema, dict) else None
     new_ref = new_schema.get("$ref") if isinstance(new_schema, dict) else None
 
-    if old_ref and new_ref:
+    if old_ref and new_ref and old_ref.startswith("#/") and new_ref.startswith("#/"):
         key = (old_ref, new_ref, "schema")
         if key in ctx.in_progress:
             return []
@@ -1218,6 +1760,18 @@ def _diff_component_schema(
         )
 
     changes: list[BreakingChange] = []
+    schema_label = f"schema field '{prefix}' in '{schema_name}'" if prefix else f"schema '{schema_name}'"
+    changes.extend(
+        _check_enum_removal(
+            old_s,
+            new_s,
+            method="SCHEMA",
+            path=f"components.schemas.{schema_name}",
+            field_path=prefix or None,
+            target_label=schema_label,
+        )
+    )
+
     old_props = old_s.get("properties", {}) if isinstance(old_s.get("properties"), dict) else {}
     new_props = new_s.get("properties", {}) if isinstance(new_s.get("properties"), dict) else {}
     old_req = set(old_s.get("required", [])) if isinstance(old_s.get("required"), list) else set()
@@ -1287,6 +1841,242 @@ def _diff_component_schema(
                 ctx=ctx,
             )
         )
+
+    return changes
+
+
+def _effective_security(spec: dict, op: dict) -> list[dict[str, list[str]]]:
+    """Resolve OpenAPI effective operation security (operation 'security' overrides root)."""
+    raw = op["security"] if "security" in op else spec.get("security", [])
+    if not isinstance(raw, list):
+        return []
+    return [entry for entry in raw if isinstance(entry, dict)]
+
+
+def _diff_operation_security(
+    old_spec: dict,
+    new_spec: dict,
+    method: str,
+    path: str,
+    old_op: dict,
+    new_op: dict,
+) -> list[BreakingChange]:
+    """Detect added required auth schemes, removed auth options, or altered securityScheme defs."""
+    old_eff = _effective_security(old_spec, old_op) or [{}]
+    new_eff = _effective_security(new_spec, new_op) or [{}]
+
+    def _option_satisfied(old_opt: dict[str, list[str]], new_opt: dict[str, list[str]]) -> bool:
+        if not set(new_opt.keys()).issubset(old_opt.keys()):
+            return False
+        for scheme_name, req_scopes in new_opt.items():
+            old_scopes = old_opt.get(scheme_name) or []
+            if not set(req_scopes or []).issubset(old_scopes):
+                return False
+        return True
+
+    old_public = any(len(opt) == 0 for opt in old_eff)
+    new_public = any(len(opt) == 0 for opt in new_eff)
+
+    if old_public and not new_public:
+        schemes_desc = ", ".join(sorted({k for opt in new_eff for k in opt.keys()}))
+        return [
+            BreakingChange(
+                change_type=ChangeType.SECURITY_REQUIREMENT_ADDED,
+                method=method,
+                path=path,
+                old_value="public",
+                new_value=schemes_desc or "authenticated",
+                summary=f"Endpoint {method} {path} added required authentication ({schemes_desc})",
+            )
+        ]
+
+    for old_opt in old_eff:
+        if not any(_option_satisfied(old_opt, new_opt) for new_opt in new_eff):
+            old_desc = ", ".join(sorted(old_opt.keys())) or "public"
+            new_desc = "; ".join(", ".join(sorted(o.keys())) for o in new_eff) or "public"
+            return [
+                BreakingChange(
+                    change_type=ChangeType.SECURITY_REQUIREMENT_ADDED,
+                    method=method,
+                    path=path,
+                    old_value=old_desc,
+                    new_value=new_desc,
+                    summary=f"Security requirement on {method} {path} removed accepted auth option '{old_desc}'",
+                )
+            ]
+
+    old_schemes = (old_spec.get("components") or {}).get("securitySchemes") or {}
+    new_schemes = (new_spec.get("components") or {}).get("securitySchemes") or {}
+    if isinstance(old_schemes, dict) and isinstance(new_schemes, dict):
+        shared_refs = {k for opt in old_eff for k in opt.keys()} & {k for opt in new_eff for k in opt.keys()}
+        for s_name in sorted(shared_refs):
+            s_old = old_schemes.get(s_name)
+            s_new = new_schemes.get(s_name)
+            if isinstance(s_old, dict) and isinstance(s_new, dict):
+                old_sig = (s_old.get("type"), s_old.get("scheme"), s_old.get("in"))
+                new_sig = (s_new.get("type"), s_new.get("scheme"), s_new.get("in"))
+                if old_sig != new_sig:
+                    return [
+                        BreakingChange(
+                            change_type=ChangeType.SECURITY_REQUIREMENT_ADDED,
+                            method=method,
+                            path=path,
+                            old_value="/".join(str(x or "") for x in old_sig),
+                            new_value="/".join(str(x or "") for x in new_sig),
+                            summary=f"Security scheme '{s_name}' on {method} {path} changed (type/scheme/in)",
+                        )
+                    ]
+
+    return []
+
+
+def _diff_operation_contract(
+    old_spec: dict,
+    new_spec: dict,
+    method_upper: str,
+    path: str,
+    old_path_item: dict,
+    new_path_item: dict,
+    old_op: dict,
+    new_op: dict,
+    ctx: DiffContext,
+) -> list[BreakingChange]:
+    """Compare parameters, security, requestBody (requiredness, media types, schema), and responses."""
+    changes: list[BreakingChange] = []
+
+    # 1. Parameters
+    old_params = _collect_parameters(old_spec, old_path_item, old_op)
+    new_params = _collect_parameters(new_spec, new_path_item, new_op)
+    changes.extend(
+        _diff_parameters(old_spec, new_spec, method_upper, path, old_params, new_params, ctx=ctx)
+    )
+
+    # 2. Security requirements
+    changes.extend(_diff_operation_security(old_spec, new_spec, method_upper, path, old_op, new_op))
+
+    # 3. RequestBody: requiredness, media types, schema
+    raw_old_rb = old_op.get("requestBody")
+    raw_new_rb = new_op.get("requestBody")
+    old_rb = _resolve_ref(old_spec, raw_old_rb) if isinstance(raw_old_rb, dict) else {}
+    new_rb = _resolve_ref(new_spec, raw_new_rb) if isinstance(raw_new_rb, dict) else {}
+    if not isinstance(old_rb, dict):
+        old_rb = {}
+    if not isinstance(new_rb, dict):
+        new_rb = {}
+
+    old_rb_req = bool(old_rb.get("required", False))
+    new_rb_req = bool(new_rb.get("required", False))
+    if not old_rb_req and new_rb_req:
+        changes.append(
+            BreakingChange(
+                change_type=ChangeType.REQUEST_BODY_REQUIRED_CHANGED,
+                method=method_upper,
+                path=path,
+                old_value="optional",
+                new_value="required",
+                summary=f"Request body for {method_upper} {path} became required",
+            )
+        )
+
+    old_req_content = old_rb.get("content", {}) if isinstance(old_rb.get("content"), dict) else {}
+    new_req_content = new_rb.get("content", {}) if isinstance(new_rb.get("content"), dict) else {}
+    if old_req_content:
+        remaining_mt = ", ".join(sorted(new_req_content.keys())) or None
+        for mt in sorted(old_req_content.keys()):
+            if mt not in new_req_content:
+                changes.append(
+                    BreakingChange(
+                        change_type=ChangeType.REQUEST_MEDIA_TYPE_REMOVED,
+                        method=method_upper,
+                        path=path,
+                        old_value=mt,
+                        new_value=remaining_mt,
+                        summary=f"Request media type '{mt}' was removed from {method_upper} {path}",
+                    )
+                )
+
+    old_req_schema = _extract_media_schema(old_spec, old_op.get("requestBody"))
+    new_req_schema = _extract_media_schema(new_spec, new_op.get("requestBody"))
+    changes.extend(
+        _diff_request_schema(old_spec, new_spec, method_upper, path, old_req_schema, new_req_schema, ctx=ctx)
+    )
+
+    # 4. Responses: status removals, media type removals, and 2xx schema diffing
+    old_responses = old_op.get("responses", {}) or {}
+    new_responses = new_op.get("responses", {}) or {}
+    old_resp_map = {str(k): v for k, v in old_responses.items()} if isinstance(old_responses, dict) else {}
+    new_resp_map = {str(k): v for k, v in new_responses.items()} if isinstance(new_responses, dict) else {}
+
+    added_2xx = [c for c in sorted(new_resp_map.keys()) if c.startswith("2") and c not in old_resp_map]
+    removed_2xx_pool = [c for c in sorted(old_resp_map.keys()) if c.startswith("2") and c not in new_resp_map]
+
+    # Pair removed 2xx -> newly introduced 2xx so e.g. 200->201 diffs schemas instead of spurious status removal
+    paired_2xx: dict[str, str] = {}
+    for old_c, new_c in zip(removed_2xx_pool, added_2xx):
+        paired_2xx[old_c] = new_c
+
+    for code_str in sorted(old_resp_map.keys()):
+        if code_str in new_resp_map:
+            target_code = code_str
+        elif code_str in paired_2xx:
+            target_code = paired_2xx[code_str]
+        else:
+            if code_str and code_str[0] in ("2", "3", "4"):
+                changes.append(
+                    BreakingChange(
+                        change_type=ChangeType.RESPONSE_STATUS_REMOVED,
+                        method=method_upper,
+                        path=path,
+                        old_value=code_str,
+                        new_value=None,
+                        summary=f"Response status '{code_str}' was removed from {method_upper} {path}",
+                    )
+                )
+            continue
+
+        old_resp_obj = _resolve_ref(old_spec, old_resp_map[code_str])
+        new_resp_obj = _resolve_ref(new_spec, new_resp_map[target_code])
+
+        old_resp_content = (
+            old_resp_obj.get("content", {})
+            if isinstance(old_resp_obj, dict) and isinstance(old_resp_obj.get("content"), dict)
+            else {}
+        )
+        new_resp_content = (
+            new_resp_obj.get("content", {})
+            if isinstance(new_resp_obj, dict) and isinstance(new_resp_obj.get("content"), dict)
+            else {}
+        )
+        if old_resp_content:
+            remaining_resp_mt = ", ".join(sorted(new_resp_content.keys())) or None
+            for mt in sorted(old_resp_content.keys()):
+                if mt not in new_resp_content:
+                    changes.append(
+                        BreakingChange(
+                            change_type=ChangeType.RESPONSE_MEDIA_TYPE_REMOVED,
+                            method=method_upper,
+                            path=path,
+                            old_value=mt,
+                            new_value=remaining_resp_mt,
+                            summary=f"Response media type '{mt}' was removed from {target_code} response of {method_upper} {path}",
+                        )
+                    )
+
+        if target_code.startswith("2"):
+            old_resp_schema = _extract_media_schema(old_spec, old_resp_obj)
+            new_resp_schema = _extract_media_schema(new_spec, new_resp_obj)
+            changes.extend(
+                _diff_response_schema(
+                    old_spec,
+                    new_spec,
+                    method_upper,
+                    path,
+                    target_code,
+                    old_resp_schema,
+                    new_resp_schema,
+                    ctx=ctx,
+                )
+            )
 
     return changes
 
@@ -1376,41 +2166,19 @@ def diff_openapi_specs(
                             )
                         )
 
-                        # Compare parameters
-                        old_params = _collect_parameters(old, old_path_item, old_op)
-                        new_params = _collect_parameters(new, new_paths[matched_new_path], new_op)
-                        changes.extend(_diff_parameters(method.upper(), path, old_params, new_params))
-
-                        # Compare requestBody
-                        old_req_schema = _extract_media_schema(old, old_op.get("requestBody"))
-                        new_req_schema = _extract_media_schema(new, new_op.get("requestBody"))
                         changes.extend(
-                            _diff_request_schema(old, new, method.upper(), path, old_req_schema, new_req_schema, ctx=ctx)
+                            _diff_operation_contract(
+                                old,
+                                new,
+                                method.upper(),
+                                path,
+                                old_path_item,
+                                new_paths[matched_new_path],
+                                old_op,
+                                new_op,
+                                ctx,
+                            )
                         )
-
-                        # Compare 2xx response schemas
-                        old_responses = old_op.get("responses", {}) or {}
-                        new_responses = new_op.get("responses", {}) or {}
-                        new_resp_keys = {str(k): k for k in new_responses.keys()}
-
-                        for code_key, old_resp_obj in old_responses.items():
-                            code_str = str(code_key)
-                            if (code_str in ("200", "201") or code_str.startswith("2")) and code_str in new_resp_keys:
-                                new_resp_obj = new_responses[new_resp_keys[code_str]]
-                                old_resp_schema = _extract_media_schema(old, old_resp_obj)
-                                new_resp_schema = _extract_media_schema(new, new_resp_obj)
-                                changes.extend(
-                                    _diff_response_schema(
-                                        old,
-                                        new,
-                                        method.upper(),
-                                        path,
-                                        code_str,
-                                        old_resp_schema,
-                                        new_resp_schema,
-                                        ctx=ctx,
-                                    )
-                                )
                     else:
                         changes.append(
                             BreakingChange(
@@ -1472,42 +2240,19 @@ def diff_openapi_specs(
             elif old_has and new_has:
                 old_op = old_path_item[method] or {}
                 new_op = new_path_item[method] or {}
-
-                # 1. Compare parameters
-                old_params = _collect_parameters(old, old_path_item, old_op)
-                new_params = _collect_parameters(new, new_path_item, new_op)
-                changes.extend(_diff_parameters(method.upper(), path, old_params, new_params))
-
-                # 2. Compare requestBody
-                old_req_schema = _extract_media_schema(old, old_op.get("requestBody"))
-                new_req_schema = _extract_media_schema(new, new_op.get("requestBody"))
                 changes.extend(
-                    _diff_request_schema(old, new, method.upper(), path, old_req_schema, new_req_schema, ctx=ctx)
+                    _diff_operation_contract(
+                        old,
+                        new,
+                        method.upper(),
+                        path,
+                        old_path_item,
+                        new_path_item,
+                        old_op,
+                        new_op,
+                        ctx,
+                    )
                 )
-
-                # 3. Compare 2xx response schemas
-                old_responses = old_op.get("responses", {}) or {}
-                new_responses = new_op.get("responses", {}) or {}
-                new_resp_keys = {str(k): k for k in new_responses.keys()}
-
-                for code_key, old_resp_obj in old_responses.items():
-                    code_str = str(code_key)
-                    if (code_str in ("200", "201") or code_str.startswith("2")) and code_str in new_resp_keys:
-                        new_resp_obj = new_responses[new_resp_keys[code_str]]
-                        old_resp_schema = _extract_media_schema(old, old_resp_obj)
-                        new_resp_schema = _extract_media_schema(new, new_resp_obj)
-                        changes.extend(
-                            _diff_response_schema(
-                                old,
-                                new,
-                                method.upper(),
-                                path,
-                                code_str,
-                                old_resp_schema,
-                                new_resp_schema,
-                                ctx=ctx,
-                            )
-                        )
 
     # Collect all component schemas referenced via paths to avoid duplicating REST endpoint changes
     traversed_schemas = (

@@ -22,7 +22,12 @@ from patchpr.models import (
     PatchEdit,
     WorkspaceQuotaExceededError,
 )
-from patchpr.patcher import apply_edits_safely, generate_patches, resolve_contained_path
+from patchpr.patcher import (
+    apply_edits_safely,
+    generate_patches,
+    resolve_contained_path,
+    validate_patch_policy,
+)
 from patchpr.sandbox.executor import (
     BLOCKED_ENV_VARS,
     SAFE_ENV_ALLOWLIST,
@@ -359,8 +364,12 @@ def verify_in_sandbox(
     last_passed = False
     last_applied: list[PatchEdit] = []
     last_checks: list[CheckResult] = []
+    last_edit_errors: list[str] = []
     last_outcome = MigrationOutcome.VERIFICATION_FAILED
     diff_str = ""
+    active_targets: Optional[list[CodeTarget]] = targets
+    if active_targets is None and changes:
+        active_targets = locate_affected_targets(resolved_repo, changes)
 
     active_dep_prep = (
         dependency_prep
@@ -405,8 +414,19 @@ def verify_in_sandbox(
             with ws as sandbox_path:
                 ws.enforce_lifetime("sandbox_pre_verify")
                 edit_errors: list[str] = []
-                applied = apply_edits_safely(sandbox_path, current_edits, errors=edit_errors)
+                policy_valid_edits, policy_errors = validate_patch_policy(
+                    current_edits,
+                    active_targets,
+                    sandbox_path,
+                )
+                edit_errors.extend(policy_errors)
+                applied = apply_edits_safely(
+                    sandbox_path,
+                    policy_valid_edits,
+                    errors=edit_errors,
+                )
                 last_applied = applied
+                last_edit_errors = list(edit_errors)
 
                 enforce_workspace_quotas(
                     sandbox_path,
@@ -414,10 +434,6 @@ def verify_in_sandbox(
                     max_files=get_max_file_count(),
                     stage="sandbox_pre_verify",
                 )
-
-                active_targets = targets
-                if not active_targets and changes:
-                    active_targets = locate_affected_targets(resolved_repo, changes)
 
                 verifiers = (
                     [(".", sandbox_path, explicit_cmd)]
@@ -605,6 +621,8 @@ def verify_in_sandbox(
                     last_outcome = MigrationOutcome.NEEDS_REVIEW
                 elif last_passed:
                     last_outcome = MigrationOutcome.VERIFIED
+                elif any("[POLICY VIOLATION]" in err for err in edit_errors) and not has_failed_check and not any_timed_out:
+                    last_outcome = MigrationOutcome.NEEDS_REVIEW
                 else:
                     last_outcome = MigrationOutcome.VERIFICATION_FAILED
 
@@ -759,20 +777,25 @@ def verify_in_sandbox(
     if last_passed and apply_to_repo:
         apply_errors: list[str] = []
         try:
-            real_applied = apply_edits_safely(resolved_repo, last_applied, errors=apply_errors)
+            real_valid_edits, real_policy_errors = validate_patch_policy(
+                last_applied,
+                active_targets,
+                resolved_repo,
+            )
+            apply_errors.extend(real_policy_errors)
+            real_applied = apply_edits_safely(resolved_repo, real_valid_edits, errors=apply_errors)
         except Exception as exc:
             apply_errors.append(str(exc))
             real_applied = []
         if apply_errors or len(real_applied) != len(last_applied):
+            last_edit_errors.extend(apply_errors)
             last_outcome = MigrationOutcome.APPLY_FAILED
             apply_err_summary = "Apply to repository failed:\n" + "\n".join(
                 f"- {e}" for e in apply_errors
             )
             last_output = f"{last_output}\n\n{apply_err_summary}".strip()
 
-    targets_count = len(targets) if targets is not None else (
-        len(locate_affected_targets(resolved_repo, changes)) if changes else 0
-    )
+    targets_count = len(active_targets) if active_targets is not None else 0
 
     return MigrationResult(
         changes=changes or [],
@@ -783,4 +806,5 @@ def verify_in_sandbox(
         unified_diff=diff_str,
         outcome=last_outcome,
         checks=last_checks,
+        unapplied_errors=last_edit_errors,
     )

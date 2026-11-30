@@ -107,6 +107,16 @@ class ChangeType(str, Enum):
     SCHEMA_FIELD_REMOVED = "SCHEMA_FIELD_REMOVED"
     SCHEMA_FIELD_TYPE_CHANGED = "SCHEMA_FIELD_TYPE_CHANGED"
     SCHEMA_REQUIRED_FIELD_ADDED = "SCHEMA_REQUIRED_FIELD_ADDED"
+    PARAMETER_REMOVED = "PARAMETER_REMOVED"
+    PARAMETER_TYPE_CHANGED = "PARAMETER_TYPE_CHANGED"
+    ENUM_VALUE_REMOVED = "ENUM_VALUE_REMOVED"
+    RESPONSE_STATUS_REMOVED = "RESPONSE_STATUS_REMOVED"
+    REQUEST_MEDIA_TYPE_REMOVED = "REQUEST_MEDIA_TYPE_REMOVED"
+    RESPONSE_MEDIA_TYPE_REMOVED = "RESPONSE_MEDIA_TYPE_REMOVED"
+    REQUEST_BODY_REQUIRED_CHANGED = "REQUEST_BODY_REQUIRED_CHANGED"
+    SECURITY_REQUIREMENT_ADDED = "SECURITY_REQUIREMENT_ADDED"
+    CONSTRAINT_TIGHTENED = "CONSTRAINT_TIGHTENED"
+    UNSUPPORTED_OR_AMBIGUOUS_CHANGE = "UNSUPPORTED_OR_AMBIGUOUS_CHANGE"
 
 
 class BreakingChange(BaseModel):
@@ -121,6 +131,7 @@ class BreakingChange(BaseModel):
     old_value: Optional[str] = None
     new_value: Optional[str] = None
     summary: str
+    requires_review: bool = False
 
 
 class CodeTarget(BaseModel):
@@ -197,6 +208,7 @@ class MigrationResult(BaseModel):
     unified_diff: str = ""
     outcome: MigrationOutcome = MigrationOutcome.VERIFICATION_FAILED
     checks: list[CheckResult] = Field(default_factory=list)
+    unapplied_errors: list[str] = Field(default_factory=list)
     old_spec_sha256: Optional[str] = None
     new_spec_sha256: Optional[str] = None
 

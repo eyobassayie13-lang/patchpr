@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 import httpx
 
+from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
 from patchpr.models import BreakingChange, CodeTarget, PatchBatch, PatchEdit
 
 
@@ -774,31 +775,348 @@ def resolve_contained_path(workspace_root: Path, relative_path: str) -> Path:
     return resolved
 
 
-def apply_edits_safely(
-    work_dir: Path,
-    edits: list[PatchEdit],
-    strict: bool = False,
-    errors: Optional[list[str]] = None,
-) -> list[PatchEdit]:
-    """Applies search/replace blocks only if search_block matches uniquely in the file.
+DEFAULT_MAX_MODIFIED_FILES = 10
+DEFAULT_MAX_REPLACEMENT_LINES = 150
+DEFAULT_MAX_TOTAL_CHANGED_LINES = 400
 
-    Skips or raises on ambiguous (>1) or missing (0) search blocks.
-    Falls back to a single indentation/whitespace-normalized match if exact match fails.
-    Optionally records unapplied edit errors into the errors list.
+_FORBIDDEN_LOCKFILES = frozenset(
+    {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock"}
+)
+_ASSERT_TOKEN_RE = re.compile(r"\bassert(?=\s|\(|\.)|\bexpect\s*\(|\bpytest\.raises\b")
+_TRIVIAL_ASSERT_LINE_RE = re.compile(
+    r"^\s*assert\s+(?:\(\s*True\s*\)|True)\s*(?:,[^;\n]*)?(?:#.*)?$"
+)
+
+
+def _env_policy_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _is_forbidden_or_sensitive_path(rel_posix: str) -> Optional[str]:
+    """Return a rejection reason if rel_posix targets CI, container, lockfile, env, or key material."""
+    p = Path(rel_posix)
+    parts_lower = [part.lower() for part in p.parts]
+    if ".github" in parts_lower:
+        return "'.github/' workflow/config directory is forbidden"
+    if ".git" in parts_lower:
+        return "'.git/' directory is forbidden"
+
+    name = p.name
+    name_lower = name.lower()
+    if name_lower.startswith("dockerfile"):
+        return f"container definition '{name}' is forbidden"
+    if name_lower.startswith("docker-compose"):
+        return f"compose configuration '{name}' is forbidden"
+    if name in _FORBIDDEN_LOCKFILES:
+        return f"dependency lockfile '{name}' is forbidden"
+    if name_lower.startswith(".env"):
+        return f"environment secret file '{name}' is forbidden"
+    if name_lower.endswith((".pem", ".key")):
+        return f"private key/certificate file '{name}' is forbidden"
+    return None
+
+
+def _count_meaningful_assertions(block: str) -> int:
+    """Count non-comment, non-trivial assertions (`assert `, `assert.`, `expect(`, `pytest.raises`)."""
+    count = 0
+    for line in block.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+            continue
+        if _TRIVIAL_ASSERT_LINE_RE.match(line):
+            continue
+        count += len(_ASSERT_TOKEN_RE.findall(line))
+    return count
+
+
+def _find_normalized_line_matches(
+    content_lines: list[str],
+    search_lines: list[str],
+) -> list[int]:
+    """Find starting line indices matching search_lines after stripping per-line whitespace."""
+    m_len = len(search_lines)
+    if m_len == 0 or len(content_lines) < m_len:
+        return []
+    search_stripped = [s.strip() for s in search_lines]
+    return [
+        idx
+        for idx in range(len(content_lines) - m_len + 1)
+        if [content_lines[idx + j].strip() for j in range(m_len)] == search_stripped
+    ]
+
+
+def _node_end_line(node: Any) -> int:
+    """Convert Tree-sitter node end point into a 1-indexed inclusive line number."""
+    return (
+        node.end_point.row
+        if node.end_point.column == 0 and node.end_point.row > node.start_point.row
+        else node.end_point.row + 1
+    )
+
+
+def _locate_edit_line_span(content: str, search_block: str) -> Optional[tuple[int, int]]:
+    """Locate 1-indexed inclusive [start_line, end_line] for a unique exact or normalized search block."""
+    if not search_block:
+        return None
+    count = content.count(search_block)
+    if count == 1:
+        idx = content.index(search_block)
+        start_line = content[:idx].count("\n") + 1
+        trimmed = search_block.rstrip("\r\n")
+        end_line = start_line + (trimmed.count("\n") if trimmed else 0)
+        return start_line, end_line
+    if count > 1:
+        return None
+
+    content_lines = content.splitlines(keepends=True)
+    search_lines = search_block.splitlines(keepends=True)
+    fallback_matches = _find_normalized_line_matches(content_lines, search_lines)
+    if len(fallback_matches) == 1:
+        start_line = fallback_matches[0] + 1
+        return start_line, start_line + len(search_lines) - 1
+    return None
+
+
+def _get_top_import_bounds(rel_posix: str, content: str) -> tuple[int, Optional[int]]:
+    """Return (max_top_import_line, first_definition_line) for 1-indexed import-header checking."""
+    ext = Path(rel_posix).suffix.lower()
+    source_bytes = content.encode("utf-8", errors="replace")
+    if ext == ".py":
+        tree = _PY_PARSER.parse(source_bytes)
+        max_line = 0
+        first_def_line: Optional[int] = None
+        for child in tree.root_node.children:
+            if child.type in ("import_statement", "import_from_statement", "future_import_statement"):
+                max_line = max(max_line, _node_end_line(child))
+            elif child.type in ("function_definition", "class_definition", "decorated_definition"):
+                first_def_line = child.start_point.row + 1
+                break
+        return max_line, first_def_line
+
+    if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        parser = _TSX_PARSER if ext in (".tsx", ".jsx") else _TS_PARSER
+        tree = parser.parse(source_bytes)
+        max_line = 0
+        first_def_line = None
+        for child in tree.root_node.children:
+            if child.type == "import_statement":
+                max_line = max(max_line, _node_end_line(child))
+            elif child.type in ("lexical_declaration", "variable_declaration"):
+                decl_text = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+                if "require(" in decl_text:
+                    max_line = max(max_line, _node_end_line(child))
+                else:
+                    first_def_line = child.start_point.row + 1
+                    break
+            elif child.type in (
+                "function_declaration",
+                "class_declaration",
+                "interface_declaration",
+                "type_alias_declaration",
+                "export_statement",
+            ):
+                first_def_line = child.start_point.row + 1
+                break
+        return max_line, first_def_line
+
+    return 0, None
+
+
+def _is_pure_import_addition(edit: PatchEdit) -> bool:
+    """True when replace_block preserves search_block verbatim and only adds import/blank/comment lines."""
+    if not edit.search_block or edit.search_block not in edit.replace_block:
+        return False
+    prefix, suffix = edit.replace_block.split(edit.search_block, 1)
+    added_lines = [l.strip() for l in (prefix + "\n" + suffix).splitlines() if l.strip()]
+    return all(
+        l.startswith(("import ", "from ", "#", "//", "const ", "let ", "var "))
+        for l in added_lines
+    )
+
+
+def validate_patch_policy(
+    edits: list[PatchEdit],
+    targets: Optional[list[CodeTarget]],
+    work_dir: Path,
+    *,
+    max_modified_files: Optional[int] = None,
+    max_replacement_lines: Optional[int] = None,
+    max_total_changed_lines: Optional[int] = None,
+) -> tuple[list[PatchEdit], list[str]]:
+    """Validate candidate PatchEdits deterministically against scope, budget, path, and test-safety policies.
+
+    Returns (accepted_edits, policy_violation_errors).
     """
-    applied: list[PatchEdit] = []
+    file_limit = (
+        max_modified_files
+        if max_modified_files is not None
+        else _env_policy_int("PATCHPR_MAX_MODIFIED_FILES", DEFAULT_MAX_MODIFIED_FILES)
+    )
+    rep_line_limit = (
+        max_replacement_lines
+        if max_replacement_lines is not None
+        else _env_policy_int("PATCHPR_MAX_REPLACEMENT_LINES", DEFAULT_MAX_REPLACEMENT_LINES)
+    )
+    total_line_limit = (
+        max_total_changed_lines
+        if max_total_changed_lines is not None
+        else _env_policy_int("PATCHPR_MAX_TOTAL_CHANGED_LINES", DEFAULT_MAX_TOTAL_CHANGED_LINES)
+    )
+
     work_path = Path(work_dir).resolve()
+    target_map: Optional[dict[str, list[CodeTarget]]] = None
+    if targets is not None:
+        target_map = defaultdict(list)
+        for t in targets:
+            norm_t = Path(t.file_path.strip()).as_posix()
+            target_map[norm_t].append(t)
+
+    accepted: list[PatchEdit] = []
+    violations: list[str] = []
+    seen_files: set[str] = set()
+    total_changed_lines = 0
+    file_content_cache: dict[Path, str] = {}
+    import_bounds_cache: dict[str, tuple[int, Optional[int]]] = {}
 
     for edit in edits:
         try:
             target_file = resolve_contained_path(work_path, edit.file_path)
         except (ValueError, OSError) as err:
-            err_msg = f"Unsafe file path: {edit.file_path} ({err})"
-            if errors is not None:
-                errors.append(err_msg)
-            if strict:
-                raise ValueError(err_msg) from err
+            violations.append(f"[POLICY VIOLATION] Unsafe file path: {edit.file_path} ({err})")
             continue
+
+        rel_posix = target_file.relative_to(work_path).as_posix()
+
+        # 1. Forbidden / sensitive path guard
+        forbidden_reason = _is_forbidden_or_sensitive_path(rel_posix)
+        if forbidden_reason:
+            violations.append(
+                f"[POLICY VIOLATION] Forbidden file path '{rel_posix}': {forbidden_reason}"
+            )
+            continue
+
+        # 2. Target allowlist check (when targets list is provided)
+        if target_map is not None and rel_posix not in target_map:
+            violations.append(
+                f"[POLICY VIOLATION] File '{rel_posix}' is not present in AST-discovered target files."
+            )
+            continue
+
+        # 3. Single-edit replacement line budget
+        search_lines = len(edit.search_block.splitlines()) if edit.search_block else 0
+        rep_lines = len(edit.replace_block.splitlines()) if edit.replace_block else 0
+        if rep_lines > rep_line_limit:
+            violations.append(
+                f"[POLICY VIOLATION] Edit in '{rel_posix}' replaces {rep_lines} lines, exceeding max_replacement_lines={rep_line_limit}."
+            )
+            continue
+
+        # 4. Test-assertion weakening guard
+        if _is_test_file(rel_posix):
+            old_asserts = _count_meaningful_assertions(edit.search_block)
+            new_asserts = _count_meaningful_assertions(edit.replace_block)
+            if old_asserts > new_asserts:
+                violations.append(
+                    f"[POLICY VIOLATION] Edit in test file '{rel_posix}' deletes or weakens assertions ({old_asserts} -> {new_asserts})."
+                )
+                continue
+
+        # 5. AST target region overlap (+/- 5 lines) or top import section check
+        if target_map is not None and target_file.is_file() and edit.search_block:
+            if target_file not in file_content_cache:
+                file_content_cache[target_file] = target_file.read_text(encoding="utf-8")
+            content = file_content_cache[target_file]
+            span = _locate_edit_line_span(content, edit.search_block)
+            if span is not None:
+                edit_start, edit_end = span
+                file_targets = target_map[rel_posix]
+                overlaps_target = any(
+                    edit_end >= t.start_line - 5 and edit_start <= t.end_line + 5
+                    for t in file_targets
+                )
+                if not overlaps_target:
+                    if rel_posix not in import_bounds_cache:
+                        import_bounds_cache[rel_posix] = _get_top_import_bounds(rel_posix, content)
+                    max_import_line, first_def_line = import_bounds_cache[rel_posix]
+                    import_window_end = max_import_line + 3
+                    in_top_imports = (
+                        (1 <= edit_start)
+                        and (edit_end <= import_window_end)
+                        and (
+                            first_def_line is None
+                            or edit_end < first_def_line
+                            or _is_pure_import_addition(edit)
+                        )
+                    )
+                    if not in_top_imports:
+                        violations.append(
+                            f"[POLICY VIOLATION] Edit in '{rel_posix}' (lines {edit_start}-{edit_end}) is outside AST target regions and top import section (1-{import_window_end})."
+                        )
+                        continue
+
+        # 6. Aggregate file & changed-line budgets
+        candidate_files = seen_files | {rel_posix}
+        if len(candidate_files) > file_limit:
+            violations.append(
+                f"[POLICY VIOLATION] Modified file count ({len(candidate_files)}) exceeds max_modified_files={file_limit} at '{rel_posix}'."
+            )
+            continue
+
+        changed_lines = max(search_lines, rep_lines)
+        if total_changed_lines + changed_lines > total_line_limit:
+            violations.append(
+                f"[POLICY VIOLATION] Total changed lines ({total_changed_lines + changed_lines}) exceeds max_total_changed_lines={total_line_limit} at '{rel_posix}'."
+            )
+            continue
+
+        seen_files = candidate_files
+        total_changed_lines += changed_lines
+        accepted.append(edit)
+
+    return accepted, violations
+
+
+def apply_edits_safely(
+    work_dir: Path,
+    edits: list[PatchEdit],
+    strict: bool = False,
+    errors: Optional[list[str]] = None,
+    targets: Optional[list[CodeTarget]] = None,
+    max_modified_files: Optional[int] = None,
+    max_replacement_lines: Optional[int] = None,
+    max_total_changed_lines: Optional[int] = None,
+) -> list[PatchEdit]:
+    """Applies search/replace blocks after deterministic patch policy validation and unique match checks.
+
+    Skips or raises on policy violations, ambiguous (>1), or missing (0) search blocks.
+    Falls back to a single indentation/whitespace-normalized match if exact match fails.
+    Optionally records unapplied edit and policy violation errors into the errors list.
+    """
+    applied: list[PatchEdit] = []
+    work_path = Path(work_dir).resolve()
+
+    valid_edits, policy_errors = validate_patch_policy(
+        edits,
+        targets,
+        work_path,
+        max_modified_files=max_modified_files,
+        max_replacement_lines=max_replacement_lines,
+        max_total_changed_lines=max_total_changed_lines,
+    )
+    if policy_errors:
+        if errors is not None:
+            errors.extend(policy_errors)
+        if strict:
+            raise ValueError(policy_errors[0])
+
+    for edit in valid_edits:
+        target_file = resolve_contained_path(work_path, edit.file_path)
 
         if not target_file.is_file():
             err = f"File not found: {edit.file_path}"
@@ -829,14 +1147,8 @@ def apply_edits_safely(
         if count == 0:
             content_lines = content.splitlines(keepends=True)
             search_lines = edit.search_block.splitlines(keepends=True)
-            search_stripped = [s.strip() for s in search_lines]
             m_len = len(search_lines)
-
-            fallback_matches: list[int] = []
-            if m_len > 0 and len(content_lines) >= m_len:
-                for idx in range(len(content_lines) - m_len + 1):
-                    if [content_lines[idx + j].strip() for j in range(m_len)] == search_stripped:
-                        fallback_matches.append(idx)
+            fallback_matches = _find_normalized_line_matches(content_lines, search_lines)
 
             if len(fallback_matches) == 1:
                 match_idx = fallback_matches[0]

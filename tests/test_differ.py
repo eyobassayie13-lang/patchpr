@@ -1271,3 +1271,525 @@ def test_request_field_removed_attaches_target_request_schema_with_refs():
     assert "target request fields:" in user_removed.summary
     assert "metadata: {user_id: string}" in user_removed.summary
     assert "max_output_tokens: integer" in user_removed.summary
+
+
+def test_parameter_type_change_and_removal():
+    """Verify PARAMETER_TYPE_CHANGED and PARAMETER_REMOVED across query, header, and path params."""
+    old_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/items/{item_id}": {
+                "get": {
+                    "parameters": [
+                        {"name": "item_id", "in": "path", "required": True, "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "required": False, "schema": {"type": "string"}},
+                        {"name": "X-Region", "in": "header", "required": False, "schema": {"type": "string"}},
+                        {"name": "legacy_flag", "in": "query", "required": False, "schema": {"type": "boolean"}},
+                    ],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/items/{item_id}": {
+                "get": {
+                    "parameters": [
+                        {"name": "item_id", "in": "path", "required": True, "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer"}},
+                        {"name": "X-Region", "in": "header", "required": False, "schema": {"type": "integer"}},
+                    ],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    limit_ch = next(c for c in changes if c.field_path == "limit")
+    assert limit_ch.change_type == ChangeType.PARAMETER_TYPE_CHANGED
+    assert limit_ch.old_value == "string"
+    assert limit_ch.new_value == "integer"
+
+    region_ch = next(c for c in changes if c.field_path == "X-Region")
+    assert region_ch.change_type == ChangeType.PARAMETER_TYPE_CHANGED
+    assert region_ch.old_value == "string"
+    assert region_ch.new_value == "integer"
+
+    removed_ch = next(c for c in changes if c.field_path == "legacy_flag")
+    assert removed_ch.change_type == ChangeType.PARAMETER_REMOVED
+
+
+def test_enum_value_removed_across_param_request_response_and_component():
+    """Verify ENUM_VALUE_REMOVED across parameters, request body, response body, and component schemas."""
+    old_spec = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/v1/orders": {
+                "post": {
+                    "parameters": [
+                        {
+                            "name": "mode",
+                            "in": "query",
+                            "schema": {"type": "string", "enum": ["fast", "standard", "legacy"]},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "tier": {"type": "string", "enum": ["free", "pro", "enterprise"]}
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "state": {"type": "string", "enum": ["pending", "paid", "failed"]}
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "EventKind": {
+                    "type": "string",
+                    "enum": ["created", "updated", "deleted"],
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/v1/orders": {
+                "post": {
+                    "parameters": [
+                        {
+                            "name": "mode",
+                            "in": "query",
+                            "schema": {"type": "string", "enum": ["fast", "standard"]},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "tier": {"type": "string", "enum": ["free", "pro"]}
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "state": {"type": "string", "enum": ["pending", "paid"]}
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "EventKind": {
+                    "type": "string",
+                    "enum": ["created", "updated"],
+                }
+            }
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    enum_changes = [c for c in changes if c.change_type == ChangeType.ENUM_VALUE_REMOVED]
+    assert len(enum_changes) == 4
+    by_target = {c.field_path or c.path: c for c in enum_changes}
+    assert "legacy" in by_target["mode"].old_value
+    assert "enterprise" in by_target["tier"].old_value
+    assert "failed" in by_target["state"].old_value
+    assert "deleted" in by_target["components.schemas.EventKind"].old_value
+
+
+def test_response_status_and_media_type_removals_and_request_body_required():
+    """Verify RESPONSE_STATUS_REMOVED, REQUEST/RESPONSE_MEDIA_TYPE_REMOVED, REQUEST_BODY_REQUIRED_CHANGED."""
+    old_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/reports": {
+                "post": {
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}}}},
+                            "application/xml": {"schema": {"type": "string"}},
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {"schema": {"type": "object"}},
+                                "text/csv": {"schema": {"type": "string"}},
+                            },
+                        },
+                        "404": {"description": "Not Found"},
+                    },
+                }
+            },
+            "/v1/paired-status": {
+                "post": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}},
+                        }
+                    }
+                }
+            },
+        },
+    }
+    new_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/reports": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}}}},
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {"schema": {"type": "object"}},
+                            },
+                        },
+                    },
+                }
+            },
+            "/v1/paired-status": {
+                "post": {
+                    "responses": {
+                        "201": {
+                            "description": "Created",
+                            "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}},
+                        }
+                    }
+                }
+            },
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    reports_changes = [c for c in changes if c.path == "/v1/reports"]
+    types = {c.change_type for c in reports_changes}
+    assert ChangeType.REQUEST_BODY_REQUIRED_CHANGED in types
+    assert ChangeType.REQUEST_MEDIA_TYPE_REMOVED in types
+    assert ChangeType.RESPONSE_MEDIA_TYPE_REMOVED in types
+    assert ChangeType.RESPONSE_STATUS_REMOVED in types
+
+    req_mt = next(c for c in reports_changes if c.change_type == ChangeType.REQUEST_MEDIA_TYPE_REMOVED)
+    assert req_mt.old_value == "application/xml"
+    resp_mt = next(c for c in reports_changes if c.change_type == ChangeType.RESPONSE_MEDIA_TYPE_REMOVED)
+    assert resp_mt.old_value == "text/csv"
+    resp_st = next(c for c in reports_changes if c.change_type == ChangeType.RESPONSE_STATUS_REMOVED)
+    assert resp_st.old_value == "404"
+
+    # Replaced 200 -> 201 should NOT emit RESPONSE_STATUS_REMOVED
+    assert not any(
+        c.path == "/v1/paired-status" and c.change_type == ChangeType.RESPONSE_STATUS_REMOVED
+        for c in changes
+    )
+
+
+def test_security_requirement_added_and_scheme_changed():
+    """Verify SECURITY_REQUIREMENT_ADDED for newly secured endpoints, removed auth options, and scheme mutation."""
+    old_spec = {
+        "openapi": "3.0.3",
+        "components": {
+            "securitySchemes": {
+                "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+                "BasicAuth": {"type": "http", "scheme": "basic"},
+            }
+        },
+        "security": [],
+        "paths": {
+            "/v1/public-turned-private": {"get": {"responses": {"200": {"description": "OK"}}}},
+            "/v1/option-removed": {
+                "get": {
+                    "security": [{"ApiKeyAuth": []}, {"BasicAuth": []}],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/scheme-mutated": {
+                "get": {
+                    "security": [{"BasicAuth": []}],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/explicit-public-remains": {
+                "get": {
+                    "security": [],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+        },
+    }
+    new_spec = {
+        "openapi": "3.0.3",
+        "components": {
+            "securitySchemes": {
+                "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+                "BasicAuth": {"type": "http", "scheme": "bearer"},
+            }
+        },
+        "security": [{"ApiKeyAuth": []}],
+        "paths": {
+            "/v1/public-turned-private": {"get": {"responses": {"200": {"description": "OK"}}}},
+            "/v1/option-removed": {
+                "get": {
+                    "security": [{"ApiKeyAuth": []}],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/scheme-mutated": {
+                "get": {
+                    "security": [{"BasicAuth": []}],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/explicit-public-remains": {
+                "get": {
+                    "security": [],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    sec_paths = {c.path for c in changes if c.change_type == ChangeType.SECURITY_REQUIREMENT_ADDED}
+    assert "/v1/public-turned-private" in sec_paths
+    assert "/v1/option-removed" in sec_paths
+    assert "/v1/scheme-mutated" in sec_paths
+    # Operation explicit security: [] overrides root security: [{"ApiKeyAuth": []}]
+    assert "/v1/explicit-public-remains" not in sec_paths
+
+
+def test_constraint_tightened_and_head_options_methods():
+    """Verify CONSTRAINT_TIGHTENED (maxLength, minimum, pattern) and HEAD/OPTIONS method coverage."""
+    old_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/accounts": {
+                "post": {
+                    "parameters": [
+                        {
+                            "name": "page_size",
+                            "in": "query",
+                            "schema": {"type": "integer", "minimum": 1},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "username": {"type": "string", "maxLength": 64},
+                                        "code": {"type": "string"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                },
+                "head": {
+                    "parameters": [{"name": "etag", "in": "header", "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Headers"}},
+                },
+                "options": {
+                    "responses": {"204": {"description": "CORS OK"}},
+                },
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/accounts": {
+                "post": {
+                    "parameters": [
+                        {
+                            "name": "page_size",
+                            "in": "query",
+                            "schema": {"type": "integer", "minimum": 10},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "username": {"type": "string", "maxLength": 20},
+                                        "code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                },
+                "head": {
+                    "parameters": [{"name": "etag", "in": "header", "schema": {"type": "integer"}}],
+                    "responses": {"200": {"description": "Headers"}},
+                },
+                # options removed
+            }
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    constraints = {c.field_path: c for c in changes if c.change_type == ChangeType.CONSTRAINT_TIGHTENED}
+    assert "page_size" in constraints and "minimum" in constraints["page_size"].summary
+    assert "username" in constraints and "maxLength" in constraints["username"].summary
+    assert "code" in constraints and "pattern" in constraints["code"].summary
+
+    head_param = next(c for c in changes if c.method == "HEAD" and c.field_path == "etag")
+    assert head_param.change_type == ChangeType.PARAMETER_TYPE_CHANGED
+
+    options_rm = next(c for c in changes if c.method == "OPTIONS")
+    assert options_rm.change_type == ChangeType.ENDPOINT_REMOVED
+
+
+def test_external_ref_and_union_narrowing_emit_requires_review_and_pipeline_needs_review(tmp_path):
+    """Verify external $ref and narrowed oneOf emit UNSUPPORTED_OR_AMBIGUOUS_CHANGE (requires_review=True)."""
+    from patchpr.models import MigrationOutcome
+    from patchpr.pipeline import run_pipeline
+
+    old_spec = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/v1/payments": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "oneOf": [
+                                        {"type": "string"},
+                                        {"type": "integer"},
+                                    ]
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "./external-schemas.yaml#/components/schemas/Receipt"}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+    new_spec = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/v1/payments": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "oneOf": [
+                                        {"type": "string"},
+                                    ]
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "./external-schemas.yaml#/components/schemas/Receipt"}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+
+    changes = diff_openapi_specs(old_spec, new_spec)
+    assert len(changes) == 2
+    assert all(c.change_type == ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE for c in changes)
+    assert all(c.requires_review is True for c in changes)
+
+    # Empty repo -> run_pipeline must escalate to NEEDS_REVIEW, NEVER NO_IMPACT / NO_CHANGES
+    repo = tmp_path / "empty_repo"
+    repo.mkdir()
+    result = run_pipeline(old_spec, new_spec, repo_path=repo)
+    assert result.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert result.verification_passed is False
+
+    # Repo matching URL call sites with requires_review=True still escalates to NEEDS_REVIEW (not auto-patched/VERIFIED)
+    matched_repo = tmp_path / "matched_repo"
+    matched_repo.mkdir()
+    (matched_repo / "client.py").write_text(
+        "def pay(req):\n"
+        "    return req.post('/v1/payments')\n",
+        encoding="utf-8",
+    )
+    (matched_repo / "test_client.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    matched_res = run_pipeline(old_spec, new_spec, repo_path=matched_repo)
+    assert matched_res.targets_found >= 1
+    assert matched_res.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert matched_res.verification_passed is False
+
+

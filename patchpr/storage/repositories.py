@@ -20,6 +20,7 @@ from patchpr.models import (
     SpecProvenanceMismatchError,
     SpecSnapshot,
     validate_repo_slug,
+    validate_verification_command,
 )
 from patchpr.storage.database import Database, Transaction
 from patchpr.storage.migrations import run_migrations
@@ -199,6 +200,7 @@ class JobRepository:
             delivery_id=row["delivery_id"],
             repo_slug=str(row["repo_slug"]),
             base_branch=row["base_branch"],
+            test_cmd=row.get("test_cmd"),
             old_spec_source=str(row["old_spec_source"]),
             new_spec_source=str(row["new_spec_source"]),
             commit_sha=row["commit_sha"],
@@ -304,6 +306,7 @@ class JobRepository:
         payload_summary: str | dict[str, Any] = "",
         outcome: str = "accepted",
         record_delivery: bool = True,
+        test_cmd: Optional[str] = None,
     ) -> tuple[MigrationJob, bool]:
         """Atomically deduplicates delivery_id, persists a queued job, and emits events."""
         validate_repo_slug(repo_slug)
@@ -313,6 +316,9 @@ class JobRepository:
             raise ValueError("new_spec_source must be a non-empty string")
         if delivery_id is not None and not delivery_id.strip():
             raise ValueError("delivery_id must be a non-empty string when provided")
+        validated_test_cmd = (
+            validate_verification_command(test_cmd) if test_cmd is not None else None
+        )
 
         safe_old_spec = sanitize_text(old_spec_source) or ""
         safe_new_spec = sanitize_text(new_spec_source) or ""
@@ -350,13 +356,13 @@ class JobRepository:
             job_row = tx.fetchone(
                 """
                     INSERT INTO migration_jobs (
-                        id, delivery_id, repo_slug, base_branch,
+                        id, delivery_id, repo_slug, base_branch, test_cmd,
                         old_spec_source, new_spec_source, commit_sha,
                         old_commit_sha, old_spec_sha256, new_spec_sha256, spec_retrieved_at,
                         migration_branch, status, error_stage, error_message,
                         claimed_by, claim_token, lease_expires_at, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT (delivery_id) DO NOTHING
                 RETURNING *
                 """,
@@ -365,6 +371,7 @@ class JobRepository:
                     delivery_id,
                     repo_slug,
                     base_branch,
+                    validated_test_cmd,
                     safe_old_spec,
                     safe_new_spec,
                     commit_sha,

@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Literal, Optional
+import yaml
 
 from patchpr.locator import locate_affected_targets
 from patchpr.models import (
@@ -21,6 +23,8 @@ from patchpr.models import (
     MigrationResult,
     PatchEdit,
     WorkspaceQuotaExceededError,
+    has_shell_metacharacters,
+    validate_verification_command,
 )
 from patchpr.patcher import (
     apply_edits_safely,
@@ -49,19 +53,31 @@ from patchpr.sandbox.workspace import (
 )
 
 
+class InvalidVerificationProfileError(ValueError):
+    """Raised when .patchpr.yaml/.patchpr.yml fails schema or command allowlist validation."""
+
+
 def _copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
     """Copies repo files to sandbox via patchpr.sandbox.workspace."""
     copy_repo_to_sandbox(src, dst, mode=mode)
 
 
-def _has_python_test_files(root: Path) -> bool:
-    """Returns True if root contains Python test files outside ignored directories."""
+def _has_python_test_files(root: Path, exclude_roots: Optional[set[Path]] = None) -> bool:
+    """Returns True if root contains Python test files outside ignored or excluded directories."""
     ignored = {
         ".git", "venv", ".venv", "__pycache__", "node_modules",
         ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
     }
+    excluded = {p.resolve() for p in exclude_roots} if exclude_roots else set()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d not in ignored and not d.startswith(".git")]
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if d in ignored or d.startswith(".git"):
+                continue
+            if excluded and (Path(dirpath) / d).resolve() in excluded:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in filenames:
             if fname.endswith(".py") and (fname.startswith("test_") or fname.endswith("_test.py")):
                 return True
@@ -164,15 +180,28 @@ def _discover_subproject_dirs(
     sandbox_path: Path,
     targets: Optional[list[CodeTarget]] = None,
 ) -> dict[str, Path]:
-    """Discovers independent sub-project directories under sandbox_path."""
+    """Discovers independent sub-project directories (depth 1 and depth 2 containers) under sandbox_path."""
     subdirs: dict[str, Path] = {}
+    ignored = {
+        ".git", "venv", ".venv", "__pycache__", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", "node_modules", "dist", "build",
+        ".idea", ".vscode", "tests", "test", "src", "lib", "docs", "doc",
+    }
 
-    # 1. Inspect direct child directories of the sandbox root
+    # 1. Inspect direct children and depth-2 container children (e.g. services/*, packages/*, apps/*)
     try:
-        for entry in sandbox_path.iterdir():
+        for entry in sorted(sandbox_path.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or entry.name in ignored or entry.name.startswith("."):
+                continue
             if _is_subproject_candidate(entry):
-                rel_name = entry.relative_to(sandbox_path).as_posix()
-                subdirs[rel_name] = entry
+                subdirs[entry.name] = entry
+                continue
+            try:
+                for sub in sorted(entry.iterdir()):
+                    if sub.is_dir() and not sub.is_symlink() and _is_subproject_candidate(sub):
+                        subdirs[f"{entry.name}/{sub.name}"] = sub
+            except OSError:
+                pass
     except OSError:
         pass
 
@@ -193,28 +222,197 @@ def _discover_subproject_dirs(
     return subdirs
 
 
+def _dedupe_verifiers(verifiers: list[tuple[str, Path, str]]) -> list[tuple[str, Path, str]]:
+    """Deduplicates verifier tuples by (resolved_cwd, command) while preserving order."""
+    deduped: list[tuple[str, Path, str]] = []
+    seen: set[tuple[Path, str]] = set()
+    for name, cwd, cmd in verifiers:
+        key = (cwd.resolve(), cmd)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((name, cwd, cmd))
+    return deduped
+
+
+def _load_verification_profile(sandbox_path: Path) -> Optional[list[tuple[str, Path, str]]]:
+    """Loads and validates .patchpr.yaml/.patchpr.yml if present in sandbox_path."""
+    profile_path: Optional[Path] = None
+    for candidate_name in (".patchpr.yaml", ".patchpr.yml"):
+        cand = sandbox_path / candidate_name
+        if cand.exists() or cand.is_symlink():
+            try:
+                resolved = resolve_contained_path(sandbox_path, candidate_name)
+            except (ValueError, OSError) as exc:
+                raise InvalidVerificationProfileError(
+                    f"Unsafe verification profile path '{candidate_name}': {exc}"
+                ) from exc
+            if resolved.is_file():
+                profile_path = resolved
+                break
+
+    if profile_path is None:
+        return None
+
+    try:
+        raw_text = profile_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+    except Exception as exc:
+        raise InvalidVerificationProfileError(
+            f"Failed to parse {profile_path.name}: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise InvalidVerificationProfileError(f"{profile_path.name} must define a YAML mapping.")
+
+    unknown_top = set(data.keys()) - {"version", "python", "typescript"}
+    if unknown_top:
+        raise InvalidVerificationProfileError(
+            f"Unsupported top-level key(s) in {profile_path.name}: {sorted(unknown_top)}"
+        )
+
+    if "version" in data:
+        ver = data["version"]
+        if isinstance(ver, bool) or ver != 1:
+            raise InvalidVerificationProfileError(
+                f"Unsupported {profile_path.name} version {ver!r}; expected 1."
+            )
+
+    verifiers: list[tuple[str, Path, str]] = []
+
+    py_cfg = data.get("python")
+    if py_cfg is not None:
+        if not isinstance(py_cfg, dict):
+            raise InvalidVerificationProfileError("'python' section must be a mapping.")
+        unknown_py = set(py_cfg.keys()) - {"install", "typecheck", "test"}
+        if unknown_py:
+            raise InvalidVerificationProfileError(
+                f"Unsupported 'python' keys in {profile_path.name}: {sorted(unknown_py)}"
+            )
+        if "install" in py_cfg and py_cfg["install"] is not None:
+            try:
+                validate_verification_command(str(py_cfg["install"]), allow_install=True)
+            except ValueError as exc:
+                raise InvalidVerificationProfileError(
+                    f"Invalid python.install command in {profile_path.name}: {exc}"
+                ) from exc
+        for key, label in (("typecheck", "python:typecheck"), ("test", "python")):
+            if key in py_cfg and py_cfg[key] is not None:
+                raw_cmd = py_cfg[key]
+                if not isinstance(raw_cmd, str):
+                    raise InvalidVerificationProfileError(
+                        f"python.{key} in {profile_path.name} must be a string."
+                    )
+                try:
+                    cmd = validate_verification_command(raw_cmd, allow_install=False)
+                except ValueError as exc:
+                    raise InvalidVerificationProfileError(
+                        f"Disallowed python.{key} command in {profile_path.name}: {exc}"
+                    ) from exc
+                verifiers.append((label, sandbox_path, cmd))
+
+    ts_cfg = data.get("typescript")
+    if ts_cfg is not None:
+        if not isinstance(ts_cfg, dict):
+            raise InvalidVerificationProfileError("'typescript' section must be a mapping.")
+        unknown_ts = set(ts_cfg.keys()) - {"install", "typecheck", "test"}
+        if unknown_ts:
+            raise InvalidVerificationProfileError(
+                f"Unsupported 'typescript' keys in {profile_path.name}: {sorted(unknown_ts)}"
+            )
+        if "install" in ts_cfg and ts_cfg["install"] is not None:
+            try:
+                validate_verification_command(str(ts_cfg["install"]), allow_install=True)
+            except ValueError as exc:
+                raise InvalidVerificationProfileError(
+                    f"Invalid typescript.install command in {profile_path.name}: {exc}"
+                ) from exc
+        for key, label in (("typecheck", "typescript:typecheck"), ("test", "typescript:test")):
+            if key in ts_cfg and ts_cfg[key] is not None:
+                raw_cmd = ts_cfg[key]
+                if not isinstance(raw_cmd, str):
+                    raise InvalidVerificationProfileError(
+                        f"typescript.{key} in {profile_path.name} must be a string."
+                    )
+                try:
+                    cmd = validate_verification_command(raw_cmd, allow_install=False)
+                except ValueError as exc:
+                    raise InvalidVerificationProfileError(
+                        f"Disallowed typescript.{key} command in {profile_path.name}: {exc}"
+                    ) from exc
+                verifiers.append((label, sandbox_path, cmd))
+
+    if not verifiers:
+        raise InvalidVerificationProfileError(
+            f"{profile_path.name} does not configure any runnable test or typecheck command."
+        )
+
+    return _dedupe_verifiers(verifiers)
+
+
+def _detect_root_monorepo_command(
+    sandbox_path: Path,
+    subdirs: dict[str, Path],
+    mode: str,
+) -> Optional[str]:
+    """Detects a root-level test/typecheck command in a monorepo without descending into child subprojects."""
+    has_node_root = (sandbox_path / "tsconfig.json").exists() or (sandbox_path / "package.json").exists()
+    if has_node_root:
+        node_cmd = detect_test_command(sandbox_path, sandbox_mode=mode)
+        if node_cmd:
+            return node_cmd
+
+    has_py_root = (
+        (sandbox_path / "pytest.ini").exists()
+        or (sandbox_path / "pyproject.toml").exists()
+        or (sandbox_path / "tox.ini").exists()
+        or (sandbox_path / "tests").is_dir()
+        or (sandbox_path / "test").is_dir()
+        or _has_python_test_files(sandbox_path, exclude_roots=set(subdirs.values()))
+    )
+    if has_py_root:
+        py_bin = "python" if mode == "docker" else sys.executable
+        ignore_args = [
+            f"--ignore={shlex.quote(rel)}"
+            for rel in sorted(subdirs.keys())
+            if not has_shell_metacharacters(rel)
+        ]
+        if ignore_args:
+            return f"{py_bin} -m pytest {' '.join(ignore_args)}"
+        return f"{py_bin} -m pytest"
+
+    return None
+
+
 def detect_verifiers(
     sandbox_path: Path,
     targets: Optional[list[CodeTarget]] = None,
     sandbox_mode: str = "local",
 ) -> list[tuple[str, Path, str]]:
-    """Detects verification commands for root or sub-projects in a repository.
+    """Detects verification commands from .patchpr.yaml or root + subprojects in a repository.
 
-    Returns a list of tuples: (subproject_name, working_dir, command).
+    Returns a deduplicated list of tuples: (subproject_or_check_name, working_dir, command).
     """
+    profile_verifiers = _load_verification_profile(sandbox_path)
+    if profile_verifiers is not None:
+        return profile_verifiers
+
     mode = resolve_sandbox_mode(sandbox_mode)
     subdirs = _discover_subproject_dirs(sandbox_path, targets=targets)
 
+    verifiers: list[tuple[str, Path, str]] = []
     if subdirs:
-        verifiers: list[tuple[str, Path, str]] = []
+        root_cmd = _detect_root_monorepo_command(sandbox_path, subdirs, mode)
+        if root_cmd:
+            verifiers.append((".", sandbox_path, root_cmd))
         for k in sorted(subdirs.keys()):
             cmd = detect_test_command(subdirs[k], sandbox_mode=mode)
             if cmd:
                 verifiers.append((k, subdirs[k], cmd))
-        return verifiers
+        return _dedupe_verifiers(verifiers)
 
     root_cmd = detect_test_command(sandbox_path, sandbox_mode=mode)
-    return [(".", sandbox_path, root_cmd)] if root_cmd else []
+    return _dedupe_verifiers([(".", sandbox_path, root_cmd)] if root_cmd else [])
 
 
 def _get_target_subproject(file_path: str, verifier_names: list[str]) -> str:
@@ -377,13 +575,26 @@ def verify_in_sandbox(
         else inspect_dependency_support(resolved_repo)
     )
     should_verify = True
-    if not active_dep_prep.supported:
+    if explicit_cmd and has_shell_metacharacters(explicit_cmd):
+        should_verify = False
+        last_output = f"Disallowed shell metacharacters in verification command: {explicit_cmd!r}"
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+        last_checks = [
+            CheckResult(
+                name="invalid_verification_profile",
+                status="failed",
+                command=None,
+                duration_seconds=0.0,
+                output_summary=_summarize_check_output(last_output),
+            )
+        ]
+    elif not active_dep_prep.supported:
         should_verify = False
         last_output = active_dep_prep.summary
         last_outcome = MigrationOutcome.NEEDS_REVIEW
         last_checks = [
             CheckResult(
-                name="dependency_preparation",
+                name=active_dep_prep.check_name or "dependency_preparation",
                 status="skipped",
                 command=None,
                 duration_seconds=0.0,
@@ -396,7 +607,7 @@ def verify_in_sandbox(
         last_outcome = MigrationOutcome.NEEDS_REVIEW
         last_checks = [
             CheckResult(
-                name="dependency_preparation",
+                name=dependency_prep.check_name or "dependency_preparation",
                 status="failed",
                 command=None,
                 duration_seconds=0.0,
@@ -435,11 +646,20 @@ def verify_in_sandbox(
                     stage="sandbox_pre_verify",
                 )
 
-                verifiers = (
-                    [(".", sandbox_path, explicit_cmd)]
-                    if explicit_cmd
-                    else detect_verifiers(sandbox_path, targets=active_targets, sandbox_mode=mode)
-                )
+                used_profile = False
+                if explicit_cmd:
+                    verifiers = [(".", sandbox_path, explicit_cmd)]
+                    subdirs = {}
+                else:
+                    used_profile = any(
+                        (sandbox_path / fname).exists() for fname in (".patchpr.yaml", ".patchpr.yml")
+                    )
+                    verifiers = detect_verifiers(sandbox_path, targets=active_targets, sandbox_mode=mode)
+                    subdirs = (
+                        {}
+                        if used_profile
+                        else _discover_subproject_dirs(sandbox_path, targets=active_targets)
+                    )
                 verifier_names = [v[0] for v in verifiers]
 
                 verifier_results: dict[str, dict[str, Any]] = {}
@@ -447,12 +667,6 @@ def verify_in_sandbox(
                 all_passed = True
                 any_timed_out = False
                 output_parts: list[str] = []
-
-                subdirs = (
-                    {}
-                    if explicit_cmd
-                    else _discover_subproject_dirs(sandbox_path, targets=active_targets)
-                )
 
                 for name, cwd, cmd in verifiers:
                     remaining_s = ws.enforce_lifetime("sandbox_verify")
@@ -726,6 +940,21 @@ def verify_in_sandbox(
                             last_output += f"\n[Patcher Retry Error: {err}]"
                             break
                 break
+        except InvalidVerificationProfileError as exc:
+            last_passed = False
+            last_outcome = MigrationOutcome.NEEDS_REVIEW
+            last_output = str(exc)
+            last_checks = [
+                CheckResult(
+                    name="invalid_verification_profile",
+                    status="failed",
+                    command=None,
+                    duration_seconds=0.0,
+                    output_summary=_summarize_check_output(last_output),
+                )
+            ]
+            print(f"   ❌ Invalid verification profile: {last_output}", flush=True)
+            break
         except WorkspaceQuotaExceededError as exc:
             last_passed = False
             last_outcome = MigrationOutcome.NEEDS_REVIEW
@@ -760,7 +989,14 @@ def verify_in_sandbox(
 
     # Strict verification rule: never mark VERIFIED / verification_passed=True without real checks
     if any(
-        c.name in ("quota_exceeded", "dependency_preparation") and c.status in ("failed", "skipped")
+        c.name
+        in (
+            "quota_exceeded",
+            "dependency_preparation",
+            "dependency_prep_incomplete",
+            "invalid_verification_profile",
+        )
+        and c.status in ("failed", "skipped")
         for c in last_checks
     ):
         last_passed = False

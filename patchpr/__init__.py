@@ -1,6 +1,6 @@
 """PatchPR: Deterministic OpenAPI 3.x Breaking Change Differ and Self-Maintaining API Engine."""
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 from patchpr.differ import compute_spec_sha256, diff_openapi_specs, load_spec, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets

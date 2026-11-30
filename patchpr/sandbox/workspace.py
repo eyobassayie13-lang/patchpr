@@ -49,6 +49,88 @@ _UNSUPPORTED_DEPENDENCY_FILES: tuple[tuple[str, str], ...] = (
     ("uv.lock", "uv"),
 )
 
+_PINNED_REQUIREMENT_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9][A-Za-z0-9.*+!_-]*$"
+)
+
+
+def validate_requirements_file(req_path: Path) -> Optional[str]:
+    """Validates every non-empty, non-comment line in requirements.txt for exact == pinning.
+
+    Rejects editable installs, custom index/find-links flags, VCS/HTTP(S)/file URLs, and local paths.
+    Returns None when valid, or a descriptive reason string on failure.
+    """
+    try:
+        raw_lines = req_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return f"Failed to read '{req_path.name}': {exc}"
+
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cleaned = re.sub(r"\s+#.*$", "", stripped).strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+
+        lowered = cleaned.lower()
+        if (
+            cleaned.startswith("-")
+            or any(opt in lowered for opt in ("--index-url", "--extra-index-url", "--find-links"))
+            or any(
+                scheme in lowered
+                for scheme in ("git+", "hg+", "svn+", "bzr+", "http://", "https://", "ssh://", "file:")
+            )
+            or " @ " in cleaned
+            or cleaned.startswith((".", "/", "~"))
+            or "/" in cleaned
+            or "\\" in cleaned
+        ):
+            return (
+                f"Unsafe or non-registry dependency entry in {req_path.name}:{line_no} ({cleaned!r}); "
+                "only PyPI packages with exact == version pinning are allowed."
+            )
+
+        if not _PINNED_REQUIREMENT_RE.fullmatch(cleaned):
+            return (
+                f"Unpinned or invalid dependency requirement in {req_path.name}:{line_no} ({cleaned!r}); "
+                "exact == version pinning is required."
+            )
+    return None
+
+
+def validate_dependency_manifests(repo_path: Path) -> Optional[DependencyPrepResult]:
+    """Validates lockfiles and pinned requirement specs before allowing any dependency install."""
+    support = inspect_dependency_support(repo_path)
+    if not support.supported:
+        return support
+
+    for proj_dir in _candidate_project_dirs(Path(repo_path)):
+        pkg_json = proj_dir / "package.json"
+        if pkg_json.is_file() and not (proj_dir / "node_modules").exists():
+            if not (proj_dir / "package-lock.json").is_file():
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format="package.json",
+                    check_name="dependency_prep_incomplete",
+                    summary="package-lock.json required for reproducible npm ci",
+                )
+
+        req_txt = proj_dir / "requirements.txt"
+        if req_txt.is_file() and not (proj_dir / ".patchpr_pydeps").exists():
+            req_error = validate_requirements_file(req_txt)
+            if req_error is not None:
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format="requirements.txt",
+                    check_name="dependency_prep_incomplete",
+                    summary=req_error,
+                )
+
+    return None
+
 _NODE_LIFECYCLE_BUILD_SCRIPTS = frozenset({"preinstall", "install", "postinstall", "prepare"})
 _NODE_BUILTIN_MODULES = frozenset({
     "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",

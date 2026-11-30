@@ -3,7 +3,10 @@
 from datetime import datetime
 from enum import Enum
 import ipaddress
+from pathlib import Path
 import re
+import shlex
+import sys
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -89,6 +92,85 @@ def validate_https_url_syntax(url: str) -> tuple[str, str, int]:
         raise ValueError(f"Disallowed non-public IP address '{host}'")
 
     return url, host, port
+
+
+_SHELL_INJECTION_TOKENS = (";", "|", "&", "`", "$(", "${", ">", "<", "\n", "\r", "\x00")
+_DISALLOWED_NODE_EXEC_FLAGS = frozenset(
+    {"-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--loader", "--experimental-loader"}
+)
+
+
+def has_shell_metacharacters(cmd: str) -> bool:
+    """Returns True if cmd contains shell chaining, expansion, redirection, or control characters."""
+    return any(tok in cmd for tok in _SHELL_INJECTION_TOKENS)
+
+
+def validate_verification_command(cmd: str, *, allow_install: bool = False) -> str:
+    """Validates an external or profile verification command against the strict PatchPR runner allowlist."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise ValueError("Verification command must be a non-empty string")
+    cleaned = cmd.strip()
+    if has_shell_metacharacters(cleaned):
+        raise ValueError(f"Disallowed shell metacharacter in verification command: {cleaned!r}")
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Malformed verification command syntax: {cleaned!r}") from exc
+    if not tokens:
+        raise ValueError("Verification command must not be empty")
+
+    head = tokens[0]
+    norm_head = "python" if head in (sys.executable, "python3", "python") else head
+    rest = tokens[1:]
+
+    if norm_head == "pytest":
+        return cleaned
+    if norm_head == "python" and len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("pytest", "unittest"):
+        return cleaned
+    if norm_head == "mypy":
+        return cleaned
+    if norm_head == "ruff" and len(rest) >= 1 and rest[0] == "check":
+        return cleaned
+    if norm_head in ("tsc", "./node_modules/.bin/tsc") and len(rest) >= 1 and rest[0] == "--noEmit":
+        return cleaned
+    if norm_head == "npm" and len(rest) >= 1:
+        if rest == ["test"] or rest == ["test", "--silent"] or (len(rest) >= 2 and rest[:2] == ["test", "--"]):
+            return cleaned
+        if len(rest) == 2 and rest[0] == "run" and rest[1] in ("test", "test:unit", "test:integration"):
+            return cleaned
+    if (
+        norm_head == "node"
+        and len(rest) >= 1
+        and "--test" in rest
+        and all(
+            arg not in _DISALLOWED_NODE_EXEC_FLAGS
+            and not any(arg.startswith(f"{flag}=") for flag in _DISALLOWED_NODE_EXEC_FLAGS)
+            for arg in rest
+        )
+    ):
+        return cleaned
+    if norm_head in ("pnpm", "yarn") and rest == ["test"]:
+        return cleaned
+
+    if allow_install:
+        if norm_head == "npm" and len(rest) >= 1 and rest[0] == "ci":
+            if all(flag in ("--ignore-scripts", "--no-audit", "--no-fund", "--silent") for flag in rest[1:]):
+                return cleaned
+        if (
+            (head in ("pip", "pip3") and len(rest) >= 3 and rest[0] == "install")
+            or (norm_head == "python" and len(rest) >= 5 and rest[:3] == ["-m", "pip", "install"])
+        ):
+            pip_args = rest[1:] if head in ("pip", "pip3") else rest[3:]
+            if (
+                len(pip_args) == 2
+                and pip_args[0] == "-r"
+                and not pip_args[1].startswith(("-", "/", "~"))
+                and ".." not in Path(pip_args[1]).parts
+                and "://" not in pip_args[1]
+            ):
+                return cleaned
+
+    raise ValueError(f"Disallowed verification command: {cleaned!r}")
 
 
 class ChangeType(str, Enum):
@@ -195,6 +277,7 @@ class DependencyPrepResult(BaseModel):
     complete: bool
     detected_format: Optional[str] = None
     summary: str
+    check_name: str = "dependency_preparation"
 
 
 class MigrationResult(BaseModel):
@@ -277,6 +360,7 @@ class MigrationJob(BaseModel):
     delivery_id: Optional[str] = None
     repo_slug: str
     base_branch: Optional[str] = None
+    test_cmd: Optional[str] = None
     old_spec_source: str
     new_spec_source: str
     commit_sha: Optional[str] = None
@@ -298,6 +382,13 @@ class MigrationJob(BaseModel):
     @classmethod
     def _validate_repo_slug(cls, value: str) -> str:
         return validate_repo_slug(value)
+
+    @field_validator("test_cmd")
+    @classmethod
+    def _validate_job_test_cmd(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_verification_command(value)
 
 
 class SpecSnapshot(BaseModel):

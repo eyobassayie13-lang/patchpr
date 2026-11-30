@@ -157,6 +157,24 @@ def _build_sandbox_env(
     else:
         env["PYTHONPATH"] = py_path
 
+    # Ensure active interpreter's bin dir (e.g. venv/bin for `pytest`) is resolvable without mutating command strings
+    exec_bin_dir = str(Path(sys.executable).parent)
+    if exec_bin_dir:
+        current_path = env.get("PATH", "")
+        path_parts = current_path.split(os.pathsep) if current_path else []
+        if exec_bin_dir not in path_parts:
+            env["PATH"] = f"{exec_bin_dir}{os.pathsep}{current_path}" if current_path else exec_bin_dir
+
+    return env
+
+
+def build_dep_fetch_host_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Builds a minimal secret-free host environment for containerized dependency fetches."""
+    source_env = base_env if base_env is not None else os.environ
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "DOCKER_HOST"):
+        if key in source_env and key not in BLOCKED_ENV_VARS:
+            env[key] = source_env[key]
     return env
 
 
@@ -730,6 +748,98 @@ class DockerSandboxExecutor(SandboxExecutor):
         except OSError as exc:
             raise RuntimeError(
                 f"Docker sandbox execution error: {_redact_secrets(str(exc))}"
+            ) from exc
+        finally:
+            if cleanup_required:
+                self._force_remove_container(container_name)
+
+    def build_dependency_fetch_argv(
+        self,
+        container_name: str,
+        container_cmd: str,
+        workspace_root: Path,
+    ) -> list[str]:
+        """Builds hardened docker run argv for isolated dependency fetching into a staging workspace."""
+        resolved_ws = workspace_root.resolve()
+        return [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=128m",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user",
+            CONTAINER_UID_GID,
+            "--cpus=1.0",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--pids-limit=128",
+            "-v",
+            f"{resolved_ws}:{CONTAINER_WORKSPACE}:rw",
+            "-w",
+            CONTAINER_WORKSPACE,
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "CI=true",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "npm_config_cache=/tmp/.npm",
+            "-e",
+            "npm_config_ignore_scripts=true",
+            "-e",
+            "PIP_NO_CACHE_DIR=1",
+            self.image,
+            "sh",
+            "-c",
+            container_cmd,
+        ]
+
+    def run_dependency_fetch(
+        self,
+        container_cmd: str,
+        workspace_root: Path,
+        timeout: int = 180,
+    ) -> ExecutionResult:
+        """Executes validated npm ci / pip wheel fetch inside an ephemeral container with zero secrets."""
+        self.ensure_available()
+        container_name = f"patchpr-dep-{uuid.uuid4().hex}"
+        argv = self.build_dependency_fetch_argv(
+            container_name=container_name,
+            container_cmd=container_cmd,
+            workspace_root=workspace_root,
+        )
+        host_env = build_dep_fetch_host_env()
+
+        cleanup_required = True
+        try:
+            returncode, output, timed_out, limit_exceeded = _stream_popen_process(
+                argv,
+                shell=False,
+                env=host_env,
+                timeout=timeout,
+                max_captured_bytes=self.max_captured_bytes,
+                max_total_output_bytes=self.max_total_output_bytes,
+                on_abort=lambda: self._force_remove_container(container_name),
+            )
+            cleanup_required = timed_out or limit_exceeded or (returncode == 125)
+            if returncode == 125 and not timed_out and not limit_exceeded:
+                raise RuntimeError(
+                    f"Docker dependency fetch failed to run container ({self.image}, exit 125): {output.strip()}"
+                )
+            return ExecutionResult(
+                returncode=returncode,
+                output=output,
+                timed_out=timed_out,
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Docker dependency fetch execution error: {_redact_secrets(str(exc))}"
             ) from exc
         finally:
             if cleanup_required:

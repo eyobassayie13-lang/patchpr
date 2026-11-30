@@ -151,6 +151,18 @@ def _apply_0004_claim_token_fencing(tx: Transaction, backend: str) -> None:
             tx.execute("ALTER TABLE migration_jobs ADD COLUMN claim_token TEXT")
 
 
+def _apply_0005_job_test_cmd(tx: Transaction, backend: str) -> None:
+    if backend == "postgres":
+        tx.execute("ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS test_cmd TEXT")
+    else:
+        existing_cols = {
+            str(r["name"])
+            for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
+        }
+        if "test_cmd" not in existing_cols:
+            tx.execute("ALTER TABLE migration_jobs ADD COLUMN test_cmd TEXT")
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -171,6 +183,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0004_claim_token_fencing",
         description="Add fencing claim_token column to migration_jobs for per-claim lease ownership",
         apply=_apply_0004_claim_token_fencing,
+    ),
+    SchemaMigration(
+        version="0005_job_test_cmd",
+        description="Add optional test_cmd column to migration_jobs for end-to-end verification command propagation",
+        apply=_apply_0005_job_test_cmd,
     ),
 )
 

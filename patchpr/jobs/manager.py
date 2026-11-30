@@ -36,6 +36,7 @@ class JobManager:
         payload_summary: str | dict[str, Any] = "",
         outcome: str = "accepted",
         record_delivery: bool = True,
+        test_cmd: Optional[str] = None,
     ) -> tuple[MigrationJob, bool]:
         """Creates and enqueues a job with optional webhook delivery deduplication."""
         return self.repository.enqueue_job(
@@ -53,6 +54,7 @@ class JobManager:
             payload_summary=payload_summary,
             outcome=outcome,
             record_delivery=record_delivery,
+            test_cmd=test_cmd,
         )
 
     def get_job(self, job_id: str) -> Optional[MigrationJob]:

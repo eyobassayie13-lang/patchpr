@@ -16,6 +16,7 @@ from patchpr.models import (
     PullRequestRecord,
     validate_https_url_syntax,
     validate_repo_slug,
+    validate_verification_command,
 )
 from patchpr.storage.repositories import (
     InvalidJobTransitionError,
@@ -41,6 +42,7 @@ class CreateJobRequest(BaseModel):
     commit_sha: Optional[str] = None
     old_commit_sha: Optional[str] = None
     delivery_id: Optional[str] = None
+    test_cmd: Optional[str] = None
 
     @field_validator("repo_slug")
     @classmethod
@@ -73,6 +75,13 @@ class CreateJobRequest(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("delivery_id cannot be blank when provided")
         return value.strip() if value is not None else None
+
+    @field_validator("test_cmd")
+    @classmethod
+    def _validate_optional_test_cmd(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_verification_command(value)
 
 
 class JobListResponse(BaseModel):
@@ -108,6 +117,7 @@ def _sanitize_job(job: MigrationJob) -> MigrationJob:
         update={
             "old_spec_source": sanitize_text(job.old_spec_source) or "",
             "new_spec_source": sanitize_text(job.new_spec_source) or "",
+            "test_cmd": sanitize_text(job.test_cmd),
             "migration_branch": sanitize_text(job.migration_branch),
             "error_message": sanitize_text(job.error_message),
         }
@@ -196,6 +206,7 @@ def create_job(
             payload_summary={"source": "api", "repo_slug": body.repo_slug},
             outcome="accepted",
             record_delivery=body.delivery_id is not None,
+            test_cmd=body.test_cmd,
         )
     except ValueError as exc:
         raise HTTPException(

@@ -166,6 +166,8 @@ class MigrationWorker:
             kwargs["allow_local_files"] = False
         if accepts_var_kw or "sandbox_mode" in sig.parameters:
             kwargs["sandbox_mode"] = self.sandbox_mode
+        if job.test_cmd is not None and (accepts_var_kw or "test_cmd" in sig.parameters):
+            kwargs["test_cmd"] = job.test_cmd
         if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
             kwargs["lease_check"] = lease_check
         if accepts_var_kw or "on_specs_fetched" in sig.parameters:
@@ -294,7 +296,7 @@ class MigrationWorker:
                     base_branch=base_branch,
                     changes=changes,
                     edits=edits,
-                    test_cmd=None,
+                    test_cmd=job.test_cmd,
                 )
         except LeaseLostError:
             raise

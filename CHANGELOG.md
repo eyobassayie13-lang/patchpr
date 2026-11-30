@@ -5,6 +5,15 @@ All notable changes to PatchPR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-11-30
+
+### Added
+- **Expanded OpenAPI 3.0/3.1 Differ & Escalation Matrix (`patchpr/models.py`, `patchpr/differ.py`, `patchpr/pipeline.py`, `docs/architecture/openapi_support_matrix.md`):** Added 10 new `ChangeType` detectors (`PARAMETER_REMOVED`, `PARAMETER_TYPE_CHANGED`, `ENUM_VALUE_REMOVED`, `RESPONSE_STATUS_REMOVED`, `REQUEST_MEDIA_TYPE_REMOVED`, `RESPONSE_MEDIA_TYPE_REMOVED`, `REQUEST_BODY_REQUIRED_CHANGED`, `SECURITY_REQUIREMENT_ADDED`, `CONSTRAINT_TIGHTENED`, `UNSUPPORTED_OR_AMBIGUOUS_CHANGE`), expanded HTTP method coverage (`HEAD`, `OPTIONS`, `TRACE`), `requires_review=True` escalation for external `$ref`s and narrowed multi-branch `oneOf`/`anyOf` compositions, and documented the complete support matrix.
+- **Deterministic AI Patch Safety Policies (`patchpr/patcher.py`, `patchpr/verifier.py`):** Added `validate_patch_policy()` enforcing file/line budgets, forbidden/sensitive path denials (`.github/`, `Dockerfile*`, `docker-compose*`, lockfiles, `.env*`, `*.pem`, `*.key`, non-target files), AST target region overlap (`+/- 5` lines or top import section), and test-assertion weakening guards (`[POLICY VIOLATION]`).
+- **Root + Subproject Monorepo Verification (`patchpr/verifier.py`):** Extended `detect_verifiers()` to discover depth-1 and depth-2 subprojects alongside root-level suites, deduplicated by `(resolved_cwd, command)`.
+- **Repository Verification Profiles & End-to-End `test_cmd` Propagation (`patchpr/models.py`, `patchpr/api/routes/jobs.py`, `patchpr/storage/migrations.py`, `patchpr/storage/repositories.py`, `patchpr/jobs/worker.py`, `patchpr/integrations/github/runner.py`, `patchpr/verifier.py`):** Added optional `.patchpr.yaml`/`.patchpr.yml` support and end-to-end `test_cmd` DB column (`0005_job_test_cmd`) and API/worker propagation gated against a strict runner allowlist and shell-injection rejection (`invalid_verification_profile` -> `NEEDS_REVIEW`).
+- **Isolated Lockfile & Containerized Dependency Preparation (`patchpr/sandbox/workspace.py`, `patchpr/sandbox/executor.py`, `patchpr/integrations/github/clone.py`):** Required `package-lock.json` for `npm ci` and strict `==` pinning in `requirements.txt` (rejecting VCS/URL/local paths with `dependency_prep_incomplete` -> `NEEDS_REVIEW`), and executed dependency fetching inside an ephemeral unprivileged Docker container before `--network=none` offline verification in `docker` mode.
+
 ## [0.6.2] - 2026-11-29
 
 ### Added

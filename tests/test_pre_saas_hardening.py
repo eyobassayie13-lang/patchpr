@@ -76,19 +76,20 @@ def test_proprietary_license_and_version_062_sync():
 
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert project["version"] == "0.6.2"
+    assert project["version"] == "0.7.0"
     assert project["license"] == {"text": "Proprietary"}
     classifiers = project.get("classifiers", [])
     assert not any("MIT" in str(c) for c in classifiers)
 
-    assert patchpr.__version__ == "0.6.2"
-    assert create_app().version == "0.6.2"
+    assert patchpr.__version__ == "0.7.0"
+    assert create_app().version == "0.7.0"
 
     readme_text = Path("README.md").read_text(encoding="utf-8")
     assert "## License" in readme_text
     assert "Proprietary" in readme_text
 
     changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.7.0]" in changelog_text
     assert "## [0.6.2]" in changelog_text
 
 
@@ -362,7 +363,7 @@ def test_versioned_schema_migrations_and_readiness_endpoint(tmp_path: Path):
         with TestClient(app) as client:
             live_resp = client.get("/health")
             assert live_resp.status_code == 200
-            assert live_resp.json() == {"status": "ok", "version": "0.6.2"}
+            assert live_resp.json() == {"status": "ok", "version": "0.7.0"}
 
             ready_resp = client.get("/health/ready")
             assert ready_resp.status_code == 200

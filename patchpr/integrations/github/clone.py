@@ -12,13 +12,16 @@ from typing import Iterator, Optional
 from patchpr.integrations.github.client import redact_secret, secrets_for_redaction
 from patchpr.models import DependencyPrepResult, WorkspaceQuotaExceededError, validate_repo_slug
 from patchpr.patcher import resolve_contained_path
+from patchpr.sandbox.executor import DockerSandboxExecutor, resolve_sandbox_mode
 from patchpr.sandbox.workspace import (
+    _ensure_container_rw_permissions,
     enforce_workspace_quotas,
     get_max_file_count,
     get_max_repo_bytes,
     get_max_workspace_bytes,
     get_max_workspace_lifetime_seconds,
     inspect_dependency_support,
+    validate_dependency_manifests,
 )
 
 DEPENDENCY_PREP_FILENAME = "dependency_prep.json"
@@ -81,25 +84,97 @@ def load_workspace_dependency_prep(workspace_parent: Path) -> Optional[Dependenc
         return None
 
 
-def _install_controlled_dependencies(repo_path: Path) -> DependencyPrepResult:
-    """Installs workspace-local JS/Python dependencies under strict ADR-002 policy."""
+def _install_controlled_dependencies(
+    repo_path: Path,
+    sandbox_mode: str = "local",
+) -> DependencyPrepResult:
+    """Installs workspace-local JS/Python dependencies under strict ADR-002 lockfile & isolation policy."""
+    manifest_issue = validate_dependency_manifests(repo_path)
+    if manifest_issue is not None:
+        return manifest_issue
+
     support = inspect_dependency_support(repo_path)
     if not support.supported:
         return support
 
-    dep_env = _build_dep_install_env()
+    mode = resolve_sandbox_mode(sandbox_mode)
+    needs_node = (repo_path / "package.json").is_file() and not (repo_path / "node_modules").exists()
+    needs_py = (repo_path / "requirements.txt").is_file() and not (repo_path / ".patchpr_pydeps").exists()
+
+    if needs_node:
+        resolve_contained_path(repo_path, "package.json")
+        resolve_contained_path(repo_path, "package-lock.json")
+    if needs_py:
+        resolve_contained_path(repo_path, "requirements.txt")
+
     installed_formats: list[str] = []
 
-    if (repo_path / "package.json").is_file() and not (repo_path / "node_modules").exists():
-        resolve_contained_path(repo_path, "package.json")
-        has_lockfile = (repo_path / "package-lock.json").is_file()
-        if has_lockfile:
-            resolve_contained_path(repo_path, "package-lock.json")
-            npm_cmd = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
-            fmt = "package-lock.json"
-        else:
-            npm_cmd = ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-            fmt = "package.json"
+    if mode == "docker":
+        container_cmds: list[str] = []
+        if needs_node:
+            container_cmds.append("npm ci --ignore-scripts --no-audit --no-fund")
+            installed_formats.append("package-lock.json")
+        if needs_py:
+            container_cmds.append(
+                "python -m pip install --no-input --disable-pip-version-check "
+                "--no-deps --only-binary=:all: --target /workspace/.patchpr_pydeps "
+                "-r /workspace/requirements.txt"
+            )
+            installed_formats.append("requirements.txt")
+
+        if container_cmds:
+            fmt_summary = "+".join(installed_formats)
+            _ensure_container_rw_permissions(repo_path)
+            timeout_s = min(180, get_max_workspace_lifetime_seconds())
+            print(
+                f"   📦 Fetching validated dependencies inside ephemeral Docker container ({fmt_summary})...",
+                flush=True,
+            )
+            try:
+                exec_res = DockerSandboxExecutor().run_dependency_fetch(
+                    " && ".join(container_cmds),
+                    workspace_root=repo_path,
+                    timeout=timeout_s,
+                )
+            except Exception as exc:
+                err = redact_secret(str(exc))
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format=fmt_summary,
+                    check_name="dependency_preparation",
+                    summary=f"Containerized dependency preparation failed: {err}",
+                )
+            if exec_res.returncode != 0 or exec_res.timed_out:
+                err = redact_secret(exec_res.output)
+                return DependencyPrepResult(
+                    supported=True,
+                    complete=False,
+                    detected_format=fmt_summary,
+                    check_name="dependency_preparation",
+                    summary=(
+                        f"Containerized dependency preparation failed "
+                        f"(exit code {exec_res.returncode}): {err}"
+                    ),
+                )
+            return DependencyPrepResult(
+                supported=True,
+                complete=True,
+                detected_format=fmt_summary,
+                summary=f"Containerized dependency preparation succeeded ({fmt_summary}).",
+            )
+        return DependencyPrepResult(
+            supported=True,
+            complete=True,
+            detected_format=support.detected_format,
+            summary=support.summary,
+        )
+
+    dep_env = _build_dep_install_env()
+
+    if needs_node:
+        npm_cmd = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+        fmt = "package-lock.json"
         print(f"   📦 Installing JS dependencies via {' '.join(npm_cmd)}...", flush=True)
         try:
             proc = subprocess.run(
@@ -133,7 +208,7 @@ def _install_controlled_dependencies(repo_path: Path) -> DependencyPrepResult:
             )
         installed_formats.append(fmt)
 
-    if (repo_path / "requirements.txt").is_file() and not (repo_path / ".patchpr_pydeps").exists():
+    if needs_py:
         req_file = resolve_contained_path(repo_path, "requirements.txt")
         pydeps_dir = repo_path / ".patchpr_pydeps"
         pydeps_dir.mkdir(parents=True, exist_ok=True)
@@ -246,6 +321,7 @@ def clone_workspace(
     token: Optional[str] = None,
     clone_url_override: Optional[str] = None,
     allow_dependency_install: bool = False,
+    sandbox_mode: Optional[str] = None,
 ) -> tuple[tempfile.TemporaryDirectory, str, str]:
     """Clones a remote repository into a disposable TemporaryDirectory.
 
@@ -367,7 +443,10 @@ def clone_workspace(
 
         # Optional dependency install per ADR-002 + explicit support policy
         if allow_dependency_install:
-            dep_result = _install_controlled_dependencies(repo_path)
+            dep_mode = resolve_sandbox_mode(
+                sandbox_mode if sandbox_mode is not None else os.environ.get("PATCHPR_SANDBOX_MODE", "local")
+            )
+            dep_result = _install_controlled_dependencies(repo_path, sandbox_mode=dep_mode)
             enforce_workspace_quotas(
                 repo_path,
                 max_bytes=max_workspace_bytes,

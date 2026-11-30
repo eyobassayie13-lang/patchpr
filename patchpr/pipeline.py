@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
-from patchpr.models import DependencyPrepResult, MigrationOutcome, MigrationResult
+from patchpr.models import CheckResult, DependencyPrepResult, MigrationOutcome, MigrationResult
 from patchpr.patcher import generate_patches
 from patchpr.verifier import verify_in_sandbox
 
@@ -62,6 +62,25 @@ def run_pipeline(
         print(f"   - {t.file_path}:{t.start_line}-{t.end_line}{sym}{caller}")
 
     if not targets:
+        if dependency_prep is not None and (not dependency_prep.supported or not dependency_prep.complete):
+            return MigrationResult(
+                changes=changes,
+                targets_found=0,
+                verification_passed=False,
+                verification_output=dependency_prep.summary,
+                outcome=MigrationOutcome.NEEDS_REVIEW,
+                checks=[
+                    CheckResult(
+                        name=dependency_prep.check_name or "dependency_preparation",
+                        status="failed" if dependency_prep.supported else "skipped",
+                        command=None,
+                        duration_seconds=0.0,
+                        output_summary=dependency_prep.summary,
+                    )
+                ],
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+            )
         if any(c.requires_review for c in changes):
             review_msg = (
                 "Manual review required: unsupported or ambiguous OpenAPI changes "

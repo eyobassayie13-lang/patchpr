@@ -30,6 +30,7 @@ class JobQueue:
         payload_summary: str | dict[str, Any] = "",
         outcome: str = "accepted",
         record_delivery: bool = True,
+        test_cmd: Optional[str] = None,
     ) -> tuple[MigrationJob, bool]:
         """Enqueues a migration job atomically with delivery_id idempotency."""
         return self.repository.enqueue_job(
@@ -47,6 +48,7 @@ class JobQueue:
             payload_summary=payload_summary,
             outcome=outcome,
             record_delivery=record_delivery,
+            test_cmd=test_cmd,
         )
 
     def claim_next_job(

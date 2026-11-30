@@ -29,6 +29,7 @@ from patchpr.models import (
     SpecProvenanceMismatchError,
     StaleBaseCommitError,
     WorkspaceQuotaExceededError,
+    validate_verification_command,
 )
 from patchpr.pipeline import run_pipeline
 from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
@@ -71,6 +72,19 @@ def run_github_pr_migration(
     6. Open pull request (PUSHED_PR_FAILED on PR API error).
     7. Return PR_CREATED.
     """
+    resolved_test_cmd: Optional[str] = None
+    if test_cmd is not None and test_cmd.strip():
+        try:
+            resolved_test_cmd = validate_verification_command(test_cmd)
+        except ValueError as exc:
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=base_branch or "HEAD",
+                status=GitHubRunStatus.NEEDS_REVIEW,
+                error_stage="invalid_test_cmd",
+                error_message=redact_secret(str(exc)),
+            )
+
     try:
         resolved_sandbox_mode = resolve_sandbox_mode(sandbox_mode)
     except Exception as exc:
@@ -115,7 +129,7 @@ def run_github_pr_migration(
             resolved_token=resolved_token,
             secrets_to_redact=secrets_to_redact,
             base_branch=base_branch,
-            test_cmd=test_cmd,
+            test_cmd=resolved_test_cmd,
             dry_run=dry_run,
             allow_dependency_install=allow_dependency_install,
             clone_url_override=clone_url_override,
@@ -288,6 +302,7 @@ def _execute_github_pr_migration(
             token=resolved_token,
             clone_url_override=clone_url_override,
             allow_dependency_install=allow_dependency_install,
+            sandbox_mode=sandbox_mode,
         )
     except WorkspaceQuotaExceededError as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -356,7 +371,12 @@ def _execute_github_pr_migration(
             failure_stage = "verification"
             failure_message = "Verification failed or no edits were applied."
             for check in migration_res.checks:
-                if check.name in ("quota_exceeded", "dependency_preparation") and check.status in (
+                if check.name in (
+                    "quota_exceeded",
+                    "dependency_preparation",
+                    "dependency_prep_incomplete",
+                    "invalid_verification_profile",
+                ) and check.status in (
                     "failed",
                     "skipped",
                 ):

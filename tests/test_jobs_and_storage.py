@@ -828,7 +828,7 @@ def test_postgres_conninfo_normalization_and_closed_reconnect(monkeypatch: pytes
 
 
 def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
-    """Verifies only Milestone 2C tables exist (no Milestone 3 SaaS tables) and invalid inputs fail fast."""
+    """Verifies only expected Milestone 2C + Migration 0006 multi-tenant BYOK tables exist and invalid inputs fail fast."""
     db, repo, queue, manager = _setup_sqlite(tmp_path)
     try:
         conn = sqlite3.connect(str(tmp_path / "patchpr.db"))
@@ -849,6 +849,9 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             "job_events",
             "pull_requests",
             "spec_snapshots",
+            "tenants",
+            "tenant_repositories",
+            "tenant_provider_keys",
         }
         for saas_table in ("users", "organizations", "organization_members", "repositories", "api_sources", "subscriptions"):
             assert saas_table not in tables

@@ -31,6 +31,8 @@ class JobQueue:
         outcome: str = "accepted",
         record_delivery: bool = True,
         test_cmd: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        installation_id: Optional[str] = None,
     ) -> tuple[MigrationJob, bool]:
         """Enqueues a migration job atomically with delivery_id idempotency."""
         return self.repository.enqueue_job(
@@ -49,6 +51,8 @@ class JobQueue:
             outcome=outcome,
             record_delivery=record_delivery,
             test_cmd=test_cmd,
+            tenant_id=tenant_id,
+            installation_id=installation_id,
         )
 
     def claim_next_job(

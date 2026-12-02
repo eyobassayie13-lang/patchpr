@@ -1,27 +1,33 @@
 """Persistent repositories and ADR-004 schema for PatchPR jobs, events, and PRs."""
 
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 import re
-from typing import Any, Iterable, Optional
+import threading
+from typing import Any, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 import uuid
 
 from patchpr.integrations.github.client import redact_secret
 from patchpr.models import (
+    ALLOWED_TENANT_MODELS,
     JobEvent,
     JobStatus,
     LeaseLostError,
     MigrationJob,
+    ProviderAuthError,
+    ProviderCredentials,
     PullRequestRecord,
     SpecProvenanceMismatchError,
     SpecSnapshot,
     validate_repo_slug,
     validate_verification_command,
 )
+from patchpr.security.vault import EncryptedKey, KeyVault
 from patchpr.storage.database import Database, Transaction
 from patchpr.storage.migrations import run_migrations
 
@@ -60,6 +66,26 @@ _SENSITIVE_KEY_TOKENS = (
 )
 
 
+_THREAD_SECRETS = threading.local()
+
+
+@contextmanager
+def scoped_redacted_secrets(
+    secrets: Optional[Iterable[Optional[str]]],
+) -> Iterator[None]:
+    """Registers job-scoped secrets on the current thread for sanitize_text/sanitize_details."""
+    stack: Optional[list[list[str]]] = getattr(_THREAD_SECRETS, "stack", None)
+    if stack is None:
+        stack = []
+        _THREAD_SECRETS.stack = stack
+    cleaned = [s for s in (secrets or ()) if s and len(s) >= 3]
+    stack.append(cleaned)
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
 def _runtime_secrets(extra_secrets: Optional[Iterable[Optional[str]]] = None) -> list[str]:
     secrets: list[str] = []
     for var in _SENSITIVE_ENV_VARS:
@@ -74,6 +100,13 @@ def _runtime_secrets(extra_secrets: Optional[Iterable[Optional[str]]] = None) ->
         parsed = urlsplit(db_url)
         if parsed.password and len(parsed.password) >= 8:
             secrets.append(parsed.password)
+
+    thread_stack = getattr(_THREAD_SECRETS, "stack", None)
+    if thread_stack:
+        for frame in thread_stack:
+            for secret in frame:
+                if secret and len(secret) >= 3:
+                    secrets.append(secret)
 
     if extra_secrets:
         for secret in extra_secrets:
@@ -198,6 +231,8 @@ class JobRepository:
         return MigrationJob(
             id=str(row["id"]),
             delivery_id=row["delivery_id"],
+            tenant_id=row.get("tenant_id"),
+            installation_id=row.get("installation_id"),
             repo_slug=str(row["repo_slug"]),
             base_branch=row["base_branch"],
             test_cmd=row.get("test_cmd"),
@@ -307,6 +342,8 @@ class JobRepository:
         outcome: str = "accepted",
         record_delivery: bool = True,
         test_cmd: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        installation_id: Optional[str] = None,
     ) -> tuple[MigrationJob, bool]:
         """Atomically deduplicates delivery_id, persists a queued job, and emits events."""
         validate_repo_slug(repo_slug)
@@ -356,19 +393,21 @@ class JobRepository:
             job_row = tx.fetchone(
                 """
                     INSERT INTO migration_jobs (
-                        id, delivery_id, repo_slug, base_branch, test_cmd,
+                        id, delivery_id, tenant_id, installation_id, repo_slug, base_branch, test_cmd,
                         old_spec_source, new_spec_source, commit_sha,
                         old_commit_sha, old_spec_sha256, new_spec_sha256, spec_retrieved_at,
                         migration_branch, status, error_stage, error_message,
                         claimed_by, claim_token, lease_expires_at, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT (delivery_id) DO NOTHING
                 RETURNING *
                 """,
                 (
                     job_id,
                     delivery_id,
+                    tenant_id,
+                    installation_id,
                     repo_slug,
                     base_branch,
                     validated_test_cmd,
@@ -1151,6 +1190,229 @@ class JobRepository:
                     created_at=ts_dt,
                 )
             return self._row_to_job(updated)
+
+    def create_tenant(
+        self,
+        name: str,
+        *,
+        slug: Optional[str] = None,
+        github_installation_id: Optional[str] = None,
+        api_key_hash: Optional[str] = None,
+        daily_job_limit: int = 50,
+        max_tokens_per_job: int = 32000,
+        tenant_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Creates and returns a tenant record."""
+        if not name or not name.strip():
+            raise ValueError("Tenant name must be a non-empty string")
+        tid = tenant_id or str(uuid.uuid4())
+        now_ts = _to_ts(_utc_now())
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                INSERT INTO tenants (
+                    id, name, slug, github_installation_id, api_key_hash,
+                    daily_job_limit, max_tokens_per_job, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING *
+                """,
+                (
+                    tid,
+                    name.strip(),
+                    slug.strip() if slug else None,
+                    github_installation_id.strip() if github_installation_id else None,
+                    api_key_hash.strip() if api_key_hash else None,
+                    daily_job_limit,
+                    max_tokens_per_job,
+                    now_ts,
+                ),
+            )
+            assert row is not None
+            return dict(row)
+
+    def get_tenant(self, tenant_id: str) -> Optional[dict[str, Any]]:
+        """Fetches a tenant record by ID, or None if missing."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+            return dict(row) if row is not None else None
+
+    def save_tenant_provider_key(
+        self,
+        tenant_id: str,
+        provider: str,
+        plaintext_key: str,
+        *,
+        vault: Optional[KeyVault] = None,
+        model: Optional[str] = None,
+        status: str = "active",
+        key_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Seals and stores a tenant BYOK provider key, returning write-only metadata."""
+        norm_provider = (provider or "").strip().lower()
+        if norm_provider not in ("groq", "gemini"):
+            raise ValueError(f"Unsupported provider '{provider}'; expected 'groq' or 'gemini'")
+        norm_status = (status or "").strip().lower()
+        if norm_status not in ("active", "invalid", "revoked"):
+            raise ValueError(f"Unsupported key status '{status}'")
+        if model is not None:
+            allowed = ALLOWED_TENANT_MODELS.get(norm_provider, ())
+            if model not in allowed:
+                raise ValueError(
+                    f"Model '{model}' is not in ALLOWED_TENANT_MODELS['{norm_provider}']"
+                )
+
+        active_vault = vault or KeyVault()
+        encrypted = active_vault.seal(tenant_id, norm_provider, plaintext_key)
+        kid = key_id or str(uuid.uuid4())
+        now_ts = _to_ts(_utc_now())
+
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                INSERT INTO tenant_provider_keys (
+                    id, tenant_id, provider, ciphertext, nonce, wrapped_dek,
+                    kek_version, last4, status, model, created_at, last_verified_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT (tenant_id, provider) DO UPDATE SET
+                    ciphertext = excluded.ciphertext,
+                    nonce = excluded.nonce,
+                    wrapped_dek = excluded.wrapped_dek,
+                    kek_version = excluded.kek_version,
+                    last4 = excluded.last4,
+                    status = excluded.status,
+                    model = excluded.model,
+                    created_at = excluded.created_at,
+                    last_verified_at = NULL
+                RETURNING id, tenant_id, provider, last4, status, model, kek_version, created_at, last_verified_at
+                """,
+                (
+                    kid,
+                    tenant_id,
+                    norm_provider,
+                    encrypted.ciphertext,
+                    encrypted.nonce,
+                    encrypted.wrapped_dek,
+                    encrypted.kek_version,
+                    encrypted.last4,
+                    norm_status,
+                    model,
+                    now_ts,
+                ),
+            )
+            assert row is not None
+            return dict(row)
+
+    def list_tenant_provider_keys(self, tenant_id: str) -> list[dict[str, Any]]:
+        """Lists write-only key metadata for a tenant (never returns ciphertext or raw keys)."""
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT provider, last4, status, model, kek_version, created_at, last_verified_at
+                FROM tenant_provider_keys
+                WHERE tenant_id = ?
+                ORDER BY created_at ASC, provider ASC
+                """,
+                (tenant_id,),
+            )
+            return [dict(r) for r in rows]
+
+    def load_tenant_credentials(
+        self,
+        tenant_id: str,
+        vault: KeyVault,
+    ) -> ProviderCredentials:
+        """Decrypts active BYOK keys for tenant_id into an in-memory ProviderCredentials."""
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT provider, ciphertext, nonce, wrapped_dek, kek_version, last4, model
+                FROM tenant_provider_keys
+                WHERE tenant_id = ? AND status = 'active'
+                ORDER BY created_at ASC, provider ASC
+                """,
+                (tenant_id,),
+            )
+
+        if not rows:
+            raise ProviderAuthError(
+                provider="",
+                message="No active BYOK provider key configured for tenant",
+            )
+
+        groq_key: Optional[str] = None
+        gemini_key: Optional[str] = None
+        groq_model: Optional[str] = None
+        gemini_model: Optional[str] = None
+
+        for row in rows:
+            prov = str(row["provider"])
+            enc = EncryptedKey(
+                ciphertext=bytes(row["ciphertext"]),
+                nonce=bytes(row["nonce"]),
+                wrapped_dek=bytes(row["wrapped_dek"]),
+                kek_version=str(row["kek_version"]),
+                last4=str(row["last4"]),
+            )
+            decrypted = vault.open(tenant_id, prov, enc)
+            model_val = row.get("model")
+            if model_val is not None and model_val not in ALLOWED_TENANT_MODELS.get(prov, ()):
+                raise ValueError(
+                    f"Stored model '{model_val}' is not allowed for provider '{prov}'"
+                )
+            if prov == "groq":
+                groq_key = decrypted
+                groq_model = model_val
+            elif prov == "gemini":
+                gemini_key = decrypted
+                gemini_model = model_val
+
+        if groq_key:
+            primary_provider = "groq"
+            selected_model = groq_model
+        elif gemini_key:
+            primary_provider = "gemini"
+            selected_model = gemini_model
+        else:
+            raise ProviderAuthError(
+                provider="",
+                message="No active BYOK provider key configured for tenant",
+            )
+
+        return ProviderCredentials(
+            groq_key=groq_key,
+            gemini_key=gemini_key,
+            provider=primary_provider,
+            model=selected_model,
+            allow_fallback=False,
+        )
+
+    def mark_tenant_key_status(
+        self,
+        tenant_id: str,
+        provider: str,
+        status: str,
+    ) -> bool:
+        """Updates status ('active'|'invalid'|'revoked') for a tenant's provider key."""
+        norm_provider = (provider or "").strip().lower()
+        if norm_provider not in ("groq", "gemini"):
+            raise ValueError(f"Unsupported provider '{provider}'")
+        norm_status = (status or "").strip().lower()
+        if norm_status not in ("active", "invalid", "revoked"):
+            raise ValueError(f"Unsupported key status '{status}'")
+
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                UPDATE tenant_provider_keys
+                SET status = ?
+                WHERE tenant_id = ? AND provider = ?
+                RETURNING id
+                """,
+                (norm_status, tenant_id, norm_provider),
+            )
+            return row is not None
 
 
 def resolve_repository(source: JobRepository | Database) -> JobRepository:

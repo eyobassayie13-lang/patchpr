@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from datetime import datetime
 import inspect
 import logging
@@ -30,12 +31,19 @@ from patchpr.models import (
     LeaseLostError,
     MigrationJob,
     PatchEdit,
+    ProviderAuthError,
+    ProviderCredentials,
     SandboxUnavailableError,
     SpecProvenanceMismatchError,
 )
 from patchpr.sandbox.executor import resolve_sandbox_mode
+from patchpr.security.vault import KeyVault
 from patchpr.storage.database import Database
-from patchpr.storage.repositories import JobRepository, sanitize_text
+from patchpr.storage.repositories import (
+    JobRepository,
+    sanitize_text,
+    scoped_redacted_secrets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +92,7 @@ class MigrationWorker:
         sandbox_mode: str = "docker",
         heartbeat_interval: Optional[float] = None,
         concurrency: Optional[int] = None,
+        vault: Optional[KeyVault] = None,
     ) -> None:
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
@@ -100,6 +109,7 @@ class MigrationWorker:
         self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self.heartbeat_interval = heartbeat_interval
         self.concurrency = resolve_worker_concurrency(concurrency)
+        self.vault = vault
 
     def _resolve_spec_replay(
         self, recorded_sha: Optional[str], label: str
@@ -123,6 +133,7 @@ class MigrationWorker:
         job: MigrationJob,
         lease_check: Optional[Callable[[], bool]] = None,
         claim_now: Optional[datetime] = None,
+        creds: Optional[ProviderCredentials] = None,
     ) -> GitHubMigrationResult:
         old_content, expected_old_sha = self._resolve_spec_replay(
             job.old_spec_sha256, "old"
@@ -171,6 +182,8 @@ class MigrationWorker:
             kwargs["sandbox_mode"] = self.sandbox_mode
         if job.test_cmd is not None and (accepts_var_kw or "test_cmd" in sig.parameters):
             kwargs["test_cmd"] = job.test_cmd
+        if creds is not None and (accepts_var_kw or "creds" in sig.parameters):
+            kwargs["creds"] = creds
         if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
             kwargs["lease_check"] = lease_check
         if accepts_var_kw or "on_specs_fetched" in sig.parameters:
@@ -537,113 +550,184 @@ class MigrationWorker:
             daemon=True,
         )
         hb_thread.start()
-        try:
-            events = self.manager.get_job_events(job.id)
-            if self._can_resume_pr_only(job, events):
-                return self._resume_pr_creation(
+        creds: Optional[ProviderCredentials] = None
+        with ExitStack() as secret_stack:
+            try:
+                if job.tenant_id:
+                    vault = self.vault or KeyVault()
+                    creds = self.manager.repository.load_tenant_credentials(
+                        job.tenant_id, vault
+                    )
+                    secret_stack.enter_context(scoped_redacted_secrets(creds.secrets()))
+                events = self.manager.get_job_events(job.id)
+                if self._can_resume_pr_only(job, events):
+                    return self._resume_pr_creation(
+                        job,
+                        events,
+                        lease_check=_lease_check,
+                        claim_now=claim_now,
+                    )
+                result = self._invoke_runner(
                     job,
-                    events,
+                    lease_check=_lease_check,
+                    claim_now=claim_now,
+                    creds=creds,
+                )
+                return self._handle_result(
+                    job,
+                    result,
                     lease_check=_lease_check,
                     claim_now=claim_now,
                 )
-            result = self._invoke_runner(
-                job,
-                lease_check=_lease_check,
-                claim_now=claim_now,
-            )
-            return self._handle_result(
-                job,
-                result,
-                lease_check=_lease_check,
-                claim_now=claim_now,
-            )
-        except LeaseLostError as exc:
-            safe_error = sanitize_text(str(exc)) or type(exc).__name__
-            logger.warning("Worker %s aborted job %s: %s", self.worker_id, job.id, safe_error)
-            if not self.manager.verify_lease_ownership(
-                job.id,
-                self.worker_id,
-                claim_token,
-                now=claim_now,
-            ):
-                return None
-            try:
-                return self.manager.mark_failed(
-                    job.id,
-                    stage="lease",
-                    error_message=safe_error,
-                    expected_claimed_by=self.worker_id,
-                    expected_claim_token=claim_token,
-                    now=claim_now,
+            except ProviderAuthError as exc:
+                job_secrets = creds.secrets() if creds is not None else None
+                safe_error = (
+                    sanitize_text(str(exc), extra_secrets=job_secrets)
+                    or "Provider authentication failed"
                 )
-            except Exception:
-                return None
-        except SpecProvenanceMismatchError as exc:
-            safe_error = sanitize_text(str(exc)) or type(exc).__name__
-            logger.warning("Worker %s provenance mismatch for job %s: %s", self.worker_id, job.id, safe_error)
-            if not self.manager.verify_lease_ownership(
-                job.id,
-                self.worker_id,
-                claim_token,
-                now=claim_now,
-            ):
-                return None
-            try:
-                return self.manager.mark_needs_review(
-                    job.id,
-                    reason=safe_error,
-                    stage="spec_provenance",
-                    expected_claimed_by=self.worker_id,
-                    expected_claim_token=claim_token,
-                    now=claim_now,
-                )
-            except Exception:
-                return None
-        except SandboxUnavailableError as exc:
-            safe_error = sanitize_text(str(exc)) or type(exc).__name__
-            logger.error("Worker %s sandbox unavailable for job %s: %s", self.worker_id, job.id, safe_error)
-            if not self.manager.verify_lease_ownership(
-                job.id,
-                self.worker_id,
-                claim_token,
-                now=claim_now,
-            ):
-                return None
-            try:
-                return self.manager.mark_failed(
-                    job.id,
-                    stage="sandbox",
-                    error_message=safe_error,
-                    expected_claimed_by=self.worker_id,
-                    expected_claim_token=claim_token,
-                    now=claim_now,
-                )
-            except Exception:
-                return None
-        except Exception as exc:
-            safe_error = sanitize_text(str(exc)) or type(exc).__name__
-            logger.error("Worker %s failed job %s: %s", self.worker_id, job.id, safe_error)
-            try:
-                return self.manager.mark_failed(
-                    job.id,
-                    stage="worker",
-                    error_message=safe_error,
-                    expected_claimed_by=self.worker_id,
-                    expected_claim_token=claim_token,
-                    now=claim_now,
-                )
-            except Exception as persist_exc:
-                safe_persist_err = sanitize_text(str(persist_exc)) or type(persist_exc).__name__
-                logger.error(
-                    "Worker %s failed to mark job %s as failed: %s",
+                logger.warning(
+                    "Worker %s provider auth failed for job %s (%s): %s",
                     self.worker_id,
                     job.id,
-                    safe_persist_err,
+                    exc.provider or "unknown",
+                    safe_error,
                 )
-                return None
-        finally:
-            hb_stop.set()
-            hb_thread.join(timeout=5.0)
+                if job.tenant_id and exc.provider in ("groq", "gemini"):
+                    try:
+                        self.manager.repository.mark_tenant_key_status(
+                            job.tenant_id, exc.provider, "invalid"
+                        )
+                    except Exception:
+                        pass
+                if not self.manager.verify_lease_ownership(
+                    job.id,
+                    self.worker_id,
+                    claim_token,
+                    now=claim_now,
+                ):
+                    return None
+                try:
+                    return self.manager.mark_failed(
+                        job.id,
+                        stage="provider_auth",
+                        error_message=safe_error,
+                        expected_claimed_by=self.worker_id,
+                        expected_claim_token=claim_token,
+                        now=claim_now,
+                    )
+                except Exception:
+                    return None
+            except LeaseLostError as exc:
+                safe_error = (
+                    sanitize_text(
+                        str(exc),
+                        extra_secrets=creds.secrets() if creds is not None else None,
+                    )
+                    or type(exc).__name__
+                )
+                logger.warning("Worker %s aborted job %s: %s", self.worker_id, job.id, safe_error)
+                if not self.manager.verify_lease_ownership(
+                    job.id,
+                    self.worker_id,
+                    claim_token,
+                    now=claim_now,
+                ):
+                    return None
+                try:
+                    return self.manager.mark_failed(
+                        job.id,
+                        stage="lease",
+                        error_message=safe_error,
+                        expected_claimed_by=self.worker_id,
+                        expected_claim_token=claim_token,
+                        now=claim_now,
+                    )
+                except Exception:
+                    return None
+            except SpecProvenanceMismatchError as exc:
+                safe_error = (
+                    sanitize_text(
+                        str(exc),
+                        extra_secrets=creds.secrets() if creds is not None else None,
+                    )
+                    or type(exc).__name__
+                )
+                logger.warning("Worker %s provenance mismatch for job %s: %s", self.worker_id, job.id, safe_error)
+                if not self.manager.verify_lease_ownership(
+                    job.id,
+                    self.worker_id,
+                    claim_token,
+                    now=claim_now,
+                ):
+                    return None
+                try:
+                    return self.manager.mark_needs_review(
+                        job.id,
+                        reason=safe_error,
+                        stage="spec_provenance",
+                        expected_claimed_by=self.worker_id,
+                        expected_claim_token=claim_token,
+                        now=claim_now,
+                    )
+                except Exception:
+                    return None
+            except SandboxUnavailableError as exc:
+                safe_error = (
+                    sanitize_text(
+                        str(exc),
+                        extra_secrets=creds.secrets() if creds is not None else None,
+                    )
+                    or type(exc).__name__
+                )
+                logger.error("Worker %s sandbox unavailable for job %s: %s", self.worker_id, job.id, safe_error)
+                if not self.manager.verify_lease_ownership(
+                    job.id,
+                    self.worker_id,
+                    claim_token,
+                    now=claim_now,
+                ):
+                    return None
+                try:
+                    return self.manager.mark_failed(
+                        job.id,
+                        stage="sandbox",
+                        error_message=safe_error,
+                        expected_claimed_by=self.worker_id,
+                        expected_claim_token=claim_token,
+                        now=claim_now,
+                    )
+                except Exception:
+                    return None
+            except Exception as exc:
+                safe_error = (
+                    sanitize_text(
+                        str(exc),
+                        extra_secrets=creds.secrets() if creds is not None else None,
+                    )
+                    or type(exc).__name__
+                )
+                logger.error("Worker %s failed job %s: %s", self.worker_id, job.id, safe_error)
+                try:
+                    return self.manager.mark_failed(
+                        job.id,
+                        stage="worker",
+                        error_message=safe_error,
+                        expected_claimed_by=self.worker_id,
+                        expected_claim_token=claim_token,
+                        now=claim_now,
+                    )
+                except Exception as persist_exc:
+                    safe_persist_err = sanitize_text(str(persist_exc)) or type(persist_exc).__name__
+                    logger.error(
+                        "Worker %s failed to mark job %s as failed: %s",
+                        self.worker_id,
+                        job.id,
+                        safe_persist_err,
+                    )
+                    return None
+            finally:
+                hb_stop.set()
+                hb_thread.join(timeout=5.0)
 
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously polls the DB queue until stop_event is set."""

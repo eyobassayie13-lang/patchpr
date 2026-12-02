@@ -22,6 +22,8 @@ from patchpr.models import (
     MigrationOutcome,
     MigrationResult,
     PatchEdit,
+    ProviderAuthError,
+    ProviderCredentials,
     WorkspaceQuotaExceededError,
     has_shell_metacharacters,
     validate_verification_command,
@@ -549,6 +551,7 @@ def verify_in_sandbox(
     apply_to_repo: bool = False,
     sandbox_mode: Optional[str] = None,
     dependency_prep: Optional[DependencyPrepResult] = None,
+    creds: Optional[ProviderCredentials] = None,
 ) -> MigrationResult:
     """Verifies edits inside an isolated sandbox with automatic 1-shot retry on failure."""
     resolved_repo = Path(repo_path).resolve()
@@ -921,12 +924,15 @@ def verify_in_sandbox(
                                     context_parts.append(content)
                                 retry_context = "\n".join(context_parts)
 
-                            retried_edits = generate_patches(
-                                changes=changes,
-                                targets=failing_targets,
-                                client=client,
-                                error_context=retry_context,
-                            )
+                            retry_kwargs: dict[str, Any] = {
+                                "changes": changes,
+                                "targets": failing_targets,
+                                "client": client,
+                                "error_context": retry_context,
+                            }
+                            if creds is not None:
+                                retry_kwargs["creds"] = creds
+                            retried_edits = generate_patches(**retry_kwargs)
                             if retried_edits:
                                 if hasattr(retried_edits, "edits"):
                                     new_edits = retried_edits.edits
@@ -936,6 +942,8 @@ def verify_in_sandbox(
                                     new_edits = list(retried_edits)
                                 current_edits = kept_edits + list(new_edits)
                                 continue
+                        except ProviderAuthError:
+                            raise
                         except Exception as err:
                             last_output += f"\n[Patcher Retry Error: {err}]"
                             break

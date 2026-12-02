@@ -1,8 +1,10 @@
 """Data models for OpenAPI breaking change detection and AST locator."""
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 import ipaddress
+import os
 from pathlib import Path
 import re
 import shlex
@@ -345,6 +347,84 @@ class SandboxUnavailableError(RuntimeError):
     """Raised when a required isolated sandbox backend (e.g. Docker daemon) is unavailable."""
 
 
+class ProviderAuthError(RuntimeError):
+    """Raised when an AI provider rejects credentials (HTTP 401/403) or tenant keys are missing."""
+
+    def __init__(self, provider: str, message: str) -> None:
+        self.provider = provider
+        self.message = message
+        super().__init__(message)
+
+
+ALLOWED_TENANT_MODELS: dict[str, tuple[str, ...]] = {
+    "groq": (
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    ),
+    "gemini": (
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ProviderCredentials:
+    """Immutable, non-leaking per-job AI provider credentials."""
+
+    groq_key: Optional[str] = field(default=None, repr=False)
+    gemini_key: Optional[str] = field(default=None, repr=False)
+    provider: str = "groq"
+    model: Optional[str] = None
+    allow_fallback: bool = False
+    groq_endpoint: Optional[str] = field(default=None, repr=False)
+    thinking: Optional[str] = field(default=None, repr=False)
+    allow_env_overrides: bool = field(default=False, repr=False)
+
+    def __repr__(self) -> str:
+        groq_state = "set" if self.groq_key else "unset"
+        gemini_state = "set" if self.gemini_key else "unset"
+        return (
+            f"ProviderCredentials(provider={self.provider!r}, model={self.model!r}, "
+            f"groq='{groq_state}', gemini='{gemini_state}', allow_fallback={self.allow_fallback!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def secrets(self) -> list[str]:
+        """Returns non-empty API keys for secret redaction registration."""
+        return [key for key in (self.groq_key, self.gemini_key) if key]
+
+    @classmethod
+    def from_env(cls) -> "ProviderCredentials":
+        """Loads credentials and overrides from os.environ for standalone CLI execution."""
+        groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY") or None
+        gemini_key = os.environ.get("GEMINI_API_KEY") or None
+        raw_provider = os.environ.get("PATCHPR_PROVIDER")
+        if raw_provider and raw_provider.strip():
+            provider = raw_provider.lower().strip()
+        else:
+            provider = "groq" if bool(os.environ.get("GROQ_API_KEY")) else "gemini"
+        model = os.environ.get("PATCHPR_MODEL") or None
+        endpoint = os.environ.get("PATCHPR_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or None
+        if endpoint and not endpoint.endswith("/chat/completions"):
+            endpoint = endpoint.rstrip("/") + "/chat/completions"
+        thinking = os.environ.get("PATCHPR_THINKING")
+        return cls(
+            groq_key=groq_key,
+            gemini_key=gemini_key,
+            provider=provider,
+            model=model,
+            allow_fallback=True,
+            groq_endpoint=endpoint,
+            thinking=thinking,
+            allow_env_overrides=True,
+        )
+
+
 class JobStatus(str, Enum):
     """Persistent migration job lifecycle states (ADR-004)."""
 
@@ -362,6 +442,8 @@ class MigrationJob(BaseModel):
 
     id: str
     delivery_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    installation_id: Optional[str] = None
     repo_slug: str
     base_branch: Optional[str] = None
     test_cmd: Optional[str] = None

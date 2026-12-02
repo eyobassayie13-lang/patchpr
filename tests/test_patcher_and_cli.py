@@ -17,8 +17,9 @@ from patchpr.models import (
     MigrationOutcome,
     PatchBatch,
     PatchEdit,
+    ProviderCredentials,
 )
-from patchpr.patcher import apply_edits_safely, generate_patches, reset_sticky_model
+from patchpr.patcher import PatcherSession, apply_edits_safely, generate_patches, reset_sticky_model
 from patchpr.verifier import detect_test_command, verify_in_sandbox
 
 
@@ -163,6 +164,7 @@ def test_invoke_gemini_fallback_on_transient_errors(monkeypatch):
     assert FALLBACK_MODELS == ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
+    monkeypatch.setenv("PATCHPR_PROVIDER", "gemini")
     sleep_calls = []
     monkeypatch.setattr("time.sleep", lambda s: sleep_calls.append(s))
 
@@ -181,7 +183,7 @@ def test_invoke_gemini_fallback_on_transient_errors(monkeypatch):
 
     mock_client.models.generate_content.side_effect = mock_generate_content
 
-    batch = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt")
+    batch = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt", creds=ProviderCredentials.from_env())
     assert batch.edits == []
     assert called_models == [
         "gemini-3.8-flash",
@@ -205,7 +207,7 @@ def test_invoke_gemini_fallback_on_transient_errors(monkeypatch):
         return res
 
     mock_client.models.generate_content.side_effect = mock_generate_override
-    batch2 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt")
+    batch2 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt", creds=ProviderCredentials.from_env())
     assert batch2.edits == []
     assert called_models == ["custom-model", "custom-model", "gemini-3.8-flash"]
     assert sleep_calls == [2.0, 1.5]
@@ -435,7 +437,8 @@ def test_groq_fallback_on_transient_errors_and_ipv4(monkeypatch, capsys):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post)
 
-    batch = _invoke_groq("test prompt")
+    session = PatcherSession(ProviderCredentials.from_env())
+    batch = _invoke_groq("test prompt", creds=session.creds, session=session)
     assert len(batch.edits) == 1
     assert batch.edits[0].rationale == "Fallback patch"
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
@@ -453,7 +456,7 @@ def test_groq_fallback_on_transient_errors_and_ipv4(monkeypatch, capsys):
 
     # Test sticky model caching: subsequent invocation uses sticky model (gpt-oss-20b) directly
     models_called.clear()
-    batch2 = _invoke_groq("second prompt")
+    batch2 = _invoke_groq("second prompt", creds=session.creds, session=session)
     assert len(batch2.edits) == 1
     assert models_called == ["openai/gpt-oss-20b"]
 
@@ -467,7 +470,7 @@ def test_groq_fallback_on_transient_errors_and_ipv4(monkeypatch, capsys):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_override)
     with pytest.raises(httpx.HTTPStatusError):
-        _invoke_groq("third prompt")
+        _invoke_groq("third prompt", creds=ProviderCredentials.from_env())
     # Only custom-groq-model was called, no fallback
     assert models_called == ["custom-groq-model"]
 
@@ -550,7 +553,7 @@ def test_groq_chain_fallback_to_gemini_on_transient_errors(monkeypatch):
 
     gemini_calls = []
 
-    def mock_invoke_gemini(client, model, prompt, allow_groq_fallback=True):
+    def mock_invoke_gemini(client, model, prompt, allow_groq_fallback=True, **kwargs):
         gemini_calls.append((model, prompt, allow_groq_fallback))
         return PatchBatch(
             edits=[
@@ -565,7 +568,7 @@ def test_groq_chain_fallback_to_gemini_on_transient_errors(monkeypatch):
 
     monkeypatch.setattr("patchpr.patcher._invoke_gemini", mock_invoke_gemini)
 
-    batch = _invoke_groq("test migration prompt")
+    batch = _invoke_groq("test migration prompt", creds=ProviderCredentials.from_env())
     assert len(batch.edits) == 1
     assert batch.edits[0].rationale == "From Gemini fallback"
     # Both primary Groq models were tried
@@ -581,6 +584,8 @@ def test_invoke_gemini_fallback_to_groq_on_all_models_transient_failure(monkeypa
     from patchpr.patcher import _invoke_gemini, DEFAULT_MODEL
 
     monkeypatch.setenv("GROQ_API_KEY", "gsk_fallback_key")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_primary_key")
+    monkeypatch.setenv("PATCHPR_PROVIDER", "gemini")
     monkeypatch.setattr("time.sleep", lambda s: None)
 
     mock_client = MagicMock()
@@ -604,7 +609,7 @@ def test_invoke_gemini_fallback_to_groq_on_all_models_transient_failure(monkeypa
 
     monkeypatch.setattr("patchpr.patcher._invoke_groq", mock_invoke_groq)
 
-    batch = _invoke_gemini(mock_client, DEFAULT_MODEL, "test prompt")
+    batch = _invoke_gemini(mock_client, DEFAULT_MODEL, "test prompt", creds=ProviderCredentials.from_env())
     assert len(batch.edits) == 1
     assert batch.edits[0].rationale == "From Groq fallback"
     assert len(groq_called) == 1
@@ -1236,13 +1241,14 @@ def test_sticky_fallback_model_caching(monkeypatch):
     mock_client.models.generate_content.side_effect = mock_generate_content
 
     # Call 1: triggers retry on 3.8-flash, then fallback to 3.6-flash
-    batch1 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt 1")
+    session = PatcherSession(ProviderCredentials(gemini_key="test-key", provider="gemini"))
+    batch1 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt 1", creds=session.creds, session=session)
     assert batch1.edits == []
     assert called_models == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.6-flash"]
 
     # Call 2: should directly start with sticky model (3.6-flash) on attempt 0!
     called_models.clear()
-    batch2 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt 2")
+    batch2 = _invoke_gemini(mock_client, DEFAULT_MODEL, "prompt 2", creds=session.creds, session=session)
     assert batch2.edits == []
     assert called_models == ["gemini-3.6-flash"]
 
@@ -1864,7 +1870,8 @@ def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_pacing)
 
-    batch = _invoke_groq("test pacing prompt")
+    creds = ProviderCredentials.from_env()
+    batch = _invoke_groq("test pacing prompt", creds=creds)
     assert batch.edits == []
     # Both calls were made to 120b (retried once instead of falling back to 20b!)
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
@@ -1897,7 +1904,7 @@ def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
         return MockSuccessResponse()
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_ms_pacing)
-    batch_ms = _invoke_groq("test ms prompt")
+    batch_ms = _invoke_groq("test ms prompt", creds=creds)
     assert batch_ms.edits == []
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
     assert len(sleep_calls) == 1
@@ -1928,7 +1935,7 @@ def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
         return MockSuccessResponse()
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_18s_pacing)
-    batch_18s = _invoke_groq("test 18.5s prompt")
+    batch_18s = _invoke_groq("test 18.5s prompt", creds=creds)
     assert batch_18s.edits == []
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
     assert len(sleep_calls) == 1
@@ -1957,7 +1964,7 @@ def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_long_wait)
 
-    batch_long = _invoke_groq("test long wait prompt")
+    batch_long = _invoke_groq("test long wait prompt", creds=creds)
     assert batch_long.edits == []
     # Fell back to 20b because 22.5s > 20s
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
@@ -2011,7 +2018,8 @@ def test_groq_400_json_validate_failed_recovery(monkeypatch):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_retry_same_model)
 
-    batch1 = _invoke_groq("test prompt json retry")
+    creds = ProviderCredentials.from_env()
+    batch1 = _invoke_groq("test prompt json retry", creds=creds)
     assert batch1.edits == []
     assert models_called == ["openai/gpt-oss-120b", "openai/gpt-oss-120b"]
     assert sleep_calls == [1.0]
@@ -2029,7 +2037,7 @@ def test_groq_400_json_validate_failed_recovery(monkeypatch):
 
     monkeypatch.setattr(httpx.Client, "post", mock_post_fallback_to_20b)
 
-    batch2 = _invoke_groq("test prompt json fallback")
+    batch2 = _invoke_groq("test prompt json fallback", creds=creds)
     assert batch2.edits == []
     # 2 calls on 120b, then 1 call on 20b
     assert models_called == [

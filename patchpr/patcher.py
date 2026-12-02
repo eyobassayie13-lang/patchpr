@@ -12,7 +12,14 @@ from typing import Any, Optional
 import httpx
 
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
-from patchpr.models import BreakingChange, CodeTarget, PatchBatch, PatchEdit
+from patchpr.models import (
+    BreakingChange,
+    CodeTarget,
+    PatchBatch,
+    PatchEdit,
+    ProviderAuthError,
+    ProviderCredentials,
+)
 
 
 def _import_gemini():
@@ -33,15 +40,47 @@ DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 FALLBACK_GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 DEFAULT_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
-_sticky_model: Optional[str] = None
-_sticky_groq_model: Optional[str] = None
+
+class PatcherSession:
+    """Per-job thread-safe patching session holding credentials and sticky fallback model."""
+
+    def __init__(self, creds: ProviderCredentials) -> None:
+        self.creds = creds
+        self.sticky_model: Optional[str] = None
+        self.sticky_groq_model: Optional[str] = None
+
+    def generate_patches(
+        self,
+        changes: list[BreakingChange],
+        targets: list[CodeTarget],
+        client: Any = None,
+        error_context: Optional[str] = None,
+    ) -> list[PatchEdit]:
+        """Generates patches scoped strictly to this session's credentials and sticky state."""
+        return generate_patches(
+            changes=changes,
+            targets=targets,
+            client=client,
+            error_context=error_context,
+            creds=self.creds,
+            session=self,
+        )
 
 
 def reset_sticky_model() -> None:
-    """Resets cached sticky fallback model between test runs or sessions."""
-    global _sticky_model, _sticky_groq_model
-    _sticky_model = None
-    _sticky_groq_model = None
+    """Legacy no-op; sticky model state is now scoped per PatcherSession."""
+    return None
+
+
+def _redact_secrets(text: str, secrets: Optional[list[str]]) -> str:
+    """Replaces known provider secrets in error/log strings with [REDACTED]."""
+    if not text:
+        return ""
+    redacted = text
+    for secret in secrets or ():
+        if secret and len(secret) >= 3:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
 
 
 def _build_prompt_for_file(
@@ -152,11 +191,26 @@ def _invoke_gemini(
     model: str,
     prompt: str,
     allow_groq_fallback: bool = True,
+    *,
+    creds: Optional[ProviderCredentials] = None,
+    session: Optional[PatcherSession] = None,
 ) -> PatchBatch:
     """Calls Gemini or the injected client/callable and extracts PatchBatch with backoff retry."""
-    global _sticky_model
-    override = os.environ.get("PATCHPR_MODEL")
-    initial_model = override or _sticky_model or model or DEFAULT_MODEL
+    active_creds = creds or (session.creds if session is not None else None)
+    if active_creds is None:
+        active_creds = ProviderCredentials()
+    secrets = active_creds.secrets()
+
+    creds_gemini_model = (
+        active_creds.model
+        if (
+            active_creds.model
+            and (active_creds.provider == "gemini" or active_creds.model.startswith("gemini-"))
+        )
+        else None
+    )
+    sticky = session.sticky_model if session is not None else None
+    initial_model = creds_gemini_model or sticky or model or DEFAULT_MODEL
     if initial_model == "gemini-3.5-flash-lite":
         models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
     else:
@@ -174,15 +228,15 @@ def _invoke_gemini(
                         "response_mime_type": "application/json",
                         "response_schema": PatchBatch,
                     }
-                    thinking_env = os.environ.get("PATCHPR_THINKING")
-                    if thinking_env is not None and thinking_env.lower() in ("0", "false", "no", "off"):
+                    thinking_cfg = active_creds.thinking
+                    if thinking_cfg is not None and thinking_cfg.lower() in ("0", "false", "no", "off"):
                         pass  # Explicitly disabled
-                    elif thinking_env is not None and thinking_env.isdigit():
-                        if int(thinking_env) > 0:
-                            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=int(thinking_env))
-                    elif thinking_env is not None and thinking_env.upper() in ("HIGH", "LOW", "MEDIUM"):
-                        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_env.upper())
-                    elif thinking_env is not None and thinking_env:
+                    elif thinking_cfg is not None and thinking_cfg.isdigit():
+                        if int(thinking_cfg) > 0:
+                            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=int(thinking_cfg))
+                    elif thinking_cfg is not None and thinking_cfg.upper() in ("HIGH", "LOW", "MEDIUM"):
+                        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_cfg.upper())
+                    elif thinking_cfg is not None and thinking_cfg:
                         kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
                     else:
                         # Default thinking_level to LOW for fast 2-4s structured JSON patching
@@ -205,11 +259,33 @@ def _invoke_gemini(
                         response = client()
                 else:
                     raise ValueError(f"Unsupported client object: {type(client)}")
-                _sticky_model = current_model
+                if session is not None:
+                    session.sticky_model = current_model
                 model_succeeded = True
                 break
             except Exception as e:
+                if isinstance(e, ProviderAuthError):
+                    raise
                 err_str = str(e)
+                status_code = (
+                    getattr(e, "code", None)
+                    or getattr(e, "status_code", None)
+                    or getattr(getattr(e, "response", None), "status_code", None)
+                )
+                is_auth_error = status_code in (401, 403) or bool(
+                    re.search(
+                        r"\b(?:401|403)\b|UNAUTHENTICATED|PERMISSION_DENIED|API_KEY_INVALID|API key not valid",
+                        err_str,
+                        re.IGNORECASE,
+                    )
+                )
+                if is_auth_error:
+                    safe_auth_msg = _redact_secrets(err_str, secrets)
+                    raise ProviderAuthError(
+                        provider="gemini",
+                        message=f"Gemini API authentication failed: {safe_auth_msg}",
+                    ) from e
+
                 is_transient = any(
                     code in err_str
                     for code in ("503", "504", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "TIMEOUT")
@@ -219,8 +295,9 @@ def _invoke_gemini(
 
                 # Retry current working model once after 2s on 503/504 transient error
                 if model_attempt == 0 and any(code in err_str for code in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "TIMEOUT")):
+                    safe_preview = _redact_secrets(err_str[:60], secrets)
                     print(
-                        f"   ⚠️  {current_model} transient error ({err_str[:60]}...), retrying once after 2s...",
+                        f"   ⚠️  {current_model} transient error ({safe_preview}...), retrying once after 2s...",
                         flush=True,
                     )
                     time.sleep(2.0)
@@ -234,12 +311,22 @@ def _invoke_gemini(
                     )
                     time.sleep(1.5)
                     break
-                elif allow_groq_fallback and (os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+                elif (
+                    allow_groq_fallback
+                    and active_creds.allow_fallback is True
+                    and bool(active_creds.gemini_key)
+                    and bool(active_creds.groq_key)
+                ):
                     print(
                         f"   ⚠️  All Gemini models exhausted on transient errors, falling back to Groq ({DEFAULT_GROQ_MODEL})...",
                         flush=True,
                     )
-                    return _invoke_groq(prompt, allow_gemini_fallback=False)
+                    return _invoke_groq(
+                        prompt,
+                        allow_gemini_fallback=False,
+                        creds=active_creds,
+                        session=session,
+                    )
                 raise
 
         if model_succeeded:
@@ -329,15 +416,29 @@ def _invoke_groq(
     prompt: str,
     model: Optional[str] = None,
     allow_gemini_fallback: bool = True,
+    *,
+    creds: Optional[ProviderCredentials] = None,
+    session: Optional[PatcherSession] = None,
 ) -> PatchBatch:
     """Calls Groq/OpenAI-compatible chat completion endpoint with JSON mode via httpx."""
-    global _sticky_groq_model
-    _load_env_if_present()
-    api_key = os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("GROQ_API_KEY (or OPENAI_API_KEY) environment variable is not set.")
+    active_creds = creds or (session.creds if session is not None else None)
+    if active_creds is None:
+        raise ValueError("ProviderCredentials must be provided to _invoke_groq.")
+    secrets = active_creds.secrets()
 
-    endpoint = os.environ.get("PATCHPR_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or DEFAULT_GROQ_ENDPOINT
+    api_key = active_creds.groq_key
+    if not api_key:
+        if active_creds.allow_env_overrides:
+            raise ValueError("GROQ_API_KEY (or OPENAI_API_KEY) environment variable is not set.")
+        raise ProviderAuthError(
+            provider="groq",
+            message="No Groq API key configured in ProviderCredentials.",
+        )
+
+    if active_creds.allow_env_overrides and active_creds.groq_endpoint:
+        endpoint = active_creds.groq_endpoint
+    else:
+        endpoint = DEFAULT_GROQ_ENDPOINT
     if not endpoint.endswith("/chat/completions"):
         endpoint = endpoint.rstrip("/") + "/chat/completions"
 
@@ -346,20 +447,21 @@ def _invoke_groq(
         "Content-Type": "application/json",
     }
 
-    env_model = os.environ.get("PATCHPR_MODEL")
-    if env_model and env_model.startswith("gemini-"):
-        env_model = None
+    configured_model = active_creds.model
+    if configured_model and configured_model.startswith("gemini-"):
+        configured_model = None
 
-    is_primary_groq_chain = (env_model is None)
+    is_primary_groq_chain = (configured_model is None)
+    sticky_groq = session.sticky_groq_model if session is not None else None
 
-    if env_model:
-        models_to_try = [env_model]
+    if configured_model:
+        models_to_try = [configured_model]
     elif model and not model.startswith("gemini-") and model not in FALLBACK_GROQ_MODELS:
         models_to_try = [model]
         is_primary_groq_chain = False
     else:
         models_to_try = list(FALLBACK_GROQ_MODELS)
-        preferred = model if (model and not model.startswith("gemini-")) else _sticky_groq_model
+        preferred = model if (model and not model.startswith("gemini-")) else sticky_groq
         if preferred and preferred in models_to_try:
             models_to_try.remove(preferred)
             models_to_try.insert(0, preferred)
@@ -393,25 +495,40 @@ def _invoke_groq(
                     resp = http_client.post(endpoint, headers=headers, json=body)
                     if getattr(resp, "status_code", 200) != 200:
                         resp_text = getattr(resp, "text", "")
-                        print(f"   ❌ Groq API error ({resp.status_code}): {resp_text}", flush=True)
+                        safe_resp_text = _redact_secrets(resp_text, secrets)
+                        print(f"   ❌ Groq API error ({resp.status_code}): {safe_resp_text}", flush=True)
+                        if resp.status_code in (401, 403):
+                            raise ProviderAuthError(
+                                provider="groq",
+                                message=f"Groq API authentication failed ({resp.status_code}): {safe_resp_text}",
+                            )
                         resp.raise_for_status()
                         raise httpx.HTTPStatusError(
-                            f"Unexpected status code {resp.status_code}: {resp_text}",
+                            f"Unexpected status code {resp.status_code}: {safe_resp_text}",
                             request=getattr(resp, "request", None),
                             response=resp,
                         )
                     data = resp.json()
                     raw_text = data["choices"][0]["message"]["content"]
                     print(f"   ✨ Received response from Groq ({groq_model}).", flush=True)
-                    _sticky_groq_model = groq_model
+                    if session is not None:
+                        session.sticky_groq_model = groq_model
                     model_done = True
                     break
             except Exception as e:
+                if isinstance(e, ProviderAuthError):
+                    raise
                 resp_obj = getattr(e, "response", None)
                 status_code = getattr(resp_obj, "status_code", None)
                 resp_text = getattr(resp_obj, "text", "") if resp_obj is not None else ""
                 err_str = str(e)
-                combined_msg = f"{resp_text} {err_str}"
+                combined_msg = _redact_secrets(f"{resp_text} {err_str}".strip(), secrets)
+
+                if status_code in (401, 403):
+                    raise ProviderAuthError(
+                        provider="groq",
+                        message=f"Groq API authentication failed ({status_code}): {combined_msg}",
+                    ) from e
 
                 is_429 = (status_code == 429 or "429" in combined_msg)
                 wait_sec = _parse_groq_retry_after(combined_msg) if is_429 else None
@@ -441,23 +558,29 @@ def _invoke_groq(
                 is_transient = (
                     status_code in (503, 504, 429, 404)
                     or is_json_validate_failed
-                    or any(code in err_str for code in ("503", "504", "429", "404", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "NOT_FOUND"))
+                    or any(code in combined_msg for code in ("503", "504", "429", "404", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "NOT_FOUND"))
                 )
                 if is_transient and idx < len(models_to_try) - 1:
                     next_model = models_to_try[idx + 1]
                     print(
-                        f"   ⚠️  Groq {groq_model} transient error ({status_code or err_str[:40]}), falling back to {next_model}...",
+                        f"   ⚠️  Groq {groq_model} transient error ({status_code or combined_msg[:40]}), falling back to {next_model}...",
                         flush=True,
                     )
                     time.sleep(1.0)
                     break
-                elif is_transient and allow_gemini_fallback and is_primary_groq_chain and os.environ.get("GEMINI_API_KEY"):
+                elif (
+                    is_transient
+                    and allow_gemini_fallback
+                    and is_primary_groq_chain
+                    and active_creds.allow_fallback is True
+                    and bool(active_creds.groq_key)
+                    and bool(active_creds.gemini_key)
+                ):
                     gemini_fallback_model = "gemini-3.5-flash-lite"
                     print(
                         f"   ⚠️  All Groq models exhausted on transient errors, falling back to Gemini ({gemini_fallback_model})...",
                         flush=True,
                     )
-                    gemini_key = os.environ["GEMINI_API_KEY"]
                     genai, types = _import_gemini()
                     http_retry_opts = (
                         types.HttpRetryOptions(attempts=1)
@@ -465,7 +588,7 @@ def _invoke_groq(
                         else None
                     )
                     gemini_client = genai.Client(
-                        api_key=gemini_key,
+                        api_key=active_creds.gemini_key,
                         http_options=types.HttpOptions(
                             timeout=35000,
                             retry_options=http_retry_opts,
@@ -480,6 +603,8 @@ def _invoke_groq(
                         gemini_fallback_model,
                         prompt,
                         allow_groq_fallback=False,
+                        creds=active_creds,
+                        session=session,
                     )
                 raise
         if model_done:
@@ -616,28 +741,36 @@ def generate_patches(
     targets: list[CodeTarget],
     client: Any = None,
     error_context: Optional[str] = None,
+    creds: Optional[ProviderCredentials] = None,
+    session: Optional[PatcherSession] = None,
 ) -> list[PatchEdit]:
     """Generates structured search/replace patches for affected code targets."""
     if not targets:
         return []
 
-    _load_env_if_present()
-    groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-
-    raw_provider = os.environ.get("PATCHPR_PROVIDER")
-    if raw_provider:
-        provider = raw_provider.lower().strip()
+    if session is not None:
+        active_session = session
+        effective_creds = session.creds
     else:
-        provider = "groq" if bool(os.environ.get("GROQ_API_KEY")) else "gemini"
+        if creds is None:
+            _load_env_if_present()
+            effective_creds = ProviderCredentials.from_env()
+        else:
+            effective_creds = creds
+        active_session = PatcherSession(effective_creds)
 
+    provider = (effective_creds.provider or "groq").lower().strip()
     use_groq = provider in ("groq", "openai_compatible")
-
-    model_name = os.environ.get("PATCHPR_MODEL", DEFAULT_MODEL)
+    model_name = effective_creds.model or DEFAULT_MODEL
 
     if client is None and not use_groq:
-        if not gemini_key:
-            raise ValueError("GEMINI_API_KEY environment variable is not set.")
+        if not effective_creds.gemini_key:
+            if effective_creds.allow_env_overrides:
+                raise ValueError("GEMINI_API_KEY environment variable is not set.")
+            raise ProviderAuthError(
+                provider="gemini",
+                message="No Gemini API key configured in ProviderCredentials.",
+            )
         genai, types = _import_gemini()
         http_retry_opts = (
             types.HttpRetryOptions(attempts=1)
@@ -645,7 +778,7 @@ def generate_patches(
             else None
         )
         client = genai.Client(
-            api_key=gemini_key,
+            api_key=effective_creds.gemini_key,
             http_options=types.HttpOptions(
                 timeout=35000,
                 retry_options=http_retry_opts,
@@ -701,13 +834,33 @@ def generate_patches(
             upstream_targets=same_lang_upstream if same_lang_upstream else None,
         )
 
-        active_model = (_sticky_groq_model if (use_groq and client is None) else _sticky_model) or model_name
+        active_model = (
+            (active_session.sticky_groq_model if (use_groq and client is None) else active_session.sticky_model)
+            or model_name
+        )
         if client is not None:
-            batch = _invoke_gemini(client, active_model, prompt)
+            batch = _invoke_gemini(
+                client,
+                active_model,
+                prompt,
+                creds=effective_creds,
+                session=active_session,
+            )
         elif use_groq:
-            batch = _invoke_groq(prompt, model=active_model)
+            batch = _invoke_groq(
+                prompt,
+                model=active_model,
+                creds=effective_creds,
+                session=active_session,
+            )
         else:
-            batch = _invoke_gemini(client, active_model, prompt)
+            batch = _invoke_gemini(
+                client,
+                active_model,
+                prompt,
+                creds=effective_creds,
+                session=active_session,
+            )
 
         file_edits: list[PatchEdit] = []
         for edit in _clean_edits(batch.edits):

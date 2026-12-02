@@ -5,7 +5,13 @@ from typing import Any, Optional
 
 from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
-from patchpr.models import CheckResult, DependencyPrepResult, MigrationOutcome, MigrationResult
+from patchpr.models import (
+    CheckResult,
+    DependencyPrepResult,
+    MigrationOutcome,
+    MigrationResult,
+    ProviderCredentials,
+)
 from patchpr.patcher import generate_patches
 from patchpr.verifier import verify_in_sandbox
 
@@ -26,6 +32,7 @@ def run_pipeline(
     client: Any = None,
     sandbox_mode: Optional[str] = None,
     dependency_prep: Optional[DependencyPrepResult] = None,
+    creds: Optional[ProviderCredentials] = None,
 ) -> MigrationResult:
     """Runs the full PatchPR pipeline: diff -> locate -> patch -> sandbox verify."""
     resolved_repo = Path(repo_path).resolve()
@@ -130,21 +137,27 @@ def run_pipeline(
     if dependency_prep is not None and (not dependency_prep.supported or not dependency_prep.complete):
         initial_edits = []
     else:
-        initial_edits = generate_patches(changes, targets, client=client)
+        if creds is not None:
+            initial_edits = generate_patches(changes, targets, client=client, creds=creds)
+        else:
+            initial_edits = generate_patches(changes, targets, client=client)
         print(f"   Generated {len(initial_edits)} candidate search/replace edit(s).", flush=True)
 
-    result = verify_in_sandbox(
-        repo_path=resolved_repo,
-        edits=initial_edits,
-        test_cmd=test_cmd,
-        client=client,
-        changes=changes,
-        targets=targets,
-        max_retries=1,
-        apply_to_repo=apply and not has_review_only_changes,
-        sandbox_mode=sandbox_mode,
-        dependency_prep=dependency_prep,
-    ).model_copy(
+    verify_kwargs: dict[str, Any] = {
+        "repo_path": resolved_repo,
+        "edits": initial_edits,
+        "test_cmd": test_cmd,
+        "client": client,
+        "changes": changes,
+        "targets": targets,
+        "max_retries": 1,
+        "apply_to_repo": apply and not has_review_only_changes,
+        "sandbox_mode": sandbox_mode,
+        "dependency_prep": dependency_prep,
+    }
+    if creds is not None:
+        verify_kwargs["creds"] = creds
+    result = verify_in_sandbox(**verify_kwargs).model_copy(
         update={
             "old_spec_sha256": old_spec_sha256,
             "new_spec_sha256": new_spec_sha256,

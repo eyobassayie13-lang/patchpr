@@ -163,6 +163,83 @@ def _apply_0005_job_test_cmd(tx: Transaction, backend: str) -> None:
             tx.execute("ALTER TABLE migration_jobs ADD COLUMN test_cmd TEXT")
 
 
+def _apply_0006_tenants_and_byok_keys(tx: Transaction, backend: str) -> None:
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    blob_type = "BYTEA" if backend == "postgres" else "BLOB"
+    statements = (
+        f"""
+        CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            slug TEXT UNIQUE,
+            github_installation_id TEXT UNIQUE,
+            api_key_hash TEXT UNIQUE,
+            daily_job_limit INTEGER DEFAULT 50,
+            max_tokens_per_job INTEGER DEFAULT 32000,
+            created_at {ts_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS tenant_repositories (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            full_name TEXT NOT NULL,
+            target_repo TEXT NOT NULL,
+            spec_path TEXT DEFAULT 'openapi.json',
+            base_branch TEXT DEFAULT 'main',
+            created_at {ts_type} NOT NULL,
+            UNIQUE (tenant_id, full_name)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS tenant_provider_keys (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL CHECK (provider IN ('groq','gemini')),
+            ciphertext {blob_type} NOT NULL,
+            nonce {blob_type} NOT NULL,
+            wrapped_dek {blob_type} NOT NULL,
+            kek_version TEXT NOT NULL,
+            last4 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','invalid','revoked')),
+            model TEXT,
+            created_at {ts_type} NOT NULL,
+            last_verified_at {ts_type},
+            UNIQUE (tenant_id, provider)
+        )
+        """,
+    )
+    for stmt in statements:
+        tx.execute(stmt)
+
+    tenant_job_columns = (
+        ("tenant_id", "TEXT"),
+        ("installation_id", "TEXT"),
+    )
+    if backend == "postgres":
+        for col_name, col_type in tenant_job_columns:
+            tx.execute(
+                f"ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+            )
+    else:
+        existing_cols = {
+            str(r["name"])
+            for r in tx.fetchall("PRAGMA table_info(migration_jobs)")
+        }
+        for col_name, col_type in tenant_job_columns:
+            if col_name not in existing_cols:
+                tx.execute(
+                    f"ALTER TABLE migration_jobs ADD COLUMN {col_name} {col_type}"
+                )
+
+    tx.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_jobs_tenant
+        ON migration_jobs (tenant_id, created_at)
+        """
+    )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -188,6 +265,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0005_job_test_cmd",
         description="Add optional test_cmd column to migration_jobs for end-to-end verification command propagation",
         apply=_apply_0005_job_test_cmd,
+    ),
+    SchemaMigration(
+        version="0006_tenants_and_byok_keys",
+        description="Add multi-tenant tenants, tenant_repositories, tenant_provider_keys, and job tenant scoping",
+        apply=_apply_0006_tenants_and_byok_keys,
     ),
 )
 

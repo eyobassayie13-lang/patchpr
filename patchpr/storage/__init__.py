@@ -6,6 +6,7 @@ from patchpr.storage.repositories import (
     resolve_repository,
     sanitize_details,
     sanitize_text,
+    scoped_redacted_secrets,
 )
 
 __all__ = [
@@ -15,4 +16,5 @@ __all__ = [
     "resolve_repository",
     "sanitize_details",
     "sanitize_text",
+    "scoped_redacted_secrets",
 ]

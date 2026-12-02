@@ -26,6 +26,8 @@ from patchpr.models import (
     LeaseLostError,
     MigrationOutcome,
     MigrationResult,
+    ProviderAuthError,
+    ProviderCredentials,
     SandboxUnavailableError,
     SpecProvenanceMismatchError,
     StaleBaseCommitError,
@@ -63,6 +65,7 @@ def run_github_pr_migration(
     old_spec_content: Optional[str] = None,
     new_spec_content: Optional[str] = None,
     run_id: Optional[str] = None,
+    creds: Optional[ProviderCredentials] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -118,6 +121,8 @@ def run_github_pr_migration(
             )
 
     secrets_to_redact = secrets_for_redaction(resolved_token)
+    if creds is not None:
+        secrets_to_redact.extend(creds.secrets())
     owns_client = client is None
     if client is not None and not getattr(client, "token", None) and resolved_token:
         client.token = resolved_token
@@ -146,6 +151,7 @@ def run_github_pr_migration(
             old_spec_content=old_spec_content,
             new_spec_content=new_spec_content,
             run_id=run_id,
+            creds=creds,
         )
     finally:
         if owns_client:
@@ -197,6 +203,7 @@ def _execute_github_pr_migration(
     old_spec_content: Optional[str] = None,
     new_spec_content: Optional[str] = None,
     run_id: Optional[str] = None,
+    creds: Optional[ProviderCredentials] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:
@@ -350,13 +357,15 @@ def _execute_github_pr_migration(
             }
             if dep_prep is not None:
                 pipeline_kwargs["dependency_prep"] = dep_prep
+            if creds is not None:
+                pipeline_kwargs["creds"] = creds
             migration_res = run_pipeline(**pipeline_kwargs).model_copy(
                 update={
                     "old_spec_sha256": old_spec_sha256,
                     "new_spec_sha256": new_spec_sha256,
                 }
             )
-        except SandboxUnavailableError:
+        except (SandboxUnavailableError, ProviderAuthError):
             raise
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_to_redact)

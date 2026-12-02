@@ -395,7 +395,7 @@ def test_sys_05_runaway_process_timeout_output_cap_and_workspace_quota(tmp_path:
         working_dir=tmp_path,
         timeout=10,
     )
-    assert flood_res.returncode in (0, 120, -1, -9, -15, 137, 143)
+    assert flood_res.returncode in (1, 120, -1, -9, -15, 137, 143)
     assert "truncated" in flood_res.output.lower()
     assert len(flood_res.output.encode("utf-8")) <= 3000
 

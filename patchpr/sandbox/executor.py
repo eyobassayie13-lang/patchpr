@@ -471,10 +471,10 @@ def _stream_popen_process(
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
-    if capture.limit_exceeded and not limit_exceeded:
+    if capture.limit_exceeded:
         limit_exceeded = True
-        if returncode == 0:
-            returncode = -1
+    if limit_exceeded and (returncode is None or returncode == 0):
+        returncode = 1
 
     rendered = capture.render()
     if limit_exceeded:
@@ -655,7 +655,9 @@ class DockerSandboxExecutor(SandboxExecutor):
             if root_pydeps not in pydeps_paths:
                 pydeps_paths.append(root_pydeps)
 
-        workspace_tmpfs = f"{CONTAINER_WORKSPACE}:rw,exec,nosuid,nodev,size={self.max_workspace_mb}m"
+        workspace_tmpfs = (
+            f"{CONTAINER_WORKSPACE}:rw,exec,nosuid,nodev,size={self.max_workspace_mb}m,mode=1777"
+        )
         if sys.platform.startswith("linux"):
             workspace_tmpfs = f"{workspace_tmpfs},nr_inodes={DEFAULT_DOCKER_NR_INODES}"
 

@@ -149,7 +149,10 @@ def test_docker_executor_enforces_all_adr002_flags(tmp_path: Path, monkeypatch: 
 
     assert argv[argv.index("--name") + 1].startswith("patchpr-sbx-")
     assert argv[argv.index("--tmpfs") + 1] == "/tmp:rw,noexec,nosuid,size=64m"
-    assert any(tok.startswith("/workspace:rw,exec,nosuid,nodev,size=128m") for tok in argv)
+    assert any(
+        tok.startswith("/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777")
+        for tok in argv
+    )
     assert argv[argv.index("--user") + 1] == "10001:10001"
     assert argv[argv.index("-v") + 1] == f"{workspace.resolve()}:/workspace_src:ro"
     assert argv[argv.index("-w") + 1] == "/workspace"
@@ -338,6 +341,14 @@ def test_output_truncation_prevents_memory_exhaustion(tmp_path: Path, monkeypatc
     assert len(docker_res.output.encode("utf-8")) <= MAX_OUTPUT_BYTES
     assert "truncated" in docker_res.output
     assert "gsk_leaky_secret_token_999999999" not in docker_res.output
+
+    # 3. Process exiting 0 before kill still fails non-zero when max_total_output_bytes is exceeded
+    monkeypatch.setattr(subprocess, "Popen", _make_fake_popen(returncode=0, stdout=b"X" * 2048))
+    capped_res = LocalSubprocessExecutor(
+        max_captured_bytes=256, max_total_output_bytes=512
+    ).execute("echo flood", tmp_path, tmp_path)
+    assert capped_res.returncode != 0
+    assert "[OUTPUT TRUNCATED / LIMIT EXCEEDED]" in capped_res.output
 
 
 def test_docker_workspace_strips_escaping_symlinks(tmp_path: Path):
@@ -901,7 +912,7 @@ def test_docker_executor_mounts_host_ro_and_bounded_tmpfs_workspace(tmp_path: Pa
     tmpfs_specs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--tmpfs"]
     assert "/tmp:rw,noexec,nosuid,size=64m" in tmpfs_specs
     assert any(
-        spec.startswith("/workspace:rw,exec,nosuid,nodev,size=128m")
+        spec.startswith("/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777")
         for spec in tmpfs_specs
     )
     assert argv[argv.index("-w") + 1] == "/workspace"

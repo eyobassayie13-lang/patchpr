@@ -101,7 +101,7 @@ jobs:
       - name: Verify installed package consistency and console entrypoints
         run: |
           /tmp/patchpr-pkg-venv/bin/python -m pip check
-          /tmp/patchpr-pkg-venv/bin/python -c "import pathlib, patchpr; p = pathlib.Path(patchpr.__file__).resolve(); print('Installed:', p); assert 'site-packages' in str(p)"
+          /tmp/patchpr-pkg-venv/bin/python -P -c "import pathlib, patchpr; p = pathlib.Path(patchpr.__file__).resolve(); print('Installed:', p); assert 'site-packages' in str(p)"
           /tmp/patchpr-pkg-venv/bin/patchpr --help
           /tmp/patchpr-pkg-venv/bin/patchpr-worker --help
 

@@ -299,12 +299,15 @@ def test_failed_tenant_key_never_falls_back_to_platform_env_key_and_marks_invali
         monkeypatch.setattr(httpx.Client, "post", fake_post)
 
         # Platform Gemini SDK must NEVER be called
-        from google import genai
+        class _ForbidGenAI:
+            @staticmethod
+            def Client(*args, **kwargs):
+                raise AssertionError("Platform Gemini fallback must NEVER run for tenant job")
 
-        def forbid_gemini(*args, **kwargs):
-            raise AssertionError("Platform Gemini fallback must NEVER run for tenant job")
-
-        monkeypatch.setattr(genai, "Client", forbid_gemini)
+        monkeypatch.setattr(
+            "patchpr.patcher._import_gemini",
+            lambda: (_ForbidGenAI, MagicMock()),
+        )
 
         def runner_via_pipeline(
             old_spec_source: str,

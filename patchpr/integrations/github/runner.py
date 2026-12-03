@@ -66,6 +66,7 @@ def run_github_pr_migration(
     new_spec_content: Optional[str] = None,
     run_id: Optional[str] = None,
     creds: Optional[ProviderCredentials] = None,
+    installation_id: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -107,7 +108,13 @@ def run_github_pr_migration(
 
     if not resolved_token:
         try:
-            resolved_token, auth_source = resolve_github_token(allow_missing=False)
+            if installation_id is not None:
+                resolved_token, auth_source = resolve_github_token(
+                    allow_missing=False,
+                    installation_id=installation_id,
+                )
+            else:
+                resolved_token, auth_source = resolve_github_token(allow_missing=False)
             if auth_source == "github_app":
                 print("🔑 Authenticated via GitHub App installation", flush=True)
         except Exception as exc:
@@ -204,6 +211,7 @@ def _execute_github_pr_migration(
     new_spec_content: Optional[str] = None,
     run_id: Optional[str] = None,
     creds: Optional[ProviderCredentials] = None,
+    installation_id: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
     try:

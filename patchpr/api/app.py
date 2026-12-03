@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -18,6 +18,7 @@ except ImportError as exc:
 from patchpr import __version__
 
 from patchpr.api.routes.jobs import router as jobs_router
+from patchpr.api.routes.tenants import router as tenants_router
 from patchpr.api.routes.webhooks import router as webhooks_router
 from patchpr.api.security.rate_limit import SlidingWindowRateLimiter
 from patchpr.jobs.manager import JobManager
@@ -38,7 +39,12 @@ MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024
 def _max_body_bytes_for_path(path: str) -> Optional[int]:
     if path == "/webhooks/github" or path.startswith("/webhooks/"):
         return MAX_WEBHOOK_BODY_BYTES
-    if path == "/jobs" or path.startswith("/jobs/"):
+    if (
+        path == "/jobs"
+        or path.startswith("/jobs/")
+        or path == "/tenants"
+        or path.startswith("/tenants/")
+    ):
         return MAX_JOBS_BODY_BYTES
     return None
 
@@ -144,7 +150,10 @@ def create_app(
     webhook_routes: Optional[dict[str, dict[str, Any]]] = None,
     api_key: Optional[str] = None,
     rate_limit_per_min: Optional[int] = None,
+    webhook_rate_limit_per_min: Optional[int] = None,
     allowed_repos: Optional[Iterable[str]] = None,
+    key_validator: Optional[Callable[[str, str], bool]] = None,
+    key_vault: Optional[Any] = None,
 ) -> FastAPI:
     """Creates a configured FastAPI instance with isolated DB and secret injection."""
     owns_db = db is None
@@ -175,9 +184,23 @@ def create_app(
     fastapi_app.state.api_key = api_key
     fastapi_app.state.allowed_repos = list(allowed_repos) if allowed_repos is not None else None
     fastapi_app.state.rate_limit_per_min = rate_limit_per_min
+    fastapi_app.state.webhook_rate_limit_per_min = webhook_rate_limit_per_min
+    fastapi_app.state.key_validator = key_validator
+    fastapi_app.state.key_vault = key_vault
     fastapi_app.state.rate_limiter = (
         SlidingWindowRateLimiter(limit_per_minute=rate_limit_per_min)
         if rate_limit_per_min is not None
+        else None
+    )
+    fastapi_app.state.webhook_rate_limiter = (
+        SlidingWindowRateLimiter(
+            limit_per_minute=(
+                webhook_rate_limit_per_min
+                if webhook_rate_limit_per_min is not None
+                else rate_limit_per_min
+            )
+        )
+        if (webhook_rate_limit_per_min is not None or rate_limit_per_min is not None)
         else None
     )
     fastapi_app.state.schema_initialized = False
@@ -230,6 +253,7 @@ def create_app(
 
     fastapi_app.include_router(webhooks_router)
     fastapi_app.include_router(jobs_router)
+    fastapi_app.include_router(tenants_router)
     return fastapi_app
 
 

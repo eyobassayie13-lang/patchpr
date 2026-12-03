@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from patchpr.api.routes import resolve_job_manager
-from patchpr.api.security.rate_limit import require_rate_limit
+from patchpr.api.security.rate_limit import enforce_webhook_rate_limit
 from patchpr.api.security.signatures import verify_github_signature
 from patchpr.models import validate_repo_slug
 from patchpr.storage.repositories import sanitize_text
@@ -91,9 +91,9 @@ def _find_matching_spec(
     return None
 
 
-@router.post("/github", dependencies=[Depends(require_rate_limit)])
+@router.post("/github")
 async def handle_github_webhook(request: Request) -> JSONResponse:
-    """Receives GitHub webhooks, verifies HMAC-SHA256, deduplicates, and enqueues jobs."""
+    """Receives GitHub webhooks, verifies HMAC-SHA256, rate-limits, deduplicates, and enqueues jobs."""
     raw_body = await request.body()
 
     secret = _resolve_webhook_secret(request)
@@ -132,8 +132,35 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             detail="Webhook JSON payload must be an object",
         )
 
+    inst_obj = payload.get("installation")
+    installation_id = (
+        str(inst_obj.get("id") or "").strip()
+        if isinstance(inst_obj, dict) and inst_obj.get("id") is not None
+        else ""
+    )
+    repository = payload.get("repository")
+    raw_repo_name = (
+        str(repository.get("full_name", "")).strip()
+        if isinstance(repository, dict)
+        else ""
+    )
+    client_host = request.client.host if request.client and request.client.host else "unknown"
+    if installation_id:
+        rl_key = f"inst:{installation_id}"
+    elif raw_repo_name:
+        rl_key = f"repo:{raw_repo_name.lower()}"
+    else:
+        rl_key = f"ip:{client_host}"
+    enforce_webhook_rate_limit(request, rl_key)
+
     if event_type == "ping":
         return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "pong"})
+
+    if event_type in ("installation", "installation_repositories"):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "acknowledged", "event": event_type},
+        )
 
     if event_type != "push":
         return JSONResponse(
@@ -141,12 +168,7 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             content={"status": "ignored", "event": event_type},
         )
 
-    repository = payload.get("repository")
-    provider_repo = (
-        str(repository.get("full_name", "")).strip()
-        if isinstance(repository, dict)
-        else ""
-    )
+    provider_repo = raw_repo_name
     if not provider_repo:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -160,10 +182,31 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             detail=sanitize_text(str(exc)) or "Invalid repository.full_name",
         ) from exc
 
-    routes = _resolve_webhook_routes(request)
-    route_cfg = routes.get(provider_repo) or {}
-    if not isinstance(route_cfg, dict):
-        route_cfg = {}
+    manager = resolve_job_manager(request)
+    tenant = (
+        manager.repository.get_tenant_by_installation_id(installation_id)
+        if installation_id
+        else None
+    )
+
+    if tenant is not None:
+        tenant_repo = manager.repository.find_tenant_repository(
+            str(tenant["id"]), provider_repo
+        )
+        if tenant_repo is None:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ignored", "reason": "repo_not_registered_for_tenant"},
+            )
+        route_cfg: dict[str, Any] = {
+            "spec_path": tenant_repo.get("spec_path"),
+            "target_repo": tenant_repo.get("target_repo"),
+            "base_branch": tenant_repo.get("base_branch"),
+        }
+    else:
+        routes = _resolve_webhook_routes(request)
+        raw_cfg = routes.get(provider_repo) or {}
+        route_cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
 
     changed_files = _collect_changed_files(payload)
     configured_spec_path = route_cfg.get("spec_path")
@@ -195,6 +238,24 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             status_code=status.HTTP_200_OK,
             content={"status": "ignored", "reason": "missing_commit_shas"},
         )
+
+    if tenant is not None:
+        existing_job = manager.get_job_by_delivery_id(delivery_id)
+        if existing_job is not None:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "status": "duplicate",
+                    "delivery_id": delivery_id,
+                    "job_id": existing_job.id,
+                },
+            )
+        used_24h = manager.repository.count_tenant_jobs_last_24h(str(tenant["id"]))
+        if used_24h >= int(tenant["daily_job_limit"]):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Tenant daily job limit exceeded",
+            )
 
     target_repo = str(route_cfg.get("target_repo") or provider_repo).strip()
     try:
@@ -234,7 +295,6 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
         "spec_path": matched_spec,
     }
 
-    manager = resolve_job_manager(request)
     try:
         job, is_duplicate = manager.enqueue_job(
             repo_slug=target_repo,
@@ -247,6 +307,8 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             event_type=event_type,
             payload_summary=payload_summary,
             outcome="accepted",
+            tenant_id=str(tenant["id"]) if tenant is not None else None,
+            installation_id=installation_id or None,
         )
     except ValueError as exc:
         raise HTTPException(

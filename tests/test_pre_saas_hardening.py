@@ -4,10 +4,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import tomllib
+import types
 from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
@@ -486,7 +488,16 @@ def test_postgres_threaded_connection_pool_checkout_and_return(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Verifies Database uses ThreadedConnectionPool for Postgres and returns/discards connections in finally."""
-    import psycopg2.pool
+    try:
+        import psycopg2.pool as pg_pool_mod
+    except ImportError:
+        fake_pg = types.ModuleType("psycopg2")
+        fake_extras = types.ModuleType("psycopg2.extras")
+        fake_extras.RealDictCursor = object  # type: ignore[attr-defined]
+        pg_pool_mod = types.ModuleType("psycopg2.pool")
+        monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+        monkeypatch.setitem(sys.modules, "psycopg2.extras", fake_extras)
+        monkeypatch.setitem(sys.modules, "psycopg2.pool", pg_pool_mod)
 
     pool_instances: list[object] = []
 
@@ -541,7 +552,7 @@ def test_postgres_threaded_connection_pool_checkout_and_return(
         def closeall(self) -> None:
             self.closed_all = True
 
-    monkeypatch.setattr(psycopg2.pool, "ThreadedConnectionPool", SpyPool)
+    monkeypatch.setattr(pg_pool_mod, "ThreadedConnectionPool", SpyPool, raising=False)
     monkeypatch.setenv("PATCHPR_DB_POOL_MAX", "7")
 
     db = Database(database_url="postgresql://user:pass@db.example.com/patchpr")

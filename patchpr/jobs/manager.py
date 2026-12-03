@@ -70,19 +70,29 @@ class JobManager:
         return self.repository.get_job_by_delivery_id(delivery_id)
 
     def list_jobs(
-        self, status: Optional[JobStatus] = None, limit: int = 100
+        self,
+        status: Optional[JobStatus] = None,
+        limit: int = 100,
+        tenant_id: Optional[str] = None,
     ) -> list[MigrationJob]:
-        """Lists migration jobs, optionally filtered by status."""
-        return self.repository.list_jobs(status=status, limit=limit)
+        """Lists migration jobs, optionally filtered by status and tenant_id."""
+        return self.repository.list_jobs(status=status, limit=limit, tenant_id=tenant_id)
 
     def list_jobs_page(
         self,
         status: Optional[JobStatus] = None,
         limit: int = 50,
         cursor: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> tuple[list[MigrationJob], Optional[str]]:
         """Lists a cursor-paginated page of migration jobs."""
-        return self.repository.list_jobs_page(status=status, limit=limit, cursor=cursor)
+        return self.repository.list_jobs_page(
+            status=status, limit=limit, cursor=cursor, tenant_id=tenant_id
+        )
+
+    def delete_job(self, job_id: str) -> bool:
+        """Permanently purges a migration job, its events, PR record, and orphaned snapshots."""
+        return self.repository.delete_job(job_id)
 
     def get_job_events(self, job_id: str) -> list[JobEvent]:
         """Returns chronological append-only job events."""

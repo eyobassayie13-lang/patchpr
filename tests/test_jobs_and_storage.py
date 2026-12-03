@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -556,6 +557,39 @@ def test_state_transition_guards_enforce_adr004(tmp_path: Path):
         db.close()
 
 
+def _patch_psycopg2_connect(monkeypatch: pytest.MonkeyPatch, connect_fn) -> None:
+    """Patches psycopg2.connect whether or not psycopg2-binary is installed."""
+    try:
+        import psycopg2  # noqa: F401
+    except ImportError:
+        fake_pg = types.ModuleType("psycopg2")
+        fake_pg.connect = connect_fn  # type: ignore[attr-defined]
+        fake_extras = types.ModuleType("psycopg2.extras")
+        fake_extras.RealDictCursor = object  # type: ignore[attr-defined]
+        fake_pool = types.ModuleType("psycopg2.pool")
+
+        class _FallbackPool:
+            def __init__(self, minconn, maxconn, dsn):
+                self._dsn = dsn
+
+            def getconn(self):
+                return connect_fn(self._dsn)
+
+            def putconn(self, conn, key=None, close=False):
+                if close and hasattr(conn, "close"):
+                    conn.close()
+
+            def closeall(self):
+                pass
+
+        fake_pool.ThreadedConnectionPool = _FallbackPool  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+        monkeypatch.setitem(sys.modules, "psycopg2.extras", fake_extras)
+        monkeypatch.setitem(sys.modules, "psycopg2.pool", fake_pool)
+    else:
+        monkeypatch.setattr("psycopg2.connect", connect_fn)
+
+
 def test_postgres_url_normalization_and_skip_locked_query(monkeypatch: pytest.MonkeyPatch):
     """Strips whitespace & channel_binding safely and uses FOR UPDATE SKIP LOCKED on Postgres."""
     raw = "  postgresql://neondb_owner:p%40ss@ep-test.neon.tech/neondb?sslmode=require&channel_binding=require&application_name=patchpr  \n"
@@ -578,7 +612,7 @@ def test_postgres_url_normalization_and_skip_locked_query(monkeypatch: pytest.Mo
     mock_conn.cursor.return_value = mock_cursor
 
     monkeypatch.setenv("DATABASE_URL", raw)
-    monkeypatch.setattr("psycopg2.connect", lambda dsn: mock_conn)
+    _patch_psycopg2_connect(monkeypatch, lambda dsn: mock_conn)
 
     db = Database.from_env()
     assert db.backend == "postgres"
@@ -813,7 +847,7 @@ def test_postgres_conninfo_normalization_and_closed_reconnect(monkeypatch: pytes
         return c
 
     monkeypatch.setenv("DATABASE_URL", with_spaces)
-    monkeypatch.setattr("psycopg2.connect", fake_connect)
+    _patch_psycopg2_connect(monkeypatch, fake_connect)
 
     db = Database.from_env()
     q = JobQueue(JobRepository(db))

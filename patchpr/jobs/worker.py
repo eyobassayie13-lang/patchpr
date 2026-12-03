@@ -184,6 +184,10 @@ class MigrationWorker:
             kwargs["test_cmd"] = job.test_cmd
         if creds is not None and (accepts_var_kw or "creds" in sig.parameters):
             kwargs["creds"] = creds
+        if job.installation_id is not None and (
+            accepts_var_kw or "installation_id" in sig.parameters
+        ):
+            kwargs["installation_id"] = job.installation_id
         if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
             kwargs["lease_check"] = lease_check
         if accepts_var_kw or "on_specs_fetched" in sig.parameters:
@@ -297,7 +301,12 @@ class MigrationWorker:
         if not lease_check():
             raise LeaseLostError("Worker lease lost before pull request creation; aborting.")
 
-        token, _ = _gh_client.resolve_github_token(allow_missing=True)
+        if job.installation_id:
+            token, _ = _gh_client.resolve_github_token(
+                allow_missing=True, installation_id=job.installation_id
+            )
+        else:
+            token, _ = _gh_client.resolve_github_token(allow_missing=True)
         secrets_to_redact = _gh_client.secrets_for_redaction(token)
         try:
             with _gh_client.GitHubClient(token=token) as gh_client:

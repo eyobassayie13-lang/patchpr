@@ -7,9 +7,12 @@ import threading
 import time
 from typing import Callable
 
-from fastapi import HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, status
+
+from patchpr.api.security.auth import AuthContext, require_api_key
 
 DEFAULT_RATE_LIMIT_PER_MIN = 60
+DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN = 300
 
 
 class SlidingWindowRateLimiter:
@@ -83,6 +86,24 @@ def _resolve_rate_limit_per_min(request: Request) -> int:
         return DEFAULT_RATE_LIMIT_PER_MIN
 
 
+def _resolve_webhook_rate_limit_per_min(request: Request) -> int:
+    wh_configured = getattr(request.app.state, "webhook_rate_limit_per_min", None)
+    if wh_configured is not None:
+        return int(wh_configured)
+
+    configured = getattr(request.app.state, "rate_limit_per_min", None)
+    if configured is not None:
+        return int(configured)
+
+    raw = os.environ.get("PATCHPR_WEBHOOK_RATE_LIMIT_PER_MIN", "").strip()
+    if not raw:
+        return DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN
+
+
 def _get_or_create_limiter(request: Request) -> SlidingWindowRateLimiter:
     limiter = getattr(request.app.state, "rate_limiter", None)
     if limiter is not None:
@@ -103,14 +124,50 @@ def _get_or_create_limiter(request: Request) -> SlidingWindowRateLimiter:
         return limiter
 
 
-def require_rate_limit(request: Request) -> None:
-    """FastAPI dependency enforcing per-client sliding-window rate limits."""
+def _get_or_create_webhook_limiter(request: Request) -> SlidingWindowRateLimiter:
+    limiter = getattr(request.app.state, "webhook_rate_limiter", None)
+    if limiter is not None:
+        return limiter
+
+    lock = getattr(request.app.state, "webhook_rate_limiter_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        request.app.state.webhook_rate_limiter_lock = lock
+
+    with lock:
+        limiter = getattr(request.app.state, "webhook_rate_limiter", None)
+        if limiter is None:
+            limiter = SlidingWindowRateLimiter(
+                limit_per_minute=_resolve_webhook_rate_limit_per_min(request)
+            )
+            request.app.state.webhook_rate_limiter = limiter
+        return limiter
+
+
+def require_rate_limit(
+    request: Request,
+    auth: AuthContext = Depends(require_api_key),
+) -> AuthContext:
+    """Enforces rate limiting AFTER authentication, keyed by tenant_id or 'admin'."""
     limiter = _get_or_create_limiter(request)
-    client_host = request.client.host if request.client and request.client.host else "unknown"
-    allowed, retry_after = limiter.allow(client_host)
+    bucket_key = f"tenant:{auth.tenant_id}" if auth.tenant_id else "admin"
+    allowed, retry_after = limiter.allow(bucket_key)
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+    return auth
+
+
+def enforce_webhook_rate_limit(request: Request, bucket_key: str) -> None:
+    """Enforces separate webhook sliding-window rate limit after signature verification."""
+    limiter = _get_or_create_webhook_limiter(request)
+    allowed, retry_after = limiter.allow(bucket_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Webhook rate limit exceeded",
             headers={"Retry-After": str(retry_after)},
         )

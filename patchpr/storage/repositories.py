@@ -217,6 +217,14 @@ class InvalidJobTransitionError(ValueError):
     """Raised when a job state transition is invalid for its current status."""
 
 
+class TenantNotFoundError(ValueError):
+    """Raised when a requested tenant ID does not exist."""
+
+
+class TenantConflictError(ValueError):
+    """Raised when creating a tenant or repository violates a uniqueness constraint."""
+
+
 class JobRepository:
     """Database repository for webhook deliveries, migration jobs, events, and PRs."""
 
@@ -928,20 +936,27 @@ class JobRepository:
             return self._get_job_by_delivery_id_tx(tx, delivery_id)
 
     def list_jobs(
-        self, status: Optional[JobStatus] = None, limit: int = 100
+        self,
+        status: Optional[JobStatus] = None,
+        limit: int = 100,
+        tenant_id: Optional[str] = None,
     ) -> list[MigrationJob]:
-        """Lists migration jobs ordered newest first, optionally filtered by status."""
+        """Lists migration jobs ordered newest first, optionally filtered by status and tenant_id."""
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            where_clauses.append("status = ?")
+            params.append(status.value)
+        if tenant_id is not None:
+            where_clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where_sql = f"WHERE {' AND '.join(where_clauses)} " if where_clauses else ""
+        params.append(limit)
         with self.db.transaction() as tx:
-            if status is not None:
-                rows = tx.fetchall(
-                    "SELECT * FROM migration_jobs WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (status.value, limit),
-                )
-            else:
-                rows = tx.fetchall(
-                    "SELECT * FROM migration_jobs ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (limit,),
-                )
+            rows = tx.fetchall(
+                f"SELECT * FROM migration_jobs {where_sql}ORDER BY created_at DESC, id DESC LIMIT ?",
+                tuple(params),
+            )
             return [self._row_to_job(row) for row in rows]
 
     def list_jobs_page(
@@ -949,6 +964,7 @@ class JobRepository:
         status: Optional[JobStatus] = None,
         limit: int = 50,
         cursor: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> tuple[list[MigrationJob], Optional[str]]:
         """Lists a keyset-paginated page of migration jobs ordered by (created_at DESC, id DESC)."""
         if limit < 1 or limit > 100:
@@ -959,6 +975,9 @@ class JobRepository:
         if status is not None:
             where_clauses.append("status = ?")
             params.append(status.value)
+        if tenant_id is not None:
+            where_clauses.append("tenant_id = ?")
+            params.append(tenant_id)
         if cursor is not None:
             cursor_ts, cursor_id = decode_job_cursor(cursor)
             where_clauses.append("(created_at, id) < (?, ?)")
@@ -1207,34 +1226,64 @@ class JobRepository:
             raise ValueError("Tenant name must be a non-empty string")
         tid = tenant_id or str(uuid.uuid4())
         now_ts = _to_ts(_utc_now())
-        with self.db.transaction() as tx:
-            row = tx.fetchone(
-                """
-                INSERT INTO tenants (
-                    id, name, slug, github_installation_id, api_key_hash,
-                    daily_job_limit, max_tokens_per_job, created_at
+        try:
+            with self.db.transaction() as tx:
+                row = tx.fetchone(
+                    """
+                    INSERT INTO tenants (
+                        id, name, slug, github_installation_id, api_key_hash,
+                        daily_job_limit, max_tokens_per_job, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (
+                        tid,
+                        name.strip(),
+                        slug.strip() if slug else None,
+                        github_installation_id.strip() if github_installation_id else None,
+                        api_key_hash.strip() if api_key_hash else None,
+                        daily_job_limit,
+                        max_tokens_per_job,
+                        now_ts,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING *
-                """,
-                (
-                    tid,
-                    name.strip(),
-                    slug.strip() if slug else None,
-                    github_installation_id.strip() if github_installation_id else None,
-                    api_key_hash.strip() if api_key_hash else None,
-                    daily_job_limit,
-                    max_tokens_per_job,
-                    now_ts,
-                ),
-            )
-            assert row is not None
-            return dict(row)
+                assert row is not None
+                return dict(row)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "unique" in msg or "duplicate" in msg or "constraint" in msg:
+                raise TenantConflictError("Tenant with duplicate slug or installation_id") from exc
+            raise
 
     def get_tenant(self, tenant_id: str) -> Optional[dict[str, Any]]:
         """Fetches a tenant record by ID, or None if missing."""
         with self.db.transaction() as tx:
             row = tx.fetchone("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+            return dict(row) if row is not None else None
+
+    def get_tenant_by_api_key_hash(self, api_key_hash: str) -> Optional[dict[str, Any]]:
+        """Fetches a tenant record by SHA-256 API key hash."""
+        if not api_key_hash or not api_key_hash.strip():
+            return None
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM tenants WHERE api_key_hash = ?",
+                (api_key_hash.strip(),),
+            )
+            return dict(row) if row is not None else None
+
+    def get_tenant_by_installation_id(
+        self, installation_id: str
+    ) -> Optional[dict[str, Any]]:
+        """Fetches a tenant record by GitHub App installation ID."""
+        if not installation_id or not str(installation_id).strip():
+            return None
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM tenants WHERE github_installation_id = ?",
+                (str(installation_id).strip(),),
+            )
             return dict(row) if row is not None else None
 
     def save_tenant_provider_key(
@@ -1247,6 +1296,7 @@ class JobRepository:
         model: Optional[str] = None,
         status: str = "active",
         key_id: Optional[str] = None,
+        last_verified_at: Optional[datetime] = None,
     ) -> dict[str, Any]:
         """Seals and stores a tenant BYOK provider key, returning write-only metadata."""
         norm_provider = (provider or "").strip().lower()
@@ -1266,6 +1316,7 @@ class JobRepository:
         encrypted = active_vault.seal(tenant_id, norm_provider, plaintext_key)
         kid = key_id or str(uuid.uuid4())
         now_ts = _to_ts(_utc_now())
+        verified_ts = _to_ts(last_verified_at) if last_verified_at is not None else None
 
         with self.db.transaction() as tx:
             row = tx.fetchone(
@@ -1274,7 +1325,7 @@ class JobRepository:
                     id, tenant_id, provider, ciphertext, nonce, wrapped_dek,
                     kek_version, last4, status, model, created_at, last_verified_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (tenant_id, provider) DO UPDATE SET
                     ciphertext = excluded.ciphertext,
                     nonce = excluded.nonce,
@@ -1284,7 +1335,7 @@ class JobRepository:
                     status = excluded.status,
                     model = excluded.model,
                     created_at = excluded.created_at,
-                    last_verified_at = NULL
+                    last_verified_at = excluded.last_verified_at
                 RETURNING id, tenant_id, provider, last4, status, model, kek_version, created_at, last_verified_at
                 """,
                 (
@@ -1299,10 +1350,197 @@ class JobRepository:
                     norm_status,
                     model,
                     now_ts,
+                    verified_ts,
                 ),
             )
             assert row is not None
             return dict(row)
+
+    def delete_tenant_provider_key(self, tenant_id: str, provider: str) -> bool:
+        """Deletes a tenant's stored provider key record."""
+        norm_provider = (provider or "").strip().lower()
+        if norm_provider not in ("groq", "gemini"):
+            raise ValueError(f"Unsupported provider '{provider}'")
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                DELETE FROM tenant_provider_keys
+                WHERE tenant_id = ? AND provider = ?
+                RETURNING id
+                """,
+                (tenant_id, norm_provider),
+            )
+            return row is not None
+
+    def create_tenant_repository(
+        self,
+        tenant_id: str,
+        full_name: str,
+        target_repo: Optional[str] = None,
+        spec_path: str = "openapi.json",
+        base_branch: str = "main",
+        repo_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Registers a monitored repository scoped to a tenant."""
+        norm_full = validate_repo_slug(full_name.strip())
+        norm_target = validate_repo_slug((target_repo or norm_full).strip())
+        rid = repo_id or str(uuid.uuid4())
+        now_ts = _to_ts(_utc_now())
+        try:
+            with self.db.transaction() as tx:
+                row = tx.fetchone(
+                    """
+                    INSERT INTO tenant_repositories (
+                        id, tenant_id, full_name, target_repo, spec_path, base_branch, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (
+                        rid,
+                        tenant_id,
+                        norm_full,
+                        norm_target,
+                        spec_path.strip() or "openapi.json",
+                        base_branch.strip() or "main",
+                        now_ts,
+                    ),
+                )
+                assert row is not None
+                return dict(row)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "unique" in msg or "duplicate" in msg or "constraint" in msg:
+                raise TenantConflictError(
+                    f"Repository '{norm_full}' is already registered for tenant"
+                ) from exc
+            raise
+
+    def list_tenant_repositories(self, tenant_id: str) -> list[dict[str, Any]]:
+        """Lists registered repositories for a tenant."""
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT * FROM tenant_repositories
+                WHERE tenant_id = ?
+                ORDER BY created_at ASC, full_name ASC
+                """,
+                (tenant_id,),
+            )
+            return [dict(r) for r in rows]
+
+    def find_tenant_repository(
+        self,
+        tenant_id: str,
+        repo_slug: str,
+        *,
+        include_target_repo: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Finds a registered repository for tenant_id matching full_name (and optionally target_repo)."""
+        needle = repo_slug.strip().lower()
+        for row in self.list_tenant_repositories(tenant_id):
+            if str(row["full_name"]).lower() == needle:
+                return row
+            if include_target_repo and str(row["target_repo"]).lower() == needle:
+                return row
+        return None
+
+    def delete_tenant_repository(self, tenant_id: str, repo_id: str) -> bool:
+        """Deletes a tenant repository registration."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                DELETE FROM tenant_repositories
+                WHERE id = ? AND tenant_id = ?
+                RETURNING id
+                """,
+                (repo_id, tenant_id),
+            )
+            return row is not None
+
+    def count_tenant_jobs_last_24h(
+        self, tenant_id: str, now: Optional[datetime] = None
+    ) -> int:
+        """Counts jobs created for tenant_id in the rolling 24-hour window."""
+        cutoff = _to_ts((now or _utc_now()) - timedelta(hours=24))
+        with self.db.transaction() as tx:
+            if self.db.backend == "postgres":
+                row = tx.fetchone(
+                    """
+                    SELECT COUNT(*) AS cnt FROM migration_jobs
+                    WHERE tenant_id = ? AND created_at >= ?
+                    """,
+                    (tenant_id, cutoff),
+                )
+            else:
+                row = tx.fetchone(
+                    """
+                    SELECT COUNT(*) AS cnt FROM migration_jobs
+                    WHERE tenant_id = ? AND julianday(created_at) >= julianday(?)
+                    """,
+                    (tenant_id, cutoff),
+                )
+            return int(row["cnt"]) if row else 0
+
+    @staticmethod
+    def _purge_orphaned_snapshots_tx(
+        tx: Transaction, candidate_shas: Iterable[Optional[str]]
+    ) -> None:
+        unique_shas = {s for s in candidate_shas if s}
+        for sha in unique_shas:
+            tx.execute(
+                """
+                DELETE FROM spec_snapshots
+                WHERE sha256 = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM migration_jobs
+                      WHERE old_spec_sha256 = ? OR new_spec_sha256 = ?
+                  )
+                """,
+                (sha, sha, sha),
+            )
+
+    def delete_job(self, job_id: str) -> bool:
+        """Permanently purges a migration job, its events, PR record, and orphaned spec snapshots."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT id, old_spec_sha256, new_spec_sha256 FROM migration_jobs WHERE id = ?",
+                (job_id,),
+            )
+            if row is None:
+                return False
+            tx.execute("DELETE FROM pull_requests WHERE job_id = ?", (job_id,))
+            tx.execute("DELETE FROM job_events WHERE job_id = ?", (job_id,))
+            tx.execute("DELETE FROM migration_jobs WHERE id = ?", (job_id,))
+            self._purge_orphaned_snapshots_tx(
+                tx, (row.get("old_spec_sha256"), row.get("new_spec_sha256"))
+            )
+            return True
+
+    def delete_tenant(self, tenant_id: str) -> bool:
+        """Purges a tenant and cascades deletion of keys, repositories, jobs, events, PRs, and orphaned snapshots."""
+        with self.db.transaction() as tx:
+            existing = tx.fetchone("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
+            if existing is None:
+                return False
+
+            job_rows = tx.fetchall(
+                "SELECT id, old_spec_sha256, new_spec_sha256 FROM migration_jobs WHERE tenant_id = ?",
+                (tenant_id,),
+            )
+            snapshot_shas: list[Optional[str]] = []
+            for jr in job_rows:
+                jid = str(jr["id"])
+                snapshot_shas.append(jr.get("old_spec_sha256"))
+                snapshot_shas.append(jr.get("new_spec_sha256"))
+                tx.execute("DELETE FROM pull_requests WHERE job_id = ?", (jid,))
+                tx.execute("DELETE FROM job_events WHERE job_id = ?", (jid,))
+            tx.execute("DELETE FROM migration_jobs WHERE tenant_id = ?", (tenant_id,))
+            self._purge_orphaned_snapshots_tx(tx, snapshot_shas)
+            tx.execute("DELETE FROM tenant_provider_keys WHERE tenant_id = ?", (tenant_id,))
+            tx.execute("DELETE FROM tenant_repositories WHERE tenant_id = ?", (tenant_id,))
+            tx.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
+            return True
 
     def list_tenant_provider_keys(self, tenant_id: str) -> list[dict[str, Any]]:
         """Lists write-only key metadata for a tenant (never returns ciphertext or raw keys)."""

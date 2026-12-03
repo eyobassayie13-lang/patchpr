@@ -30,6 +30,40 @@ def clean_sticky_model():
     reset_sticky_model()
 
 
+def _stub_gemini_if_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provides a minimal google.genai stub only when optional patchpr[gemini] is absent."""
+    try:
+        from google import genai  # noqa: F401
+        from google.genai import types  # noqa: F401
+    except ImportError:
+        class _FakeTypes:
+            class ThinkingConfig:
+                def __init__(self, thinking_level=None, thinking_budget=None):
+                    self.thinking_level = thinking_level
+                    self.thinking_budget = thinking_budget
+
+            class GenerateContentConfig:
+                def __init__(self, **kwargs):
+                    self.thinking_config = kwargs.get("thinking_config")
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            class HttpOptions:
+                def __init__(self, **kwargs):
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            class HttpRetryOptions:
+                def __init__(self, **kwargs):
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+        class _FakeGenAI:
+            Client = MagicMock()
+
+        monkeypatch.setattr("patchpr.patcher._import_gemini", lambda: (_FakeGenAI, _FakeTypes))
+
+
 def test_apply_edits_safely_unique_missing_and_ambiguous(tmp_path: Path):
     """Test safe edit application: unique matches pass, 0 or >1 matches are rejected."""
     sample_file = tmp_path / "sample.py"
@@ -85,6 +119,7 @@ def test_apply_edits_safely_unique_missing_and_ambiguous(tmp_path: Path):
 
 def test_generate_patches_mock_client(monkeypatch):
     """Test generate_patches invokes client with schema and prompt, returning PatchBatch."""
+    _stub_gemini_if_missing(monkeypatch)
     monkeypatch.delenv("PATCHPR_THINKING", raising=False)
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
 
@@ -158,6 +193,8 @@ def test_generate_patches_mock_client(monkeypatch):
 def test_invoke_gemini_fallback_on_transient_errors(monkeypatch):
     """Test _invoke_gemini falls back across Gemini 3.x models on 503/429 errors with 1.5s backoff."""
     from patchpr.patcher import _invoke_gemini, reset_sticky_model, DEFAULT_MODEL, FALLBACK_MODELS
+
+    _stub_gemini_if_missing(monkeypatch)
 
     reset_sticky_model()
     assert DEFAULT_MODEL == "gemini-3.8-flash"
@@ -477,6 +514,7 @@ def test_groq_fallback_on_transient_errors_and_ipv4(monkeypatch, capsys):
 
 def test_default_provider_selection_logic(monkeypatch):
     """Test PATCHPR_PROVIDER defaults to groq if GROQ_API_KEY present, else gemini."""
+    _stub_gemini_if_missing(monkeypatch)
     monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_live_key")
@@ -527,6 +565,7 @@ def test_groq_chain_fallback_to_gemini_on_transient_errors(monkeypatch):
     from patchpr.patcher import _invoke_groq
     import httpx
 
+    _stub_gemini_if_missing(monkeypatch)
     monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GEMINI_API_KEY", "gemini_test_key")
@@ -583,6 +622,7 @@ def test_invoke_gemini_fallback_to_groq_on_all_models_transient_failure(monkeypa
     """Test Gemini fallback sequence exhausting 503/504 errors falls back automatically to Groq."""
     from patchpr.patcher import _invoke_gemini, DEFAULT_MODEL
 
+    _stub_gemini_if_missing(monkeypatch)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_fallback_key")
     monkeypatch.setenv("GEMINI_API_KEY", "AIza_primary_key")
     monkeypatch.setenv("PATCHPR_PROVIDER", "gemini")
@@ -631,7 +671,7 @@ def test_gemini_low_latency_http_options_configuration(monkeypatch):
         mock_c.models.generate_content.return_value.parsed = PatchBatch(edits=[])
         return mock_c
 
-    from google import genai
+    genai = pytest.importorskip("google.genai")
     monkeypatch.setattr(genai, "Client", mock_client_init)
 
     target = CodeTarget(
@@ -1222,6 +1262,7 @@ def test_sticky_fallback_model_caching(monkeypatch):
     """Test once a fallback model succeeds, it is cached sticky for subsequent files."""
     from patchpr.patcher import _invoke_gemini, reset_sticky_model, DEFAULT_MODEL
 
+    _stub_gemini_if_missing(monkeypatch)
     reset_sticky_model()
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
     monkeypatch.setattr("time.sleep", lambda s: None)

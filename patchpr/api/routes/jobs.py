@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from pydantic import BaseModel, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
-from patchpr.api.security.auth import require_api_key
+from patchpr.api.security.auth import AuthContext
 from patchpr.api.security.rate_limit import require_rate_limit
 from patchpr.models import (
     JobEvent,
@@ -28,7 +28,7 @@ from patchpr.storage.repositories import (
 router = APIRouter(
     prefix="/jobs",
     tags=["jobs"],
-    dependencies=[Depends(require_rate_limit), Depends(require_api_key)],
+    dependencies=[Depends(require_rate_limit)],
 )
 
 
@@ -145,14 +145,16 @@ def list_jobs(
     status_filter: Optional[JobStatus] = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=100),
     cursor: Optional[str] = Query(default=None),
+    auth: AuthContext = Depends(require_rate_limit),
 ) -> JobListResponse:
-    """Lists migration jobs with keyset cursor pagination, optionally filtered by status."""
+    """Lists migration jobs with keyset cursor pagination, scoped to tenant when applicable."""
     manager = resolve_job_manager(request)
     try:
         raw_jobs, next_cursor = manager.list_jobs_page(
             status=status_filter,
             limit=limit,
             cursor=cursor,
+            tenant_id=auth.tenant_id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -164,11 +166,15 @@ def list_jobs(
 
 
 @router.get("/{job_id}", response_model=JobDetailResponse)
-def get_job_detail(request: Request, job_id: str) -> JobDetailResponse:
+def get_job_detail(
+    request: Request,
+    job_id: str,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> JobDetailResponse:
     """Returns a migration job, its append-only events, and any pull request record."""
     manager = resolve_job_manager(request)
     job = manager.get_job(job_id)
-    if job is None:
+    if job is None or (auth.tenant_id is not None and job.tenant_id != auth.tenant_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Migration job '{job_id}' not found",
@@ -183,16 +189,46 @@ def create_job(
     request: Request,
     body: CreateJobRequest,
     response: Response,
+    auth: AuthContext = Depends(require_rate_limit),
 ) -> MigrationJob:
     """Explicitly enqueues a migration job without executing it in the HTTP request."""
-    allowed_repos = _resolve_allowed_repos(request)
-    if allowed_repos is not None and body.repo_slug.lower() not in allowed_repos:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Repository '{body.repo_slug}' is not authorized",
-        )
-
     manager = resolve_job_manager(request)
+    tenant_id: Optional[str] = None
+    installation_id: Optional[str] = None
+
+    if auth.tenant_id is not None:
+        tenant = manager.repository.get_tenant(auth.tenant_id)
+        if tenant is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Tenant '{auth.tenant_id}' not found",
+            )
+        registered_repo = manager.repository.find_tenant_repository(
+            tenant["id"],
+            body.repo_slug,
+            include_target_repo=True,
+        )
+        if registered_repo is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Repository '{body.repo_slug}' is not registered for tenant",
+            )
+        used_24h = manager.repository.count_tenant_jobs_last_24h(tenant["id"])
+        if used_24h >= int(tenant["daily_job_limit"]):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Tenant daily job limit exceeded",
+            )
+        tenant_id = str(tenant["id"])
+        installation_id = tenant.get("github_installation_id")
+    else:
+        allowed_repos = _resolve_allowed_repos(request)
+        if allowed_repos is not None and body.repo_slug.lower() not in allowed_repos:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Repository '{body.repo_slug}' is not authorized",
+            )
+
     try:
         job, is_duplicate = manager.enqueue_job(
             repo_slug=body.repo_slug,
@@ -207,6 +243,8 @@ def create_job(
             outcome="accepted",
             record_delivery=body.delivery_id is not None,
             test_cmd=body.test_cmd,
+            tenant_id=tenant_id,
+            installation_id=installation_id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -220,9 +258,20 @@ def create_job(
 
 
 @router.post("/{job_id}/retry", response_model=MigrationJob, status_code=status.HTTP_202_ACCEPTED)
-def retry_job(request: Request, job_id: str) -> MigrationJob:
+def retry_job(
+    request: Request,
+    job_id: str,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> MigrationJob:
     """Requeues a failed or needs_review migration job for worker execution."""
     manager = resolve_job_manager(request)
+    if auth.tenant_id is not None:
+        existing = manager.get_job(job_id)
+        if existing is None or existing.tenant_id != auth.tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Migration job '{job_id}' not found",
+            )
     try:
         job = manager.requeue_job(job_id)
     except JobNotFoundError as exc:
@@ -236,3 +285,21 @@ def retry_job(request: Request, job_id: str) -> MigrationJob:
             detail=sanitize_text(str(exc)) or "Job cannot be retried in its current state",
         ) from exc
     return _sanitize_job(job)
+
+
+@router.delete("/{job_id}")
+def delete_job(
+    request: Request,
+    job_id: str,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> dict[str, Any]:
+    """Purges a migration job, its events, PR record, and orphaned spec snapshots."""
+    manager = resolve_job_manager(request)
+    existing = manager.get_job(job_id)
+    if existing is None or (auth.tenant_id is not None and existing.tenant_id != auth.tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Migration job '{job_id}' not found",
+        )
+    manager.delete_job(job_id)
+    return {"deleted": True, "job_id": job_id}

@@ -165,8 +165,12 @@ def validate_external_https_url(
 def resolve_github_token(
     auth_client: Optional[httpx.Client] = None,
     allow_missing: bool = False,
+    installation_id: Optional[str] = None,
 ) -> tuple[Optional[str], str]:
     """Loads .env and resolves a GitHub token from GITHUB_TOKEN or GitHub App credentials.
+
+    When installation_id is explicitly provided and GitHub App credentials are configured,
+    mints an installation access token scoped to that installation_id.
 
     Returns:
         (token, auth_source) where auth_source is 'github_token', 'github_app', or 'none'.
@@ -177,16 +181,24 @@ def resolve_github_token(
     else:
         load_dotenv()
 
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token:
-        return token, "github_token"
+    explicit_installation = (
+        str(installation_id).strip()
+        if installation_id is not None and str(installation_id).strip()
+        else ""
+    )
 
     app_id = os.environ.get("GITHUB_APP_ID", "").strip()
-    installation_id = os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip()
+    env_installation_id = os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip()
     private_key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "").strip()
     key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
 
-    if not any((app_id, installation_id, private_key, key_path)):
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token and not (explicit_installation and (app_id or private_key or key_path)):
+        return token, "github_token"
+
+    effective_installation = explicit_installation or env_installation_id
+
+    if not any((app_id, effective_installation, private_key, key_path)):
         if allow_missing:
             return None, "none"
         raise RuntimeError(
@@ -208,7 +220,7 @@ def resolve_github_token(
     missing = []
     if not app_id:
         missing.append("GITHUB_APP_ID")
-    if not installation_id:
+    if not effective_installation:
         missing.append("GITHUB_APP_INSTALLATION_ID")
     if not private_key:
         missing.append("GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH")
@@ -216,7 +228,7 @@ def resolve_github_token(
         raise RuntimeError(f"Missing GitHub App credentials: {', '.join(missing)}")
 
     auth = GitHubAppAuth(app_id=app_id, private_key_pem=private_key)
-    minted = auth.get_installation_access_token(installation_id, client=auth_client)
+    minted = auth.get_installation_access_token(effective_installation, client=auth_client)
     return minted, "github_app"
 
 

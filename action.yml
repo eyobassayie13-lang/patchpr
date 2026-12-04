@@ -1,0 +1,116 @@
+name: "PatchPR — Self-Maintaining API Migration"
+description: "Detects breaking OpenAPI 3.0/3.1 changes, locates affected Python/TS call sites via AST, generates verified patches, and opens a Pull Request."
+branding:
+  icon: "git-pull-request"
+  color: "blue"
+
+inputs:
+  old-spec:
+    description: "Path or HTTPS URL to baseline OpenAPI specification"
+    required: true
+  new-spec:
+    description: "Path or HTTPS URL to updated OpenAPI specification"
+    required: true
+  working-directory:
+    description: "Repository working directory to inspect and verify"
+    required: false
+    default: "."
+  test-cmd:
+    description: "Custom test or typecheck command (auto-detected if omitted)"
+    required: false
+    default: ""
+  provider:
+    description: "LLM provider override ('groq' or 'gemini'; defaults to 'groq' if GROQ_API_KEY is set, else 'gemini')"
+    required: false
+    default: ""
+  model:
+    description: "Model override for the selected provider"
+    required: false
+    default: ""
+  base-branch:
+    description: "Target base branch for Pull Request creation"
+    required: false
+    default: ""
+  open-pr:
+    description: "Push verified migration branch and open a Pull Request"
+    required: false
+    default: "true"
+  dry-run:
+    description: "Run diff, patch, and sandbox verification without pushing or opening a PR"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used strictly for pushing the verified branch and opening the PR"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  outcome:
+    description: "Migration outcome status (NO_CHANGES, NO_IMPACT, VERIFIED, PR_CREATED, VERIFICATION_FAILED, etc.)"
+    value: ${{ steps.run_patchpr.outputs.outcome }}
+  changes-count:
+    description: "Number of breaking OpenAPI changes detected"
+    value: ${{ steps.run_patchpr.outputs.changes-count }}
+  edits-applied:
+    description: "Number of verified source edits generated"
+    value: ${{ steps.run_patchpr.outputs.edits-applied }}
+  pr-url:
+    description: "URL of the created or existing Pull Request, if opened"
+    value: ${{ steps.run_patchpr.outputs.pr-url }}
+  pr-number:
+    description: "Pull Request number, if opened"
+    value: ${{ steps.run_patchpr.outputs.pr-number }}
+  migration-branch:
+    description: "Branch name pushed with verified migration edits, if created"
+    value: ${{ steps.run_patchpr.outputs.migration-branch }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect target Python interpreter
+      shell: bash
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        TARGET_PYTHON=""
+        WORK_DIR="${INPUT_WORKING_DIRECTORY:-.}"
+        if [ -x "${WORK_DIR}/.venv/bin/python" ]; then
+          TARGET_PYTHON="${WORK_DIR}/.venv/bin/python"
+        elif [ -x "${WORK_DIR}/venv/bin/python" ]; then
+          TARGET_PYTHON="${WORK_DIR}/venv/bin/python"
+        elif [ -n "${PATCHPR_TARGET_PYTHON:-}" ] && [ -x "${PATCHPR_TARGET_PYTHON}" ]; then
+          TARGET_PYTHON="${PATCHPR_TARGET_PYTHON}"
+        else
+          TARGET_PYTHON="$(command -v python3 || command -v python || true)"
+        fi
+        if [ -n "${TARGET_PYTHON}" ]; then
+          echo "PATCHPR_TARGET_PYTHON=${TARGET_PYTHON}" >> "${GITHUB_ENV}"
+        fi
+
+    - name: Install PatchPR in isolated action virtualenv
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PATCHPR_VENV: ${{ runner.temp }}/patchpr-action-venv
+      run: |
+        BASE_PYTHON="${PATCHPR_TARGET_PYTHON:-$(command -v python3 || command -v python)}"
+        "${BASE_PYTHON}" -m venv "${PATCHPR_VENV}"
+        "${PATCHPR_VENV}/bin/pip" install -q "${ACTION_PATH}[gemini]"
+
+    - name: Run PatchPR migration and verification
+      id: run_patchpr
+      shell: bash
+      env:
+        PATCHPR_VENV: ${{ runner.temp }}/patchpr-action-venv
+        INPUT_OLD_SPEC: ${{ inputs.old-spec }}
+        INPUT_NEW_SPEC: ${{ inputs.new-spec }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_TEST_CMD: ${{ inputs.test-cmd }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
+        INPUT_OPEN_PR: ${{ inputs.open-pr }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        "${PATCHPR_VENV}/bin/python" -m patchpr.integrations.github.action_entrypoint

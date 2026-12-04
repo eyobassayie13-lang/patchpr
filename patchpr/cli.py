@@ -80,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification sandbox backend (default: 'docker'; pass '--sandbox local' explicitly for local runs)",
     )
 
+    subparsers.add_parser(
+        "action-run",
+        help="Run PatchPR in GitHub Action mode using INPUT_* / GITHUB_* environment variables",
+    )
+
     return parser
 
 
@@ -101,6 +106,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     """Main CLI execution handler."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "action-run":
+        from patchpr.integrations.github.action_entrypoint import main as action_main
+
+        return action_main()
 
     if args.command == "github-pr":
         try:

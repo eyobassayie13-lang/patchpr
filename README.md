@@ -77,7 +77,23 @@ patchpr github-pr \
 
 Remove `--dry-run` to push a `patchpr/api-migration-*` branch and open a pull request when verification succeeds.
 
-### 3. Webhook Gateway & Background Worker
+### 3. GitHub Action Usage
+
+Run PatchPR automatically inside any GitHub Actions workflow using the repository's own dependencies and test harness:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: eyob-dev/patchpr@v0.7.1
+  with:
+    old-spec: https://raw.githubusercontent.com/org/api/v1/openapi.yaml
+    new-spec: https://raw.githubusercontent.com/org/api/v2/openapi.yaml
+  env:
+    GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+```
+
+Outputs include `outcome`, `changes-count`, `edits-applied`, `pr-url`, `pr-number`, and `migration-branch`, plus a Markdown job summary in `$GITHUB_STEP_SUMMARY`.
+
+### 4. Webhook Gateway & Background Worker
 
 Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required):
 

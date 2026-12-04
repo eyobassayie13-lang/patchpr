@@ -104,7 +104,38 @@ def _has_real_npm_test(package_json: Path) -> bool:
         return False
 
 
-def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> Optional[str]:
+def _resolve_local_python_executable(
+    sandbox_path: Path,
+    repo_path: Optional[Path] = None,
+) -> str:
+    """Selects the target Python interpreter for local pytest execution.
+
+    Preserves symlinks so virtualenv site-packages/pyvenv.cfg remain active.
+    """
+    env_python = os.environ.get("PATCHPR_TARGET_PYTHON", "").strip()
+    if env_python:
+        cand = Path(env_python).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return shlex.quote(os.path.abspath(str(cand)))
+
+    search_roots = [sandbox_path]
+    if repo_path is not None and repo_path != sandbox_path:
+        search_roots.append(repo_path)
+
+    for root in search_roots:
+        for venv_dir in (".venv", "venv"):
+            cand = root / venv_dir / "bin" / "python"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return shlex.quote(os.path.abspath(str(cand)))
+
+    return shlex.quote(sys.executable)
+
+
+def detect_test_command(
+    sandbox_path: Path,
+    sandbox_mode: str = "local",
+    repo_path: Optional[Path] = None,
+) -> Optional[str]:
     """Auto-detects the appropriate test/typecheck command, or None if no harness is found."""
     mode = resolve_sandbox_mode(sandbox_mode)
 
@@ -134,7 +165,7 @@ def detect_test_command(sandbox_path: Path, sandbox_mode: str = "local") -> Opti
             # Never emit bare `npx tsc --noEmit` or fall through to Python tests on TS repos
             return None
 
-    py_bin = "python" if mode == "docker" else sys.executable
+    py_bin = "python" if mode == "docker" else _resolve_local_python_executable(sandbox_path, repo_path=repo_path)
 
     # 2. Python project indicators
     if (
@@ -356,11 +387,12 @@ def _detect_root_monorepo_command(
     sandbox_path: Path,
     subdirs: dict[str, Path],
     mode: str,
+    repo_path: Optional[Path] = None,
 ) -> Optional[str]:
     """Detects a root-level test/typecheck command in a monorepo without descending into child subprojects."""
     has_node_root = (sandbox_path / "tsconfig.json").exists() or (sandbox_path / "package.json").exists()
     if has_node_root:
-        node_cmd = detect_test_command(sandbox_path, sandbox_mode=mode)
+        node_cmd = detect_test_command(sandbox_path, sandbox_mode=mode, repo_path=repo_path)
         if node_cmd:
             return node_cmd
 
@@ -373,7 +405,7 @@ def _detect_root_monorepo_command(
         or _has_python_test_files(sandbox_path, exclude_roots=set(subdirs.values()))
     )
     if has_py_root:
-        py_bin = "python" if mode == "docker" else sys.executable
+        py_bin = "python" if mode == "docker" else _resolve_local_python_executable(sandbox_path, repo_path=repo_path)
         ignore_args = [
             f"--ignore={shlex.quote(rel)}"
             for rel in sorted(subdirs.keys())
@@ -390,6 +422,7 @@ def detect_verifiers(
     sandbox_path: Path,
     targets: Optional[list[CodeTarget]] = None,
     sandbox_mode: str = "local",
+    repo_path: Optional[Path] = None,
 ) -> list[tuple[str, Path, str]]:
     """Detects verification commands from .patchpr.yaml or root + subprojects in a repository.
 
@@ -404,16 +437,17 @@ def detect_verifiers(
 
     verifiers: list[tuple[str, Path, str]] = []
     if subdirs:
-        root_cmd = _detect_root_monorepo_command(sandbox_path, subdirs, mode)
+        root_cmd = _detect_root_monorepo_command(sandbox_path, subdirs, mode, repo_path=repo_path)
         if root_cmd:
             verifiers.append((".", sandbox_path, root_cmd))
         for k in sorted(subdirs.keys()):
-            cmd = detect_test_command(subdirs[k], sandbox_mode=mode)
+            sub_repo = (repo_path / k) if repo_path is not None else None
+            cmd = detect_test_command(subdirs[k], sandbox_mode=mode, repo_path=sub_repo)
             if cmd:
                 verifiers.append((k, subdirs[k], cmd))
         return _dedupe_verifiers(verifiers)
 
-    root_cmd = detect_test_command(sandbox_path, sandbox_mode=mode)
+    root_cmd = detect_test_command(sandbox_path, sandbox_mode=mode, repo_path=repo_path)
     return _dedupe_verifiers([(".", sandbox_path, root_cmd)] if root_cmd else [])
 
 
@@ -657,7 +691,12 @@ def verify_in_sandbox(
                     used_profile = any(
                         (sandbox_path / fname).exists() for fname in (".patchpr.yaml", ".patchpr.yml")
                     )
-                    verifiers = detect_verifiers(sandbox_path, targets=active_targets, sandbox_mode=mode)
+                    verifiers = detect_verifiers(
+                        sandbox_path,
+                        targets=active_targets,
+                        sandbox_mode=mode,
+                        repo_path=resolved_repo,
+                    )
                     subdirs = (
                         {}
                         if used_profile

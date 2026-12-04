@@ -1,7 +1,7 @@
 """Job inspection and manual enqueue endpoints for PatchPR (Milestone 2C-2)."""
 
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator

@@ -25,3 +25,4 @@ Follow `docs/architecture/system_architecture_blueprint.md`.
 4. Keep `tree-sitter` compliant with modern `>=0.22` Python bindings (`Language(tspython.language())`, `Parser(lang)`).
 5. Always verify changes by running pytest (and TypeScript checks tsc --noEmit / npm test when modifying TS fixtures or verifiers) before marking any task complete.
 6. Outbound HTTP calls via httpx must enforce IPv4 (local_address="0.0.0.0") and explicit timeouts (30–90s) to prevent IPv6 socket hangs.
+7. Python 3.12 compatibility: Every type used in annotations (Any, Optional, etc.) must be explicitly imported at module top—do not rely on Python 3.14 PEP 649 deferred evaluation.

@@ -1118,7 +1118,14 @@ def verify_in_sandbox(
                 resolved_repo,
             )
             apply_errors.extend(real_policy_errors)
-            real_applied = apply_edits_safely(resolved_repo, real_valid_edits, errors=apply_errors)
+            # All-or-nothing: the customer's repository is never left partially patched.
+            real_applied = (
+                []
+                if real_policy_errors
+                else apply_edits_safely(
+                    resolved_repo, real_valid_edits, errors=apply_errors, atomic=True
+                )
+            )
         except Exception as exc:
             apply_errors.append(str(exc))
             real_applied = []

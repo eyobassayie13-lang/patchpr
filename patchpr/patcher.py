@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any, Optional
 
@@ -1221,6 +1222,30 @@ def validate_patch_policy(
     return accepted, violations
 
 
+def _commit_staged_files(staged: dict[Path, str], originals: dict[Path, str]) -> None:
+    """Writes staged contents via temp file + os.replace; restores earlier files if any write fails."""
+    written: list[Path] = []
+    try:
+        for path, content in staged.items():
+            if content == originals.get(path):
+                continue
+            tmp = path.with_name(f".{path.name}.patchpr-{os.getpid()}.tmp")
+            try:
+                tmp.write_text(content, encoding="utf-8")
+                shutil.copymode(path, tmp)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            written.append(path)
+    except Exception:
+        for path in written:
+            try:
+                path.write_text(originals[path], encoding="utf-8")
+            except OSError:
+                pass
+        raise
+
+
 def apply_edits_safely(
     work_dir: Path,
     edits: list[PatchEdit],
@@ -1230,14 +1255,23 @@ def apply_edits_safely(
     max_modified_files: Optional[int] = None,
     max_replacement_lines: Optional[int] = None,
     max_total_changed_lines: Optional[int] = None,
+    atomic: bool = False,
 ) -> list[PatchEdit]:
     """Applies search/replace blocks after deterministic patch policy validation and unique match checks.
 
     Skips or raises on policy violations, ambiguous (>1), or missing (0) search blocks.
     Falls back to a single indentation/whitespace-normalized match if exact match fails.
     Optionally records unapplied edit and policy violation errors into the errors list.
+
+    Edits are staged in memory and written only after every edit has been processed, so a
+    strict failure leaves the tree untouched. With atomic=True, any policy violation or
+    unapplied edit means nothing is written and [] is returned. Files are replaced via a
+    temp file + rename, and earlier files are restored if a later write fails.
     """
     applied: list[PatchEdit] = []
+    staged: dict[Path, str] = {}
+    originals: dict[Path, str] = {}
+    failed = False
     work_path = Path(work_dir).resolve()
 
     valid_edits, policy_errors = validate_patch_policy(
@@ -1249,6 +1283,7 @@ def apply_edits_safely(
         max_total_changed_lines=max_total_changed_lines,
     )
     if policy_errors:
+        failed = True
         if errors is not None:
             errors.extend(policy_errors)
         if strict:
@@ -1259,6 +1294,7 @@ def apply_edits_safely(
 
         if not target_file.is_file():
             err = f"File not found: {edit.file_path}"
+            failed = True
             if errors is not None:
                 errors.append(err)
             if strict:
@@ -1267,18 +1303,22 @@ def apply_edits_safely(
 
         if not edit.search_block:
             err = f"Empty search block for {edit.file_path}"
+            failed = True
             if errors is not None:
                 errors.append(err)
             if strict:
                 raise ValueError(err)
             continue
 
-        content = target_file.read_text(encoding="utf-8")
+        if target_file not in staged:
+            originals[target_file] = target_file.read_text(encoding="utf-8")
+            staged[target_file] = originals[target_file]
+        content = staged[target_file]
         count = content.count(edit.search_block)
 
         if count == 1:
             new_content = content.replace(edit.search_block, edit.replace_block, 1)
-            target_file.write_text(new_content, encoding="utf-8")
+            staged[target_file] = new_content
             applied.append(edit)
             continue
 
@@ -1317,11 +1357,12 @@ def apply_edits_safely(
                     adapted_text += "\n"
 
                 new_content = content.replace(matched_text, adapted_text, 1)
-                target_file.write_text(new_content, encoding="utf-8")
+                staged[target_file] = new_content
                 applied.append(edit)
                 continue
             elif len(fallback_matches) > 1:
                 err = f"Ambiguous search block ({len(fallback_matches)} normalized matches) in {edit.file_path}:\n{edit.search_block}"
+                failed = True
                 if errors is not None:
                     errors.append(err)
                 if strict:
@@ -1329,6 +1370,7 @@ def apply_edits_safely(
                 continue
 
             err = f"Search block not found in {edit.file_path}:\n{edit.search_block}"
+            failed = True
             if errors is not None:
                 errors.append(err)
             if strict:
@@ -1337,10 +1379,14 @@ def apply_edits_safely(
 
         # count > 1
         err = f"Ambiguous search block ({count} matches) in {edit.file_path}:\n{edit.search_block}"
+        failed = True
         if errors is not None:
             errors.append(err)
         if strict:
             raise ValueError(err)
         continue
 
+    if atomic and failed:
+        return []
+    _commit_staged_files(staged, originals)
     return applied

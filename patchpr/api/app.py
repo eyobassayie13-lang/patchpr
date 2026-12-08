@@ -4,8 +4,6 @@ from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Optional
 
-from dotenv import find_dotenv, load_dotenv
-
 try:
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
@@ -16,6 +14,7 @@ except ImportError as exc:
     ) from exc
 
 from patchpr import __version__
+from patchpr.env import load_entrypoint_dotenv
 
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.tenants import router as tenants_router
@@ -25,12 +24,6 @@ from patchpr.jobs.manager import JobManager
 from patchpr.storage.database import Database
 from patchpr.storage.migrations import check_database_readiness
 from patchpr.storage.repositories import JobRepository
-
-_cwd_dotenv = find_dotenv(usecwd=True)
-if _cwd_dotenv:
-    load_dotenv(_cwd_dotenv)
-else:
-    load_dotenv()
 
 MAX_JOBS_BODY_BYTES = 1 * 1024 * 1024
 MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024
@@ -154,6 +147,7 @@ def create_app(
     allowed_repos: Optional[Iterable[str]] = None,
     key_validator: Optional[Callable[[str, str], bool]] = None,
     key_vault: Optional[Any] = None,
+    repo_access_verifier: Optional[Callable[[str, list[str]], bool]] = None,
 ) -> FastAPI:
     """Creates a configured FastAPI instance with isolated DB and secret injection."""
     owns_db = db is None
@@ -187,6 +181,7 @@ def create_app(
     fastapi_app.state.webhook_rate_limit_per_min = webhook_rate_limit_per_min
     fastapi_app.state.key_validator = key_validator
     fastapi_app.state.key_vault = key_vault
+    fastapi_app.state.repo_access_verifier = repo_access_verifier
     fastapi_app.state.rate_limiter = (
         SlidingWindowRateLimiter(limit_per_minute=rate_limit_per_min)
         if rate_limit_per_min is not None
@@ -257,4 +252,18 @@ def create_app(
     return fastapi_app
 
 
-app = create_app()
+_server_app: Optional[FastAPI] = None
+
+
+def __getattr__(name: str) -> Any:
+    """Builds the ASGI server app on first access (`uvicorn patchpr.api.app:app`).
+
+    Lazy so that importing create_app (tests, embedding) never reads a .env file.
+    """
+    global _server_app
+    if name == "app":
+        if _server_app is None:
+            load_entrypoint_dotenv()
+            _server_app = create_app()
+        return _server_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

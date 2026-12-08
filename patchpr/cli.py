@@ -6,8 +6,7 @@ import os
 import sys
 from typing import Iterator, Optional
 
-from dotenv import find_dotenv, load_dotenv
-
+from patchpr.env import load_entrypoint_dotenv
 from patchpr.integrations.github.client import redact_secret, resolve_github_token
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.models import GitHubMigrationResult, GitHubRunStatus, MigrationOutcome
@@ -90,11 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _resolve_github_token() -> Optional[str]:
     """Resolves GitHub token from GITHUB_TOKEN or exchanges GitHub App credentials."""
-    cwd_dotenv = find_dotenv(usecwd=True)
-    if cwd_dotenv:
-        load_dotenv(cwd_dotenv)
-    else:
-        load_dotenv()
+    load_entrypoint_dotenv()
 
     token, source = resolve_github_token(allow_missing=True)
     if source == "github_app":
@@ -104,6 +99,7 @@ def _resolve_github_token() -> Optional[str]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Main CLI execution handler."""
+    load_entrypoint_dotenv()
     parser = build_parser()
     args = parser.parse_args(argv)
 

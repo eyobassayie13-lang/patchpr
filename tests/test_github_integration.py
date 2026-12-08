@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -508,29 +509,21 @@ def test_dotenv_loading_and_tilde_key_path_expansion(
     monkeypatch.setattr(GitHubAppAuth, "get_installation_access_token", fake_exchange)
 
     try:
-        token, source = resolve_github_token()
-        assert token == "ghs_minted_from_dotenv_token"
-        assert source == "github_app"
+        # Phase 1 (finding 11): the library function reads the process environment only;
+        # .env loading moved to entry points, so the cwd .env must NOT be picked up here.
+        with pytest.raises(RuntimeError):
+            resolve_github_token()
+        assert "GITHUB_APP_ID" not in os.environ
+        assert seen == {}
+
+        # The CLI entry point loads the cwd .env, expands ~ in the key path, and prints progress
+        cli_token = _resolve_github_token()
+        assert cli_token == "ghs_minted_from_dotenv_token"
         assert seen["app_id"] == "554433"
         assert seen["installation_id"] == "998877"
         assert seen["private_key_pem"] == priv_pem
-
-        # Also verify CLI helper resolves via .env and ~ expansion and prints progress line
-        for var in (
-            "GITHUB_TOKEN",
-            "GITHUB_APP_ID",
-            "GITHUB_APP_INSTALLATION_ID",
-            "GITHUB_APP_PRIVATE_KEY",
-            "GITHUB_APP_PRIVATE_KEY_PATH",
-        ):
-            monkeypatch.delenv(var, raising=False)
-
-        cli_token = _resolve_github_token()
-        assert cli_token == "ghs_minted_from_dotenv_token"
         assert "🔑 Authenticated via GitHub App installation" in capsys.readouterr().out
     finally:
-        import os
-
         for var in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
             os.environ.pop(var, None)
 

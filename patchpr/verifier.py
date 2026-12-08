@@ -29,6 +29,7 @@ from patchpr.models import (
     validate_verification_command,
 )
 from patchpr.patcher import (
+    _is_forbidden_or_sensitive_path,
     apply_edits_safely,
     generate_patches,
     resolve_contained_path,
@@ -40,6 +41,7 @@ from patchpr.sandbox.executor import (
     LocalSubprocessExecutor,
     SandboxExecutor,
     _build_sandbox_env,
+    _redact_secrets,
     create_executor,
     resolve_sandbox_mode,
 )
@@ -501,18 +503,57 @@ def _compute_unified_diff(original_repo: Path, sandbox_repo: Path, edits: list[P
     return "".join(diff_chunks)
 
 
+MAX_REFERENCED_FILE_CHARS = 8 * 1024
+MAX_REFERENCED_TOTAL_CHARS = 32 * 1024
+_SENSITIVE_NAME_RE = re.compile(
+    r"secret|credential|passw|token|private[_-]?key|api[_-]?key|apikey", re.IGNORECASE
+)
+_SENSITIVE_FILENAMES = frozenset({"settings.py", "local_settings.py"})
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"""(?P<key>["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(?P<q>["'])[^"'\n]*(?P=q)""",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_context_file(rel_posix: str) -> bool:
+    """True for files that must never be sent to an AI provider as retry context."""
+    if _is_forbidden_or_sensitive_path(rel_posix):
+        return True
+    name = Path(rel_posix).name.lower()
+    return name in _SENSITIVE_FILENAMES or bool(_SENSITIVE_NAME_RE.search(name))
+
+
+def _redact_context_text(text: str) -> str:
+    """Redacts runtime secrets, token patterns, and literal secret assignments from file context."""
+    redacted = _redact_secrets(text)
+    return _SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group('key')}{m.group('q')}[REDACTED]{m.group('q')}", redacted)
+
+
+def _cap_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[truncated {len(text) - limit} chars]..."
+
+
 def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str, str]:
-    """Finds repo files mentioned in compiler/test/edit errors and reads their content/failing snippet."""
+    """Finds repo files mentioned in compiler/test/edit errors and returns bounded, redacted context.
+
+    Sensitive files (env, keys, lockfiles, CI config, secret/credential/settings names) are skipped.
+    Each file contributes at most MAX_REFERENCED_FILE_CHARS and the total is capped at
+    MAX_REFERENCED_TOTAL_CHARS, because this text is sent to an external AI provider.
+    """
     found_files: dict[str, str] = {}
     repo_resolved = repo_dir.resolve()
 
     # Match file paths (including file:// URIs, .mjs/.js/.ts/.py, etc.) and optional line numbers
     # e.g. file:///.../tests/client.test.mjs:53:10, src/types.ts:15:3, File "app.py", line 42, src/types.ts(15,3)
+    # Longer extensions come first and the extension must end the token, so 'x.json' is never read as 'x.js'.
     pattern = re.compile(
-        r"""(?:file://)?([a-zA-Z0-9_\-./\\]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|json))(?:(?::|\(|\",\s+line\s+)(\d+))?""",
+        r"""(?:file://)?([a-zA-Z0-9_\-./\\]+\.(?:json|jsx|mjs|cjs|js|tsx|ts|py))(?![A-Za-z0-9_])(?:(?::|\(|\",\s+line\s+)(\d+))?""",
         re.IGNORECASE,
     )
 
+    total_chars = 0
     for match in pattern.finditer(error_text):
         raw_path = match.group(1)
         line_str = match.group(2)
@@ -535,30 +576,41 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
         except (ValueError, OSError):
             continue
 
-        if target.is_file():
-            try:
-                rel_name = target.relative_to(repo_resolved).as_posix()
-            except ValueError:
-                continue
+        if not target.is_file():
+            continue
+        try:
+            rel_name = target.relative_to(repo_resolved).as_posix()
+        except ValueError:
+            continue
+        if _is_sensitive_context_file(rel_name):
+            continue
 
-            try:
-                all_lines = target.read_text(encoding="utf-8").splitlines()
-                if line_num and 1 <= line_num <= len(all_lines):
-                    start_line = max(1, line_num - 15)
-                    end_line = min(len(all_lines), line_num + 15)
-                    formatted_lines = [
-                        f"{'>>> ' if i == line_num else '    '}{i:4d} | {all_lines[i - 1]}"
-                        for i in range(start_line, end_line + 1)
-                    ]
-                    content = (
-                        f"[Failing Line {line_num} (lines {start_line}-{end_line})]:\n"
-                        + "\n".join(formatted_lines)
-                    )
-                    found_files[rel_name] = content
-                elif rel_name not in found_files:
-                    found_files[rel_name] = target.read_text(encoding="utf-8")
-            except OSError:
-                pass
+        try:
+            all_lines = target.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if line_num and 1 <= line_num <= len(all_lines):
+            start_line = max(1, line_num - 15)
+            end_line = min(len(all_lines), line_num + 15)
+            formatted_lines = [
+                f"{'>>> ' if i == line_num else '    '}{i:4d} | {all_lines[i - 1]}"
+                for i in range(start_line, end_line + 1)
+            ]
+            content = (
+                f"[Failing Line {line_num} (lines {start_line}-{end_line})]:\n"
+                + "\n".join(formatted_lines)
+            )
+        elif rel_name not in found_files:
+            content = "\n".join(all_lines)
+        else:
+            continue
+
+        content = _cap_text(_redact_context_text(content), MAX_REFERENCED_FILE_CHARS)
+        previous = len(found_files.get(rel_name, ""))
+        if total_chars - previous + len(content) > MAX_REFERENCED_TOTAL_CHARS:
+            continue
+        total_chars += len(content) - previous
+        found_files[rel_name] = content
 
     return found_files
 

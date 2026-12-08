@@ -67,6 +67,7 @@ def run_github_pr_migration(
     run_id: Optional[str] = None,
     creds: Optional[ProviderCredentials] = None,
     installation_id: Optional[str] = None,
+    require_installation: bool = False,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -102,19 +103,24 @@ def run_github_pr_migration(
             error_message=redact_secret(str(exc)),
         )
 
-    resolved_token = token
-    if not resolved_token and client is not None and client.token:
+    explicit_installation = (
+        str(installation_id).strip() if installation_id is not None else ""
+    )
+    strict_installation = require_installation or bool(explicit_installation)
+
+    # In strict mode the token is always minted for exactly this installation;
+    # caller-supplied or ambient platform tokens are never trusted.
+    resolved_token = None if strict_installation else token
+    if not strict_installation and not resolved_token and client is not None and client.token:
         resolved_token = client.token
 
     if not resolved_token:
         try:
-            if installation_id is not None:
-                resolved_token, auth_source = resolve_github_token(
-                    allow_missing=False,
-                    installation_id=installation_id,
-                )
-            else:
-                resolved_token, auth_source = resolve_github_token(allow_missing=False)
+            resolved_token, auth_source = resolve_github_token(
+                allow_missing=False,
+                installation_id=explicit_installation or None,
+                strict_installation=strict_installation,
+            )
             if auth_source == "github_app":
                 print("🔑 Authenticated via GitHub App installation", flush=True)
         except Exception as exc:
@@ -130,6 +136,9 @@ def run_github_pr_migration(
     secrets_to_redact = secrets_for_redaction(resolved_token)
     if creds is not None:
         secrets_to_redact.extend(creds.secrets())
+    if strict_installation:
+        # A caller-supplied client may carry other credentials in its default headers.
+        client = None
     owns_client = client is None
     if client is not None and not getattr(client, "token", None) and resolved_token:
         client.token = resolved_token

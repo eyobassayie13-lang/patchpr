@@ -15,9 +15,8 @@ import time
 from typing import Any, Callable, Optional
 import uuid
 
-from dotenv import find_dotenv, load_dotenv
-
 from patchpr.differ import compute_spec_sha256
+from patchpr.env import load_entrypoint_dotenv
 from patchpr.integrations.github import client as _gh_client
 from patchpr.integrations.github import pull_requests as _gh_pull_requests
 from patchpr.integrations.github.runner import run_github_pr_migration
@@ -49,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., GitHubMigrationResult]
 DEFAULT_WORKER_CONCURRENCY = 1
+TENANT_INSTALLATION_REQUIRED_MSG = (
+    "Tenant job has no GitHub App installation; platform credentials are never used for tenant jobs."
+)
 
 
 def resolve_worker_concurrency(concurrency: Optional[int] = None) -> int:
@@ -188,6 +190,10 @@ class MigrationWorker:
             accepts_var_kw or "installation_id" in sig.parameters
         ):
             kwargs["installation_id"] = job.installation_id
+        if job.tenant_id:
+            if not (accepts_var_kw or "require_installation" in sig.parameters):
+                raise RuntimeError("Runner cannot enforce tenant installation scoping")
+            kwargs["require_installation"] = True
         if lease_check is not None and (accepts_var_kw or "lease_check" in sig.parameters):
             kwargs["lease_check"] = lease_check
         if accepts_var_kw or "on_specs_fetched" in sig.parameters:
@@ -301,9 +307,11 @@ class MigrationWorker:
         if not lease_check():
             raise LeaseLostError("Worker lease lost before pull request creation; aborting.")
 
-        if job.installation_id:
+        if job.installation_id or job.tenant_id:
             token, _ = _gh_client.resolve_github_token(
-                allow_missing=True, installation_id=job.installation_id
+                allow_missing=False,
+                installation_id=job.installation_id,
+                strict_installation=True,
             )
         else:
             token, _ = _gh_client.resolve_github_token(allow_missing=True)
@@ -514,6 +522,22 @@ class MigrationWorker:
     ) -> Optional[MigrationJob]:
         """Executes a previously claimed job with per-claim fencing token and lease heartbeat."""
         claim_token = job.claim_token or ""
+        if job.tenant_id and not (job.installation_id or "").strip():
+            # Tenant jobs must never fall back to platform-wide GitHub credentials.
+            logger.warning(
+                "Worker %s refused tenant job %s: no GitHub installation", self.worker_id, job.id
+            )
+            try:
+                return self.manager.mark_failed(
+                    job.id,
+                    stage="auth",
+                    error_message=TENANT_INSTALLATION_REQUIRED_MSG,
+                    expected_claimed_by=self.worker_id,
+                    expected_claim_token=claim_token,
+                    now=claim_now,
+                )
+            except Exception:
+                return None
         hb_stop = threading.Event()
         lease_lost = threading.Event()
         interval = (
@@ -851,11 +875,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint for running the PatchPR background worker."""
-    cwd_dotenv = find_dotenv(usecwd=True)
-    if cwd_dotenv:
-        load_dotenv(cwd_dotenv)
-    else:
-        load_dotenv()
+    load_entrypoint_dotenv()
 
     args = build_parser().parse_args(argv)
     db = Database(db_path=args.db_path) if args.db_path else Database.from_env()

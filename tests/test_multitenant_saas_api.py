@@ -29,6 +29,20 @@ from patchpr.storage.repositories import JobRepository
 ADMIN_KEY = "admin_platform_secret_key_001"
 WEBHOOK_SECRET = "whsec_multitenant_test_secret_001"
 
+# Phase 1: repo registration now verifies the repo belongs to the tenant's own GitHub App
+# installation. Tests have no network, so they inject this offline allowlist instead.
+_INSTALLATION_REPOS = {
+    "1001": {"org-a/api", "org-a/client"},
+    "1002": {"org-b/api", "org-b/client"},
+    "555111": {"acme/api-spec", "acme/client-sdk"},
+    "4242": {"acme/purge-repo"},
+}
+
+
+def _stub_repo_access(installation_id: str, full_names: list[str]) -> bool:
+    allowed = _INSTALLATION_REPOS.get(str(installation_id), set())
+    return all(name.lower() in allowed for name in full_names)
+
 
 def _make_master_key_b64() -> str:
     return base64.b64encode(os.urandom(32)).decode("ascii")
@@ -81,6 +95,7 @@ def test_tenant_creation_hashed_api_key_and_cross_tenant_job_isolation(
     db = Database(db_path=tmp_path / "mt_isolation.db")
     app = create_app(
         db=db,
+        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         rate_limit_per_min=12,
@@ -232,6 +247,7 @@ def test_write_only_byok_key_lifecycle_and_live_validation_rejection(
 
     app = create_app(
         db=db,
+        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         key_validator=fake_validator,
@@ -242,7 +258,7 @@ def test_write_only_byok_key_lifecycle_and_live_validation_rejection(
             t_resp = client.post(
                 "/tenants",
                 headers=_auth(ADMIN_KEY),
-                json={"name": "Key Lifecycle Tenant", "slug": "key-lifecycle"},
+                json={"name": "Key Lifecycle Tenant", "slug": "key-lifecycle", "github_installation_id": "4241"},
             )
             assert t_resp.status_code == 201
             tid = t_resp.json()["id"]
@@ -330,6 +346,7 @@ def test_webhook_per_installation_routing_repo_ownership_and_daily_quota(
     db = Database(db_path=tmp_path / "webhook_mt.db")
     app = create_app(
         db=db,
+        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         webhook_rate_limit_per_min=4,
@@ -553,6 +570,7 @@ def test_data_deletion_purges_job_events_and_tenant_cascade(
     db = Database(db_path=db_file)
     app = create_app(
         db=db,
+        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         key_validator=lambda _p, _k: True,
@@ -563,7 +581,7 @@ def test_data_deletion_purges_job_events_and_tenant_cascade(
             t_resp = client.post(
                 "/tenants",
                 headers=_auth(ADMIN_KEY),
-                json={"name": "Purge Tenant", "slug": "purge-tenant"},
+                json={"name": "Purge Tenant", "slug": "purge-tenant", "github_installation_id": "4242"},
             )
             assert t_resp.status_code == 201
             tid = t_resp.json()["id"]

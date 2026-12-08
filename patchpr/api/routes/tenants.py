@@ -55,7 +55,8 @@ class CreateTenantRequest(BaseModel):
 
     name: str
     slug: Optional[str] = None
-    github_installation_id: Optional[str] = None
+    # Required: tenant jobs only ever run with this installation's scoped token.
+    github_installation_id: str
     daily_job_limit: int = Field(default=50, ge=1, le=100_000)
     max_tokens_per_job: int = Field(default=32000, ge=1, le=10_000_000)
 
@@ -67,7 +68,15 @@ class CreateTenantRequest(BaseModel):
             raise ValueError("name must be non-empty")
         return cleaned
 
-    @field_validator("slug", "github_installation_id")
+    @field_validator("github_installation_id", mode="before")
+    @classmethod
+    def _validate_installation_id(cls, value: Any) -> str:
+        cleaned = str(value).strip() if value is not None else ""
+        if not cleaned.isdigit() or not cleaned.isascii():
+            raise ValueError("github_installation_id must be a numeric GitHub App installation id")
+        return cleaned
+
+    @field_validator("slug")
     @classmethod
     def _validate_optional_str(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -177,18 +186,58 @@ def _require_tenant_exists(request: Request, tenant_id: str) -> dict[str, Any]:
     return tenant
 
 
-@router.post("", response_model=CreateTenantResponse, status_code=status.HTTP_201_CREATED)
-def create_tenant(
-    request: Request,
-    body: CreateTenantRequest,
-    auth: AuthContext = Depends(require_rate_limit),
-) -> CreateTenantResponse:
-    """Creates a tenant workspace and returns a one-time ppr_tnt_ API key (admin only)."""
+TENANT_INSTALLATION_REQUIRED = "tenant_github_installation_required"
+
+
+def require_tenant_installation(tenant: dict[str, Any]) -> str:
+    """Returns the tenant's GitHub App installation id, or raises 409 if it has none."""
+    installation_id = str(tenant.get("github_installation_id") or "").strip()
+    if not installation_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=TENANT_INSTALLATION_REQUIRED,
+        )
+    return installation_id
+
+
+def _verify_repo_access(request: Request, installation_id: str, full_names: list[str]) -> None:
+    """Fails closed unless every repo is accessible to the tenant's own GitHub App installation."""
+    verifier = getattr(request.app.state, "repo_access_verifier", None)
+    if verifier is None:
+        from patchpr.integrations.github.client import installation_repository_access
+
+        verifier = installation_repository_access
+    try:
+        allowed = bool(verifier(installation_id, full_names))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="repository_access_check_unavailable",
+        ) from exc
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="repository_not_in_installation",
+        )
+
+
+def _require_admin(auth: AuthContext = Depends(require_rate_limit)) -> AuthContext:
+    """Dependency, so non-admins get 403 before the request body is validated."""
     if not auth.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required to create tenants",
         )
+    return auth
+
+
+@router.post("", response_model=CreateTenantResponse, status_code=status.HTTP_201_CREATED)
+def create_tenant(
+    request: Request,
+    body: CreateTenantRequest,
+    auth: AuthContext = Depends(_require_admin),
+) -> CreateTenantResponse:
+    """Creates a tenant workspace and returns a one-time ppr_tnt_ API key (admin only)."""
 
     raw_api_key = f"ppr_tnt_{secrets.token_hex(16)}"
     api_key_hash = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()
@@ -316,7 +365,10 @@ def register_tenant_repository(
 ) -> dict[str, Any]:
     """Registers a monitored repository scoped strictly to tenant_id."""
     require_tenant_access(tenant_id, auth)
-    _require_tenant_exists(request, tenant_id)
+    tenant = _require_tenant_exists(request, tenant_id)
+    installation_id = require_tenant_installation(tenant)
+    repos_to_check = list(dict.fromkeys([body.full_name, body.target_repo or body.full_name]))
+    _verify_repo_access(request, installation_id, repos_to_check)
     repo = resolve_job_manager(request).repository
     try:
         return repo.create_tenant_repository(

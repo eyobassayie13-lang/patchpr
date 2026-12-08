@@ -515,7 +515,6 @@ def test_groq_fallback_on_transient_errors_and_ipv4(monkeypatch, capsys):
 def test_default_provider_selection_logic(monkeypatch):
     """Test PATCHPR_PROVIDER defaults to groq if GROQ_API_KEY present, else gemini."""
     _stub_gemini_if_missing(monkeypatch)
-    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_live_key")
     monkeypatch.setenv("GEMINI_API_KEY", "gemini_key")
@@ -566,7 +565,6 @@ def test_groq_chain_fallback_to_gemini_on_transient_errors(monkeypatch):
     import httpx
 
     _stub_gemini_if_missing(monkeypatch)
-    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GEMINI_API_KEY", "gemini_test_key")
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
@@ -1164,7 +1162,6 @@ def test_generate_patches_empty_and_missing_api_key(monkeypatch):
     assert generate_patches([], []) == []
 
     # Missing API key raises ValueError when client is None
-    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.setenv("PATCHPR_PROVIDER", "gemini")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     target = CodeTarget(
@@ -1870,7 +1867,6 @@ def test_groq_429_retry_after_parsing_and_pacing(monkeypatch):
     assert _parse_groq_retry_after("Generic internal error") is None
 
     # 2. Pacing retry execution: wait <= 15s retries 120b once with sleep(wait + 0.5)
-    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
     monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)
@@ -2019,7 +2015,6 @@ def test_groq_400_json_validate_failed_recovery(monkeypatch):
     import httpx
 
     reset_sticky_model()
-    monkeypatch.setattr("patchpr.patcher._load_env_if_present", lambda: None)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.delenv("PATCHPR_MODEL", raising=False)
     monkeypatch.delenv("PATCHPR_PROVIDER", raising=False)

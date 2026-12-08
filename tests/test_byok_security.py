@@ -270,7 +270,10 @@ def test_failed_tenant_key_never_falls_back_to_platform_env_key_and_marks_invali
     repo.init_schema()
 
     try:
-        tenant = repo.create_tenant("Acme Tenant", slug="acme-tenant")
+        # Phase 1: tenant jobs require a GitHub installation; set one so the provider-auth path is reached.
+        tenant = repo.create_tenant(
+            "Acme Tenant", slug="acme-tenant", github_installation_id="31001"
+        )
         bad_tenant_key = "gsk_tenant_bad_key_4010"
         repo.save_tenant_provider_key(tenant["id"], "groq", bad_tenant_key, vault=vault)
 
@@ -281,6 +284,7 @@ def test_failed_tenant_key_never_falls_back_to_platform_env_key_and_marks_invali
             old_spec_source="https://example.com/v1.json",
             new_spec_source="https://example.com/v2.json",
             tenant_id=tenant["id"],
+            installation_id="31001",
         )
 
         repo_dir = tmp_path / "target_repo"
@@ -380,7 +384,9 @@ def test_tenant_key_never_appears_in_repr_job_events_logs_or_api_responses(
     repo.init_schema()
 
     try:
-        tenant = repo.create_tenant("Leak Check Tenant", slug="leak-check")
+        tenant = repo.create_tenant(
+            "Leak Check Tenant", slug="leak-check", github_installation_id="31002"
+        )
         saved_meta = repo.save_tenant_provider_key(
             tenant["id"], "groq", raw_secret, vault=vault
         )
@@ -408,6 +414,7 @@ def test_tenant_key_never_appears_in_repr_job_events_logs_or_api_responses(
             old_spec_source="https://example.com/v1.json",
             new_spec_source="https://example.com/v2.json",
             tenant_id=tenant["id"],
+            installation_id="31002",
         )
 
         repo_dir = tmp_path / "leak_repo"
@@ -498,7 +505,9 @@ def test_tenant_without_active_key_fails_fast_and_model_allowlist_enforced(
     repo.init_schema()
 
     try:
-        tenant = repo.create_tenant("Empty Tenant", slug="empty-tenant")
+        tenant = repo.create_tenant(
+            "Empty Tenant", slug="empty-tenant", github_installation_id="31003"
+        )
         with pytest.raises(ValueError, match="ALLOWED_TENANT_MODELS"):
             repo.save_tenant_provider_key(
                 tenant["id"],
@@ -517,6 +526,7 @@ def test_tenant_without_active_key_fails_fast_and_model_allowlist_enforced(
             old_spec_source="https://example.com/v1.json",
             new_spec_source="https://example.com/v2.json",
             tenant_id=tenant["id"],
+            installation_id="31003",
         )
 
         def fail_if_called(**kwargs):

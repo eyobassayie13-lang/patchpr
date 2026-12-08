@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from pydantic import BaseModel, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
+from patchpr.api.routes.tenants import require_tenant_installation
 from patchpr.api.security.auth import AuthContext
 from patchpr.api.security.rate_limit import require_rate_limit
 from patchpr.models import (
@@ -203,6 +204,7 @@ def create_job(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Tenant '{auth.tenant_id}' not found",
             )
+        installation_id = require_tenant_installation(tenant)
         registered_repo = manager.repository.find_tenant_repository(
             tenant["id"],
             body.repo_slug,
@@ -220,7 +222,6 @@ def create_job(
                 detail="Tenant daily job limit exceeded",
             )
         tenant_id = str(tenant["id"])
-        installation_id = tenant.get("github_installation_id")
     else:
         allowed_repos = _resolve_allowed_repos(request)
         if allowed_repos is not None and body.repo_slug.lower() not in allowed_repos:

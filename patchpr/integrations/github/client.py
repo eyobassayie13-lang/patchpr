@@ -11,7 +11,6 @@ import time
 from typing import Any, Optional
 from urllib.parse import ParseResult, unquote, urljoin, urlparse
 
-from dotenv import find_dotenv, load_dotenv
 import httpx
 
 from patchpr.models import is_disallowed_ip, validate_https_url_syntax
@@ -166,26 +165,29 @@ def resolve_github_token(
     auth_client: Optional[httpx.Client] = None,
     allow_missing: bool = False,
     installation_id: Optional[str] = None,
+    strict_installation: bool = False,
 ) -> tuple[Optional[str], str]:
-    """Loads .env and resolves a GitHub token from GITHUB_TOKEN or GitHub App credentials.
+    """Resolves a GitHub token from GITHUB_TOKEN or GitHub App credentials.
 
-    When installation_id is explicitly provided and GitHub App credentials are configured,
-    mints an installation access token scoped to that installation_id.
+    Reads the process environment only; entry points load any .env file beforehand.
+
+    When installation_id is provided, or strict_installation is True, the token is
+    always an installation access token for exactly that installation: GITHUB_TOKEN
+    and GITHUB_APP_INSTALLATION_ID are never used as substitutes.
 
     Returns:
         (token, auth_source) where auth_source is 'github_token', 'github_app', or 'none'.
     """
-    cwd_dotenv = find_dotenv(usecwd=True)
-    if cwd_dotenv:
-        load_dotenv(cwd_dotenv)
-    else:
-        load_dotenv()
-
     explicit_installation = (
         str(installation_id).strip()
         if installation_id is not None and str(installation_id).strip()
         else ""
     )
+    strict = strict_installation or bool(explicit_installation)
+    if strict and not explicit_installation:
+        raise RuntimeError(
+            "A GitHub App installation_id is required; platform credentials are not used."
+        )
 
     app_id = os.environ.get("GITHUB_APP_ID", "").strip()
     env_installation_id = os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip()
@@ -193,12 +195,12 @@ def resolve_github_token(
     key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token and not (explicit_installation and (app_id or private_key or key_path)):
+    if token and not strict:
         return token, "github_token"
 
-    effective_installation = explicit_installation or env_installation_id
+    effective_installation = explicit_installation if strict else env_installation_id
 
-    if not any((app_id, effective_installation, private_key, key_path)):
+    if not any((app_id, effective_installation, private_key, key_path)) and not strict:
         if allow_missing:
             return None, "none"
         raise RuntimeError(
@@ -601,3 +603,43 @@ class GitHubClient:
         except Exception as exc:
             err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
             raise RuntimeError(f"Failed to create pull request for {repo_slug}: {err_msg}") from exc
+
+    def list_installation_repositories(self, max_pages: int = 50) -> set[str]:
+        """Returns lower-cased full names of repositories this installation token can access.
+
+        Fails closed: raises RuntimeError on any API error or if the listing exceeds max_pages.
+        """
+        url = f"{self.api_base}/installation/repositories"
+        names: set[str] = set()
+        try:
+            for page in range(1, max_pages + 1):
+                resp = self._client.get(url, params={"per_page": "100", "page": str(page)})
+                resp.raise_for_status()
+                data = resp.json()
+                repos = data.get("repositories") if isinstance(data, dict) else None
+                if not isinstance(repos, list):
+                    raise ValueError("Unexpected installation repositories response")
+                for repo in repos:
+                    full_name = repo.get("full_name") if isinstance(repo, dict) else None
+                    if isinstance(full_name, str) and full_name:
+                        names.add(full_name.lower())
+                if len(repos) < 100:
+                    return names
+        except Exception as exc:
+            err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
+            raise RuntimeError(f"Failed to list installation repositories: {err_msg}") from exc
+        raise RuntimeError(
+            f"Installation repository listing exceeded {max_pages} pages; refusing to guess."
+        )
+
+
+def installation_repository_access(installation_id: str, full_names: Iterable[str]) -> bool:
+    """True only if every repo in full_names is accessible to exactly this GitHub App installation.
+
+    Mints a strict installation token (never GITHUB_TOKEN or the platform installation).
+    Raises RuntimeError when GitHub cannot be reached or credentials are missing.
+    """
+    token, _ = resolve_github_token(installation_id=installation_id, strict_installation=True)
+    with GitHubClient(token=token) as client:
+        accessible = client.list_installation_repositories()
+    return all(name.strip().lower() in accessible for name in full_names)

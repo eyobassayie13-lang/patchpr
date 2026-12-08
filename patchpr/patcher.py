@@ -631,19 +631,6 @@ def _invoke_groq(
         raise
 
 
-def _load_env_if_present() -> None:
-    """Loads key-value pairs from local .env file into os.environ if present."""
-    for path in (Path(".env"), Path(__file__).resolve().parent.parent / ".env"):
-        if path.is_file():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    k, v = k.strip(), v.strip().strip("'\"")
-                    if k not in os.environ:
-                        os.environ[k] = v
-
-
 def filter_changes(
     changes: list[BreakingChange],
     targets: list[CodeTarget],
@@ -753,7 +740,6 @@ def generate_patches(
         effective_creds = session.creds
     else:
         if creds is None:
-            _load_env_if_present()
             effective_creds = ProviderCredentials.from_env()
         else:
             effective_creds = creds

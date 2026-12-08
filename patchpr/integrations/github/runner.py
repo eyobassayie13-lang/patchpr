@@ -35,7 +35,11 @@ from patchpr.models import (
     validate_verification_command,
 )
 from patchpr.pipeline import run_pipeline
-from patchpr.sandbox.executor import create_executor, resolve_sandbox_mode
+from patchpr.sandbox.executor import (
+    create_executor,
+    get_verify_command_timeout,
+    resolve_sandbox_mode,
+)
 
 
 def _ensure_lease(lease_check: Optional[Callable[[], bool]], action: str) -> None:
@@ -322,9 +326,10 @@ def _execute_github_pr_migration(
             ),
         )
 
-    # Preflight sandbox backend (fail-closed if Docker is selected but unavailable)
+    # Preflight sandbox backend (fail-closed if Docker is selected but unavailable) and limits
     try:
         create_executor(sandbox_mode)
+        get_verify_command_timeout()
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
         return GitHubMigrationResult(

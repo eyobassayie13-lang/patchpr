@@ -48,6 +48,13 @@ logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., GitHubMigrationResult]
 DEFAULT_WORKER_CONCURRENCY = 1
+# Worker jobs never install repository dependencies until the package-manager, lockfile and
+# sandbox requirements in docs/security/dependency_installation.md are verified (finding 10).
+WORKER_ALLOW_DEPENDENCY_INSTALL = False
+WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE = (
+    " Dependency installation is disabled for automated worker jobs, so checks needing "
+    "third-party packages cannot run; review the patch manually."
+)
 TENANT_INSTALLATION_REQUIRED_MSG = (
     "Tenant job has no GitHub App installation; platform credentials are never used for tenant jobs."
 )
@@ -190,6 +197,8 @@ class MigrationWorker:
             accepts_var_kw or "installation_id" in sig.parameters
         ):
             kwargs["installation_id"] = job.installation_id
+        if accepts_var_kw or "allow_dependency_install" in sig.parameters:
+            kwargs["allow_dependency_install"] = WORKER_ALLOW_DEPENDENCY_INSTALL
         if job.tenant_id:
             if not (accepts_var_kw or "require_installation" in sig.parameters):
                 raise RuntimeError("Runner cannot enforce tenant installation scoping")
@@ -508,6 +517,9 @@ class MigrationWorker:
                 result.error_message
                 or "Safe automatic migration could not be established."
             )
+            if (result.error_stage or "").startswith("dependency_prep"):
+                reason = f"{reason}{WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE}"
+                details["dependency_install"] = "disabled"
             return self.manager.mark_needs_review(
                 job.id,
                 reason=reason,

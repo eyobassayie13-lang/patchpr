@@ -123,6 +123,51 @@ def _resolve_positive_int_env(name: str, default: int) -> int:
     return value
 
 
+DEFAULT_VERIFY_COMMAND_TIMEOUT_SECONDS = 60
+DEFAULT_DOCKER_MEMORY_MB = 512
+DEFAULT_DOCKER_CPUS = 1.0
+DEFAULT_DOCKER_PIDS_LIMIT = 128
+
+
+def _resolve_bounded_number_env(name: str, default: float, minimum: float, maximum: float, *, integer: bool) -> float:
+    """Reads a numeric limit from the environment; out-of-range values fail closed (never clamped)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number between {minimum} and {maximum}, got {raw!r}") from exc
+    if not (minimum <= value <= maximum):
+        raise ValueError(f"{name} must be between {minimum} and {maximum}, got {raw!r}")
+    return value
+
+
+def get_verify_command_timeout() -> int:
+    """Per-command verification timeout (PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS, default 60, 1-3600).
+
+    Still bounded by the workspace lifetime (PATCHPR_MAX_WORKSPACE_LIFETIME_SECONDS).
+    """
+    return int(
+        _resolve_bounded_number_env(
+            "PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS", DEFAULT_VERIFY_COMMAND_TIMEOUT_SECONDS, 1, 3600, integer=True
+        )
+    )
+
+
+def get_docker_resource_limits() -> dict[str, float]:
+    """Docker sandbox limits: memory (MB, no swap), CPUs and PIDs, each validated against a safe range."""
+    return {
+        "memory_mb": _resolve_bounded_number_env(
+            "PATCHPR_DOCKER_MEMORY_MB", DEFAULT_DOCKER_MEMORY_MB, 64, 32768, integer=True
+        ),
+        "cpus": _resolve_bounded_number_env("PATCHPR_DOCKER_CPUS", DEFAULT_DOCKER_CPUS, 0.1, 16.0, integer=False),
+        "pids_limit": _resolve_bounded_number_env(
+            "PATCHPR_DOCKER_PIDS_LIMIT", DEFAULT_DOCKER_PIDS_LIMIT, 16, 4096, integer=True
+        ),
+    }
+
+
 def _build_sandbox_env(
     working_dir: Path,
     sandbox_path: Optional[Path] = None,
@@ -582,6 +627,8 @@ class DockerSandboxExecutor(SandboxExecutor):
         )
         self.max_captured_bytes = max_captured_bytes
         self.max_total_output_bytes = max_total_output_bytes
+        # Validated at construction so a bad limit fails at sandbox preflight, not mid-run.
+        self.resource_limits = get_docker_resource_limits()
 
     def ensure_available(self) -> None:
         """Fails closed with SandboxUnavailableError when docker CLI or daemon is unavailable."""
@@ -683,10 +730,10 @@ class DockerSandboxExecutor(SandboxExecutor):
             "--security-opt=no-new-privileges:true",
             "--user",
             CONTAINER_UID_GID,
-            "--cpus=1.0",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--pids-limit=128",
+            f"--cpus={float(self.resource_limits['cpus'])}",
+            f"--memory={int(self.resource_limits['memory_mb'])}m",
+            f"--memory-swap={int(self.resource_limits['memory_mb'])}m",
+            f"--pids-limit={int(self.resource_limits['pids_limit'])}",
             "-v",
             f"{sandbox_root}:{CONTAINER_SRC_MOUNT}:ro",
             "-w",
@@ -780,10 +827,10 @@ class DockerSandboxExecutor(SandboxExecutor):
             "--security-opt=no-new-privileges:true",
             "--user",
             CONTAINER_UID_GID,
-            "--cpus=1.0",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--pids-limit=128",
+            f"--cpus={float(self.resource_limits['cpus'])}",
+            f"--memory={int(self.resource_limits['memory_mb'])}m",
+            f"--memory-swap={int(self.resource_limits['memory_mb'])}m",
+            f"--pids-limit={int(self.resource_limits['pids_limit'])}",
             "-v",
             f"{resolved_ws}:{CONTAINER_WORKSPACE}:rw",
             "-w",

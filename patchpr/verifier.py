@@ -43,6 +43,7 @@ from patchpr.sandbox.executor import (
     _build_sandbox_env,
     _redact_secrets,
     create_executor,
+    get_verify_command_timeout,
     resolve_sandbox_mode,
 )
 from patchpr.sandbox.workspace import (
@@ -697,6 +698,7 @@ def verify_in_sandbox(
     resolved_repo = Path(repo_path).resolve()
     mode = resolve_sandbox_mode(sandbox_mode)
     executor = create_executor(mode)
+    command_timeout_cap = get_verify_command_timeout()
     current_edits = list(edits)
     explicit_cmd = test_cmd.strip() if isinstance(test_cmd, str) and test_cmd.strip() else None
 
@@ -819,7 +821,7 @@ def verify_in_sandbox(
 
                 for name, cwd, cmd in verifiers:
                     remaining_s = ws.enforce_lifetime("sandbox_verify")
-                    exec_timeout = max(1, min(60, int(remaining_s)))
+                    exec_timeout = max(1, min(command_timeout_cap, int(remaining_s)))
                     print(f"   🧪 Running sandbox verification [{name}]: {cmd}...", flush=True)
                     t0 = time.perf_counter()
                     exec_res = executor.execute(

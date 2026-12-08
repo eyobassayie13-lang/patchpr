@@ -98,7 +98,7 @@ def run_github_pr_migration(
         return GitHubMigrationResult(
             repo_slug=repo_slug,
             base_branch=base_branch or "HEAD",
-            status=GitHubRunStatus.NEEDS_REVIEW,
+            status=GitHubRunStatus.FAILED,
             error_stage="sandbox",
             error_message=redact_secret(str(exc)),
         )
@@ -128,7 +128,7 @@ def run_github_pr_migration(
             return GitHubMigrationResult(
                 repo_slug=repo_slug,
                 base_branch=base_branch or "HEAD",
-                status=GitHubRunStatus.NEEDS_REVIEW,
+                status=GitHubRunStatus.FAILED,
                 error_stage="auth",
                 error_message=err_msg,
             )
@@ -172,6 +172,10 @@ def run_github_pr_migration(
     finally:
         if owns_client:
             gh_client.close()
+
+
+class _SpecFetchError(RuntimeError):
+    """A spec could not be retrieved (network, auth, size, or SSRF policy)."""
 
 
 def _verify_spec_sha256(
@@ -223,14 +227,19 @@ def _execute_github_pr_migration(
     installation_id: Optional[str] = None,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
+
+    def _fetch(source: str) -> str:
+        try:
+            return gh_client.fetch_spec(source, allow_local_files=allow_local_files)
+        except Exception as exc:
+            raise _SpecFetchError(str(exc)) from exc
+
     try:
         # Step 1: Resolve specs (immutable snapshot replay or remote fetch) & verify provenance
         if old_spec_content is not None:
             old_spec_text = old_spec_content
         else:
-            old_spec_text = gh_client.fetch_spec(
-                old_spec_source, allow_local_files=allow_local_files
-            )
+            old_spec_text = _fetch(old_spec_source)
         _verify_spec_sha256(
             old_spec_text,
             expected_old_spec_sha256,
@@ -241,9 +250,7 @@ def _execute_github_pr_migration(
         if new_spec_content is not None:
             new_spec_text = new_spec_content
         else:
-            new_spec_text = gh_client.fetch_spec(
-                new_spec_source, allow_local_files=allow_local_files
-            )
+            new_spec_text = _fetch(new_spec_source)
         _verify_spec_sha256(
             new_spec_text,
             expected_new_spec_sha256,
@@ -277,6 +284,15 @@ def _execute_github_pr_migration(
             error_message=err_msg,
             old_spec_sha256=expected_old_spec_sha256,
             new_spec_sha256=expected_new_spec_sha256,
+        )
+    except _SpecFetchError as exc:
+        # Infrastructure: the spec could not be retrieved, so nothing about the API was learned.
+        return GitHubMigrationResult(
+            repo_slug=repo_slug,
+            base_branch=base_branch or "HEAD",
+            status=GitHubRunStatus.FAILED,
+            error_stage="spec_fetch",
+            error_message=redact_secret(str(exc), secrets_to_redact),
         )
     except Exception as exc:
         err_msg = redact_secret(str(exc), secrets_to_redact)
@@ -314,7 +330,7 @@ def _execute_github_pr_migration(
         return GitHubMigrationResult(
             repo_slug=repo_slug,
             base_branch=base_branch or "HEAD",
-            status=GitHubRunStatus.NEEDS_REVIEW,
+            status=GitHubRunStatus.FAILED,
             error_stage="sandbox",
             error_message=err_msg,
             old_spec_sha256=old_spec_sha256,
@@ -349,7 +365,7 @@ def _execute_github_pr_migration(
         return GitHubMigrationResult(
             repo_slug=repo_slug,
             base_branch=base_branch or "HEAD",
-            status=GitHubRunStatus.NEEDS_REVIEW,
+            status=GitHubRunStatus.FAILED,
             error_stage="clone",
             error_message=err_msg,
             old_spec_sha256=old_spec_sha256,
@@ -398,6 +414,18 @@ def _execute_github_pr_migration(
                 spec_retrieved_at=spec_retrieved_at,
             )
 
+        if migration_res.outcome == MigrationOutcome.NO_IMPACT:
+            return GitHubMigrationResult(
+                repo_slug=repo_slug,
+                base_branch=resolved_base_branch,
+                base_commit_sha=base_commit_sha,
+                status=GitHubRunStatus.NO_IMPACT,
+                migration_result=migration_res,
+                old_spec_sha256=old_spec_sha256,
+                new_spec_sha256=new_spec_sha256,
+                spec_retrieved_at=spec_retrieved_at,
+            )
+
         # Step 4: Strict safety gate (ADR-002 & ADR-003)
         if not migration_res.verification_passed or not migration_res.edits_applied:
             failure_stage = "verification"
@@ -408,6 +436,7 @@ def _execute_github_pr_migration(
                     "dependency_preparation",
                     "dependency_prep_incomplete",
                     "invalid_verification_profile",
+                    "no_effective_change",
                 ) and check.status in (
                     "failed",
                     "skipped",

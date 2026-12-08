@@ -220,6 +220,73 @@ class JobManager:
             now=now,
         )
 
+    def _mark_terminal_outcome(
+        self,
+        job_id: str,
+        target_status: JobStatus,
+        event_type: str,
+        details: Optional[dict[str, Any]],
+        commit_sha: Optional[str],
+        expected_claimed_by: Optional[str],
+        expected_claim_token: Optional[str],
+        now: Optional[datetime],
+        old_spec_sha256: Optional[str],
+        new_spec_sha256: Optional[str],
+        spec_retrieved_at: Optional[datetime],
+    ) -> MigrationJob:
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=target_status,
+            allowed_from={JobStatus.RUNNING},
+            event_type=event_type,
+            event_details=details,
+            commit_sha=commit_sha,
+            old_spec_sha256=old_spec_sha256,
+            new_spec_sha256=new_spec_sha256,
+            spec_retrieved_at=spec_retrieved_at,
+            expected_claimed_by=expected_claimed_by,
+            expected_claim_token=expected_claim_token,
+            now=now,
+        )
+
+    def mark_no_changes(
+        self,
+        job_id: str,
+        commit_sha: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
+    ) -> MigrationJob:
+        """Running -> no_changes: the specs did not differ; nothing was verified or patched."""
+        return self._mark_terminal_outcome(
+            job_id, JobStatus.NO_CHANGES, "job_no_changes", details, commit_sha,
+            expected_claimed_by, expected_claim_token, now,
+            old_spec_sha256, new_spec_sha256, spec_retrieved_at,
+        )
+
+    def mark_no_impact(
+        self,
+        job_id: str,
+        commit_sha: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+        expected_claimed_by: Optional[str] = None,
+        expected_claim_token: Optional[str] = None,
+        now: Optional[datetime] = None,
+        old_spec_sha256: Optional[str] = None,
+        new_spec_sha256: Optional[str] = None,
+        spec_retrieved_at: Optional[datetime] = None,
+    ) -> MigrationJob:
+        """Running -> no_impact: the API changed but no affected code was located."""
+        return self._mark_terminal_outcome(
+            job_id, JobStatus.NO_IMPACT, "job_no_impact", details, commit_sha,
+            expected_claimed_by, expected_claim_token, now,
+            old_spec_sha256, new_spec_sha256, spec_retrieved_at,
+        )
+
     def mark_pr_created(
         self,
         job_id: str,

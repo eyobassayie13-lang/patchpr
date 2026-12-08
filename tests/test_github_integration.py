@@ -633,7 +633,8 @@ def test_runner_fails_fast_when_github_app_credentials_missing(
         dry_run=True,
     )
 
-    assert result.status == GitHubRunStatus.NEEDS_REVIEW
+    # Phase 3: infrastructure failures (auth, spec fetch, clone, sandbox preflight) are FAILED, not NEEDS_REVIEW.
+    assert result.status == GitHubRunStatus.FAILED
     assert result.error_stage == "auth"
     assert result.error_message is not None
     assert "GITHUB_APP_ID" in result.error_message
@@ -834,7 +835,8 @@ def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
         ])
         assert err_exit == 1
         err_out = capsys.readouterr().out
-        assert "NEEDS_REVIEW" in err_out
+        # Phase 3: a missing App key is an auth (infrastructure) failure -> FAILED.
+        assert "FAILED" in err_out
         assert str(fake_home / ".keys" / "nonexistent.pem") in err_out
     finally:
         import os

@@ -447,8 +447,9 @@ def test_ssrf_blocks_schemes_private_ips_redirects_and_local_files(
         token="ghs_test_token",
         dry_run=True,
     )
-    assert runner_res.status == GitHubRunStatus.NEEDS_REVIEW
-    assert runner_res.error_stage == "spec_diff"
+    # Phase 3: infrastructure failures (auth, spec fetch, clone, sandbox preflight) are FAILED, not NEEDS_REVIEW.
+    assert runner_res.status == GitHubRunStatus.FAILED
+    assert runner_res.error_stage == "spec_fetch"
     assert "not allowed" in (runner_res.error_message or "")
 
 

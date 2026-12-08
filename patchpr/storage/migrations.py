@@ -1,6 +1,7 @@
 """Ordered, transactional, idempotent versioned schema migrations for PatchPR."""
 
 from dataclasses import dataclass
+import json
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -240,6 +241,53 @@ def _apply_0006_tenants_and_byok_keys(tx: Transaction, backend: str) -> None:
     )
 
 
+# Stages that are infrastructure failures (Phase 3): recorded before 0007 as needs_review.
+_INFRA_FAILURE_STAGES = ("auth", "clone", "sandbox")
+
+
+def _apply_0007_no_changes_no_impact_statuses(tx: Transaction, backend: str) -> None:
+    """Reclassifies historical jobs into the distinct no_changes / no_impact / failed statuses.
+
+    Before 0007 an unchanged spec was stored as 'verified', a change with no located code as
+    'needs_review', and auth/clone/sandbox infrastructure errors as 'needs_review'. The
+    original outcome is recovered from each job's latest terminal event; jobs whose history
+    does not say otherwise keep their status. Events are append-only and are not modified.
+    """
+    rows = tx.fetchall(
+        """
+        SELECT j.id AS id, j.status AS status, j.error_stage AS error_stage,
+               e.event_type AS event_type, e.details_json AS details_json
+        FROM migration_jobs j
+        JOIN job_events e ON e.job_id = j.id
+        WHERE j.status IN ('verified', 'needs_review')
+          AND e.event_type IN ('job_verified', 'job_needs_review')
+        ORDER BY j.id, e.created_at
+        """
+    )
+    latest: dict[str, Any] = {}
+    for row in rows:
+        latest[str(row["id"])] = row
+    for job_id, row in latest.items():
+        try:
+            outcome = json.loads(row["details_json"] or "{}").get("outcome")
+        except (ValueError, AttributeError):
+            outcome = None
+        status = str(row["status"])
+        new_status = None
+        if status == "verified" and row["event_type"] == "job_verified" and outcome == "no_changes":
+            new_status = "no_changes"
+        elif status == "needs_review" and row["event_type"] == "job_needs_review":
+            if outcome == "no_impact":
+                new_status = "no_impact"
+            elif row["error_stage"] in _INFRA_FAILURE_STAGES:
+                new_status = "failed"
+        if new_status is not None:
+            tx.execute(
+                "UPDATE migration_jobs SET status = ? WHERE id = ? AND status = ?",
+                (new_status, job_id, status),
+            )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -270,6 +318,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0006_tenants_and_byok_keys",
         description="Add multi-tenant tenants, tenant_repositories, tenant_provider_keys, and job tenant scoping",
         apply=_apply_0006_tenants_and_byok_keys,
+    ),
+    SchemaMigration(
+        version="0007_no_changes_no_impact_statuses",
+        description="Reclassify jobs into distinct no_changes, no_impact and infrastructure-failed statuses",
+        apply=_apply_0007_no_changes_no_impact_statuses,
     ),
 )
 

@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal, Optional
 import yaml
 
-from patchpr.locator import locate_affected_targets
+from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER, locate_affected_targets
 from patchpr.models import (
     BreakingChange,
     CheckResult,
@@ -615,6 +615,60 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
     return found_files
 
 
+NO_EFFECTIVE_CHANGE_CHECK = "no_effective_change"
+_CODE_TOKEN_PARSERS = {
+    ".py": _PY_PARSER,
+    ".ts": _TS_PARSER,
+    ".mts": _TS_PARSER,
+    ".cts": _TS_PARSER,
+    ".tsx": _TSX_PARSER,
+    ".js": _TSX_PARSER,
+    ".jsx": _TSX_PARSER,
+    ".mjs": _TSX_PARSER,
+    ".cjs": _TSX_PARSER,
+}
+
+
+def _code_tokens(text: str, suffix: str) -> Optional[list[str]]:
+    """Returns the file's non-comment leaf tokens, or None if it cannot be parsed reliably."""
+    parser = _CODE_TOKEN_PARSERS.get(suffix.lower())
+    if parser is None:
+        return text.split()
+    data = text.encode("utf-8")
+    tree = parser.parse(data)
+    if tree.root_node.has_error:
+        return None
+    tokens: list[str] = []
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if "comment" in node.type:
+            continue
+        if node.child_count == 0:
+            tokens.append(data[node.start_byte : node.end_byte].decode("utf-8", "replace"))
+            continue
+        stack.extend(reversed(node.children))
+    return tokens
+
+
+def _has_effective_code_change(original_root: Path, patched_root: Path, applied: list[PatchEdit]) -> bool:
+    """True if the applied edits change at least one file beyond comments and whitespace."""
+    for rel in dict.fromkeys(e.file_path for e in applied):
+        try:
+            before = resolve_contained_path(original_root, rel).read_text(encoding="utf-8")
+            after = resolve_contained_path(patched_root, rel).read_text(encoding="utf-8")
+        except (ValueError, OSError, UnicodeDecodeError):
+            return True  # cannot prove the edit is cosmetic
+        if before == after:
+            continue
+        suffix = Path(rel).suffix
+        before_tokens = _code_tokens(before, suffix)
+        after_tokens = _code_tokens(after, suffix)
+        if before_tokens is None or after_tokens is None or before_tokens != after_tokens:
+            return True
+    return False
+
+
 def _summarize_check_output(output: str, max_chars: int = 2000) -> Optional[str]:
     """Trims and bounds check output for CheckResult summaries."""
     trimmed = (output or "").strip()
@@ -653,6 +707,7 @@ def verify_in_sandbox(
     last_checks: list[CheckResult] = []
     last_edit_errors: list[str] = []
     last_outcome = MigrationOutcome.VERIFICATION_FAILED
+    last_effective = False
     diff_str = ""
     active_targets: Optional[list[CodeTarget]] = targets
     if active_targets is None and changes:
@@ -936,6 +991,7 @@ def verify_in_sandbox(
 
                 last_output = "\n\n".join(output_parts)
                 diff_str = _compute_unified_diff(resolved_repo, sandbox_path, applied)
+                last_effective = _has_effective_code_change(resolved_repo, sandbox_path, applied)
 
                 if last_passed or any_timed_out:
                     break
@@ -1107,6 +1163,27 @@ def verify_in_sandbox(
         last_passed = False
         if not any(c.status in ("failed", "timed_out") for c in last_checks):
             last_outcome = MigrationOutcome.NEEDS_REVIEW
+
+    # Passing tests only prove the API migration if the patch actually changed code that
+    # the breaking changes affect. Zero edits, or comment/whitespace-only edits, are not proof.
+    if last_outcome == MigrationOutcome.VERIFIED and active_targets and not last_effective:
+        reason = (
+            "Checks passed, but no edit changed code (zero edits, or comment/whitespace-only "
+            f"edits) for {len(active_targets)} affected target(s); the migration is unproven."
+        )
+        last_passed = False
+        last_outcome = MigrationOutcome.NEEDS_REVIEW
+        last_checks = [
+            *last_checks,
+            CheckResult(
+                name=NO_EFFECTIVE_CHANGE_CHECK,
+                status="skipped",
+                command=None,
+                duration_seconds=0.0,
+                output_summary=reason,
+            ),
+        ]
+        last_output = f"{last_output}\n\n{reason}".strip()
 
     # If verification succeeded and user requested --apply, write to real repo
     if last_passed and apply_to_repo:

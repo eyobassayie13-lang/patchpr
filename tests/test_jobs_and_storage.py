@@ -473,10 +473,11 @@ def test_needs_review_no_changes_and_exception_secret_redaction(
         )
         r2 = w2.process_once()
         assert r2 is not None and r2.id == j2.id
-        assert r2.status == JobStatus.VERIFIED
+        # Phase 3: an unchanged spec is its own status; nothing was verified.
+        assert r2.status == JobStatus.NO_CHANGES
         assert manager.get_pull_request(j2.id) is None
         last_ev = manager.get_job_events(j2.id)[-1]
-        assert last_ev.event_type == "job_verified"
+        assert last_ev.event_type == "job_no_changes"
         assert last_ev.details["outcome"] == "no_changes"
 
         # 3. Unhandled exception with leaked tokens, API keys, and PEM key

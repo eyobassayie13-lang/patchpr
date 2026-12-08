@@ -1058,7 +1058,8 @@ def test_cli_no_targets_found(tmp_path: Path):
     assert result.new_spec_sha256 is not None and len(result.new_spec_sha256) == 64
 
     # Breaking changes with zero targets also exits 0 via CLI
-    assert main(["run", "--old", old_spec, "--new", new_spec, "--repo", str(repo)]) == 0
+    # Phase 3: NO_IMPACT (API changed, no affected code located) exits 4, not 0, so CI notices.
+    assert main(["run", "--old", old_spec, "--new", new_spec, "--repo", str(repo)]) == 4
 
 
 def test_no_harness_detected_marks_needs_review_and_skips_apply(tmp_path: Path):
@@ -1108,11 +1109,11 @@ def test_no_harness_detected_marks_needs_review_and_skips_apply(tmp_path: Path):
     # Strict gate: unverified repo must remain untouched even with apply=True
     assert (repo / "client.py").read_text(encoding="utf-8") == orig_code
 
-    # CLI exits 1 on NEEDS_REVIEW
+    # Phase 3: CLI exits 3 on NEEDS_REVIEW (1 is reserved for failures)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("patchpr.pipeline.generate_patches", lambda *a, **kw: mock_patcher("").edits)
         code = main(["run", "--old", old_spec, "--new", new_spec, "--repo", str(repo)])
-        assert code == 1
+        assert code == 3
 
 
 def test_verify_in_sandbox_records_check_results_and_apply_failed(

@@ -552,7 +552,8 @@ def test_worker_mints_github_token_using_job_installation_id(
 
         assert done is not None
         assert done.id == job.id
-        assert done.status == JobStatus.VERIFIED
+        # Phase 3: the specs here are identical, so the job ends no_changes (was 'verified').
+        assert done.status == JobStatus.NO_CHANGES
         assert minted_urls == [
             "https://api.github.com/app/installations/777888/access_tokens"
         ]

@@ -38,6 +38,36 @@ def _scoped_sandbox_mode(mode: str) -> Iterator[None]:
             os.environ["PATCHPR_SANDBOX_MODE"] = prev
 
 
+# Exit codes (documented in README "Exit codes"):
+EXIT_OK = 0  # verified (or PR created / dry run verified), or the specs did not change
+EXIT_FAILED = 1  # verification failed, apply failed, or an infrastructure failure
+EXIT_USAGE = 2  # invalid command-line usage
+EXIT_NEEDS_REVIEW = 3  # a human must review: nothing was verified automatically
+EXIT_NO_IMPACT = 4  # the API changed but no affected code was located
+
+
+def migration_exit_code(outcome: MigrationOutcome) -> int:
+    """Maps a `patchpr run` outcome to the CLI exit code."""
+    if outcome in (MigrationOutcome.VERIFIED, MigrationOutcome.NO_CHANGES):
+        return EXIT_OK
+    if outcome == MigrationOutcome.NO_IMPACT:
+        return EXIT_NO_IMPACT
+    if outcome in (MigrationOutcome.NEEDS_REVIEW, MigrationOutcome.PATCH_GENERATED):
+        return EXIT_NEEDS_REVIEW
+    return EXIT_FAILED
+
+
+def github_run_exit_code(status: GitHubRunStatus) -> int:
+    """Maps a `patchpr github-pr` run status to the CLI exit code."""
+    if status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES):
+        return EXIT_OK
+    if status == GitHubRunStatus.NO_IMPACT:
+        return EXIT_NO_IMPACT
+    if status == GitHubRunStatus.NEEDS_REVIEW:
+        return EXIT_NEEDS_REVIEW
+    return EXIT_FAILED
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds CLI argument parser supporting both local and GitHub workflows."""
     default_sandbox = os.environ.get("PATCHPR_SANDBOX_MODE", "").strip().lower() or "local"
@@ -115,7 +145,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = GitHubMigrationResult(
                 repo_slug=args.repo,
                 base_branch=args.branch or "HEAD",
-                status=GitHubRunStatus.NEEDS_REVIEW,
+                status=GitHubRunStatus.FAILED,
                 error_stage="sandbox",
                 error_message=redact_secret(str(exc)),
             )
@@ -126,7 +156,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 result = GitHubMigrationResult(
                     repo_slug=args.repo,
                     base_branch=args.branch or "HEAD",
-                    status=GitHubRunStatus.NEEDS_REVIEW,
+                    status=GitHubRunStatus.FAILED,
                     error_stage="auth",
                     error_message=redact_secret(str(exc)),
                 )
@@ -145,7 +175,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         sandbox_mode=sandbox_mode,
                     )
 
-        status_color = GREEN if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else RED
+        status_color = GREEN if github_run_exit_code(result.status) == EXIT_OK else RED
 
         print(f"\n{BOLD}{'=' * 60}{RESET}")
         print(f"{BOLD}             PATCHPR GITHUB PR REPORT{RESET}")
@@ -172,7 +202,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"Edits Applied:     {len(result.migration_result.edits_applied)}")
         print(f"{BOLD}{'=' * 60}{RESET}")
 
-        return 0 if result.status in (GitHubRunStatus.PR_CREATED, GitHubRunStatus.VERIFIED_DRY_RUN, GitHubRunStatus.NO_CHANGES) else 1
+        return github_run_exit_code(result.status)
 
     # Default / 'run' command
     if not args.old or not args.new or not args.repo:
@@ -188,14 +218,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 test_cmd=args.test_cmd,
                 apply=args.apply,
             )
-        passed = result.outcome in (
-            MigrationOutcome.VERIFIED,
-            MigrationOutcome.NO_CHANGES,
-            MigrationOutcome.NO_IMPACT,
-        ) or (
-            result.verification_passed and result.outcome != MigrationOutcome.APPLY_FAILED
-        )
-        return 0 if passed else 1
+        return migration_exit_code(result.outcome)
     except Exception as exc:
         print(f"{RED}{BOLD}Error: {exc}{RESET}", file=sys.stderr)
         return 1

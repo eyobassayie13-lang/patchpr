@@ -687,7 +687,7 @@ class JobRepository:
                 raise JobNotFoundError(f"Migration job '{job_id}' not found")
 
             current_status = JobStatus(current_row["status"])
-            if current_status not in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW):
+            if current_status not in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW, JobStatus.NO_IMPACT):
                 raise InvalidJobTransitionError(
                     f"Job '{job_id}' in state '{current_status.value}' cannot be retried"
                 )

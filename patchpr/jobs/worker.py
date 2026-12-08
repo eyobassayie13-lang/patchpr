@@ -455,9 +455,16 @@ class MigrationWorker:
                 now=claim_now,
             )
 
-        if result.status == GitHubRunStatus.NO_CHANGES:
-            details["outcome"] = "no_changes"
-            return self.manager.mark_verified(
+        if result.status in (GitHubRunStatus.NO_CHANGES, GitHubRunStatus.NO_IMPACT):
+            mark = (
+                self.manager.mark_no_changes
+                if result.status == GitHubRunStatus.NO_CHANGES
+                else self.manager.mark_no_impact
+            )
+            details["outcome"] = (
+                "no_changes" if result.status == GitHubRunStatus.NO_CHANGES else "no_impact"
+            )
+            return mark(
                 job.id,
                 commit_sha=result.base_commit_sha,
                 details=details,
@@ -481,6 +488,19 @@ class MigrationWorker:
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
+            )
+
+        if result.status == GitHubRunStatus.FAILED:
+            stage = result.error_stage or "runner"
+            return self.manager.mark_failed(
+                job.id,
+                stage=stage,
+                error_message=result.error_message or f"Run failed at stage '{stage}'",
+                commit_sha=result.base_commit_sha,
+                details=details or None,
+                expected_claimed_by=self.worker_id,
+                expected_claim_token=job.claim_token,
+                now=claim_now,
             )
 
         if result.status == GitHubRunStatus.NEEDS_REVIEW:

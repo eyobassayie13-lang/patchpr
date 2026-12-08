@@ -692,7 +692,8 @@ def test_automation_defaults_to_docker_and_fails_closed(
         token="ghs_test_token_123",
         allow_local_files=True,
     )
-    assert runner_res.status == GitHubRunStatus.NEEDS_REVIEW
+    # Phase 3: infrastructure failures (auth, spec fetch, clone, sandbox preflight) are FAILED, not NEEDS_REVIEW.
+    assert runner_res.status == GitHubRunStatus.FAILED
     assert runner_res.error_stage == "sandbox"
     assert runner_res.error_message is not None
     assert "docker" in runner_res.error_message.lower()
@@ -731,7 +732,8 @@ def test_automation_defaults_to_docker_and_fails_closed(
         assert worker.sandbox_mode == "docker"
         processed = worker.process_once()
         assert processed is not None
-        assert processed.status == "needs_review"
+        # Phase 3: sandbox preflight failure is an infrastructure failure -> failed.
+        assert processed.status == "failed"
         assert processed.error_stage == "sandbox"
         assert processed.error_message is not None
         assert "docker" in processed.error_message.lower()

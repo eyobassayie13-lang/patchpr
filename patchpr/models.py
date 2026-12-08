@@ -302,6 +302,8 @@ class GitHubRunStatus(str, Enum):
     """Execution status for GitHub PR automation runs."""
 
     NO_CHANGES = "NO_CHANGES"
+    NO_IMPACT = "NO_IMPACT"
+    FAILED = "FAILED"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     VERIFIED_DRY_RUN = "VERIFIED_DRY_RUN"
     VERIFIED_PUSH_FAILED = "VERIFIED_PUSH_FAILED"
@@ -435,6 +437,10 @@ class JobStatus(str, Enum):
     PR_CREATED = "pr_created"
     NEEDS_REVIEW = "needs_review"
     FAILED = "failed"
+    # Terminal, success-like: the specs did not differ, so no migration was needed.
+    NO_CHANGES = "no_changes"
+    # Terminal, attention-worthy: the API changed but no affected code was located.
+    NO_IMPACT = "no_impact"
 
 
 class MigrationJob(BaseModel):

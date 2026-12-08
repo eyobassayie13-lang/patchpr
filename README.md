@@ -2,7 +2,7 @@
 
 **Deterministic OpenAPI 3.0/3.1 breaking change differ and self-maintaining API migration engine.**
 
-PatchPR detects breaking changes between OpenAPI specifications deterministically, locates affected **Python** and **TypeScript** call sites and data models via Tree-sitter AST analysis, generates constrained search/replace patches with Groq or Gemini, and gates every output behind real test and typecheck execution in an isolated sandbox.
+PatchPR detects breaking changes between OpenAPI specifications deterministically, locates affected **Python**, **TypeScript** and **JavaScript** call sites and data models via Tree-sitter AST analysis, generates constrained search/replace patches with Groq or Gemini, and gates every output behind real test and typecheck execution in an isolated sandbox.
 
 For architectural boundaries and design decisions, see [docs/architecture/README.md](docs/architecture/README.md) and [System Architecture Blueprint](docs/architecture/system_architecture_blueprint.md).
 
@@ -38,6 +38,8 @@ cp .env.example .env
 
 Never commit `.env` or private keys (`*.pem`) to version control.
 
+`.env` is loaded only by the entry points (`patchpr`, `patchpr-worker`, and the API server when `patchpr.api.app:app` is served), from the current working directory upward. Importing PatchPR or calling `run_pipeline()` from your own code never reads a `.env` file: load your environment yourself. Set `PYTHON_DOTENV_DISABLED=1` to disable loading entirely.
+
 ## Usage
 
 ### 1. Local CLI Migration (`patchpr run`)
@@ -62,6 +64,20 @@ patchpr run \
   --apply
 ```
 
+#### Exit codes
+
+| Code | `patchpr run` outcome | `patchpr github-pr` status |
+|---|---|---|
+| 0 | `verified`, `no_changes` | `PR_CREATED`, `VERIFIED_DRY_RUN`, `NO_CHANGES` |
+| 1 | `verification_failed`, `apply_failed`, errors | `FAILED` (auth, spec fetch, clone, sandbox), `VERIFIED_PUSH_FAILED`, `PUSHED_PR_FAILED` |
+| 2 | invalid usage | invalid usage |
+| 3 | `needs_review` | `NEEDS_REVIEW` |
+| 4 | `no_impact` (API changed, no affected code found) | `NO_IMPACT` |
+
+#### What "verified" means
+
+A run is `verified` only if every detected change is deterministic, a real test or typecheck harness ran and passed, and the applied edits actually change code. Inferred endpoint moves (no matching `operationId`), inferred method changes and field renames are `requires_review`, so those runs end `needs_review`. So do zero-edit and comment-only patches. `--apply` is all-or-nothing: if any edit cannot be applied, no file is changed.
+
 ### 2. Automated GitHub Pull Request (`patchpr github-pr`)
 
 `github-pr` defaults to `--sandbox docker` and fails closed if Docker is unavailable.
@@ -83,7 +99,7 @@ Run PatchPR automatically inside any GitHub Actions workflow using the repositor
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: eyob-dev/patchpr@v0.7.1
+- uses: eyob-dev/patchpr@v0.8.0
   with:
     old-spec: https://raw.githubusercontent.com/org/api/v1/openapi.yaml
     new-spec: https://raw.githubusercontent.com/org/api/v2/openapi.yaml
@@ -95,7 +111,7 @@ Outputs include `outcome`, `changes-count`, `edits-applied`, `pr-url`, `pr-numbe
 
 ### 4. Webhook Gateway & Background Worker
 
-Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required):
+Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required; multi-tenant deployments also need `PATCHPR_MASTER_KEY` and the GitHub App ID and private key, which are used to check repository ownership):
 
 ```bash
 uvicorn patchpr.api.app:app --host 0.0.0.0 --port 8000
@@ -113,6 +129,9 @@ Endpoints exposed by the gateway:
 - `GET /health` (liveness) and `GET /health/ready` (DB + schema readiness)
 - `POST /webhooks/github` (HMAC-SHA256 `X-Hub-Signature-256` + `X-GitHub-Delivery` deduplication)
 - `GET /jobs`, `GET /jobs/{job_id}`, `POST /jobs`, `POST /jobs/{job_id}/retry` (Bearer `PATCHPR_API_KEY` auth)
+- `POST /tenants` (admin; `github_installation_id` required) and `/tenants/{id}/repositories`, `/tenants/{id}/keys/{provider}` (tenant key). Repositories can only be registered if they belong to the tenant's own GitHub App installation, and tenant jobs only ever use that installation's token.
+
+Job statuses: `verified`, `pr_created`, `no_changes`, `no_impact`, `needs_review`, `failed` (infrastructure: auth, spec fetch, clone, sandbox). See [API & Worker Architecture](docs/architecture/api_worker_architecture.md). Dependency installation is disabled for worker jobs ([policy](docs/security/dependency_installation.md)).
 
 ## Docker Verification Sandbox
 
@@ -124,10 +143,22 @@ docker build -f docker/Dockerfile.sandbox -t patchpr-sandbox:latest .
 
 Use `--sandbox docker` (default for `github-pr` and `patchpr-worker`) or set `PATCHPR_SANDBOX_MODE=docker`.
 
+Limits (out-of-range values fail closed at sandbox preflight):
+
+| Variable | Default | Range |
+|---|---|---|
+| `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS` | 60 | 1-3600 |
+| `PATCHPR_DOCKER_MEMORY_MB` | 512 | 64-32768 |
+| `PATCHPR_DOCKER_CPUS` | 1.0 | 0.1-16 |
+| `PATCHPR_DOCKER_PIDS_LIMIT` | 128 | 16-4096 |
+
 ## Supported Languages
 
-- **Python** (`.py`): `requests`, `httpx`, wrapper call tracing, `BaseModel` / `TypedDict` / `@dataclass` models, verified via `pytest`.
-- **TypeScript / TSX** (`.ts`, `.tsx`): `fetch` / template URLs, interfaces / type aliases, caller tracing, verified via `tsc --noEmit` and `npm test`.
+- **Python** (`.py`): `requests`, `httpx`, URL constants, `+` / f-string URL building, wrapper call tracing, data models (`BaseModel`, `TypedDict`, `NamedTuple`, `@dataclass`, attrs), verified via `pytest`.
+- **TypeScript / TSX** (`.ts`, `.tsx`, `.mts`, `.cts`): `fetch` / template URLs, URL constants, interfaces / type aliases, caller tracing, verified via `tsc --noEmit` and `npm test`.
+- **JavaScript / JSX** (`.js`, `.jsx`, `.mjs`, `.cjs`): ESM, CommonJS `require`, JSX, template URLs, URL constants and caller tracing (parsed with the TSX grammar), verified via `npm test`.
+
+Caller tracing follows what a symbol is: a function is traced through direct calls and calls on an imported module (`api.get()`); a method is traced through attribute calls. An unrelated `cfg.get()` is never treated as a caller of a function named `get`.
 
 ## Known Limitations & Security Boundary
 
@@ -144,7 +175,7 @@ Use `--sandbox docker` (default for `github-pr` and `patchpr-worker`) or set `PA
   pytest -m docker_live -v
   PATCHPR_TEST_DATABASE_URL="postgresql://..." pytest -m postgres_live -v
   ```
-- **Known Verification Constraints (`v0.7.1`):**
+- **Known Verification Constraints:**
   - Dependency pre-installation requires `package-lock.json` (`npm ci`) or exact `==` pinned `requirements.txt`, rejects custom indexes or non-public/metadata registry URLs (`NEEDS_REVIEW`), and runs container verification offline (`--network=none`).
   - Mid-worker Docker unavailability fails closed as `failed` (`error_stage="sandbox"`) with zero silent fallback to `--sandbox local`.
 

@@ -41,10 +41,17 @@ Use the lifecycle from the architecture blueprint, with explicit separation betw
 | `pending` | Request accepted and job record created |
 | `queued` | Waiting for a worker |
 | `running` | Diff, locate, patch, and verification are in progress |
-| `verified` | Migration passed the configured checks |
+| `verified` | Migration passed the configured checks and the patch changed code |
 | `pr_created` | GitHub pull request was successfully opened |
+| `no_changes` | The specs did not differ; nothing to migrate |
+| `no_impact` | The API changed, but no affected code was located |
 | `needs_review` | Safe automatic migration could not be established |
-| `failed` | Processing or an integration operation failed |
+| `failed` | Processing or an integration operation failed (including auth, spec fetch, clone, and sandbox preflight) |
+
+> **Amendment (pre-SaaS remediation, 2026-12):** `no_changes` and `no_impact` were split out of
+> `verified` and `needs_review` (migration `0007_no_changes_no_impact_statuses`), and
+> infrastructure failures moved from `needs_review` to `failed`, so a status never claims more
+> than was proven.
 
 Do not collapse `verified` and `pr_created`. A migration may be verified while its push or PR creation fails. Preserve the failure stage in structured job details/events.
 

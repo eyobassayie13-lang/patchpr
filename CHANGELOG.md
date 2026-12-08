@@ -5,6 +5,67 @@ All notable changes to PatchPR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Pre-SaaS remediation. Each finding has a regression test that reproduces the original defect and
+fails on `5c4c198` (v0.8.0). **Behaviour changes** are marked with ⚠.
+
+### Security
+- **Tenant credential isolation (F5):**
+  - Tenant jobs only ever use their own GitHub App installation's token. `GITHUB_TOKEN` and the platform installation are never substituted.
+  - An explicit installation with missing App credentials now raises an error instead of falling back to a personal token.
+  - ⚠ `POST /tenants` requires a numeric `github_installation_id`.
+  - ⚠ `POST /jobs` returns 409 for tenants without one.
+  - Tests: `tests/test_tenant_credential_isolation.py`.
+- **Repository ownership (F6):**
+  - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
+  - The API process needs the GitHub App ID and private key.
+- **Retry context (F8, N1):**
+  - Sensitive files are never sent to the AI provider.
+  - Each file is capped at 8 KB and the total at 32 KB, and secrets are redacted.
+  - `x.json` is no longer misread as `x.js`.
+  - Tests: `tests/test_retry_context_safety.py`.
+- **`.env` loading (F11):**
+  - ⚠ Only the CLI, the worker and the served API app load `.env`, from the working directory.
+  - Library code (`run_pipeline`, `create_app`, `resolve_github_token`) and the package's install directory are never read.
+  - Tests: `tests/test_dotenv_loading.py`.
+
+### Fixed
+- **Atomic apply (F7, N3):** `--apply` is all-or-nothing, and failed writes are rolled back. Tests: `tests/test_atomic_apply.py`.
+- **Verification correctness (F1):** ⚠ zero-edit and comment- or whitespace-only patches are `needs_review` (`no_effective_change`), not `verified`. Tests: `tests/test_verification_statuses.py`.
+- **Job statuses (F9, N2):**
+  - ⚠ New `no_changes` and `no_impact` job statuses, with migration `0007` backfill.
+  - ⚠ Auth, spec-fetch, clone and sandbox-preflight failures are `failed`.
+  - ⚠ CLI exit codes: 3 = needs review, 4 = no impact (previously 1 and 0).
+- **Strict differ (F2):** ⚠ endpoint moves and method changes not matched by `operationId`, every field rename, and changes derived from them are `requires_review`.
+- **Locator (F3):** callers are traced by what a symbol is (no more `cfg.get` false positives), and real data models are required. Tests: `tests/test_differ_locator_accuracy.py`.
+- **Prompt (F4):** no demo-fixture identifiers in the patch prompt.
+- **Worker dependencies (F10):** the worker explicitly passes `allow_dependency_install=False`, and review reasons explain it. Installation stays disabled; see `docs/security/dependency_installation.md`. Tests: `tests/test_worker_deps_and_limits.py`.
+- **Documentation (F13):**
+  - Added the missing `api_worker_architecture.md` and `live_integration_testing.md`.
+  - Updated the support matrix, ADR-004 statuses and README.
+  - The README Action reference now points to `v0.8.0` (`action.yml` does not exist at `v0.7.1`).
+
+### Added
+- **JavaScript support:** `.js`, `.jsx`, `.mjs` and `.cjs` are parsed, with endpoint detection, caller tracing, ESM, CommonJS and JSX.
+- **URL detection:** URL constants and `+`/f-string/template URL building are resolved.
+- **Configurable limits (F12):**
+  - `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS`
+  - `PATCHPR_DOCKER_MEMORY_MB`
+  - `PATCHPR_DOCKER_CPUS`
+  - `PATCHPR_DOCKER_PIDS_LIMIT`
+
+  All are range-checked and fail closed.
+
+## [0.8.0] - 2026-12-04
+
+### Added
+- **GitHub Action (`action.yml`, `patchpr/integrations/github/action_entrypoint.py`):** Companion composite action with an isolated entrypoint, outputs (`outcome`, `changes-count`, `edits-applied`, `pr-url`, `pr-number`, `migration-branch`) and a Markdown step summary.
+- **Multi-tenant BYOK API (Milestone 3A):** Tenants, tenant repositories, write-only provider keys with envelope encryption (`PATCHPR_MASTER_KEY`, migration `0006`), per-installation webhooks, and data purge.
+
+### Note
+- The `v0.8.0` tag's package metadata still reported `0.7.1`; the version is synced to `0.8.0` on `remediation/pre-saas`.
+
 ## [0.7.1] - 2026-11-30
 
 ### Added & Fixed

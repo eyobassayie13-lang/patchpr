@@ -829,8 +829,10 @@ def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
         assert "🔑 Authenticated via GitHub App installation" in out
         assert minted_token not in out
 
-        # Missing expanded key path fails fast cleanly without traceback
-        monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "~/.keys/nonexistent.pem")
+        # Missing expanded key path fails fast cleanly without traceback.
+        # Set directly (not monkeypatch.setenv): monkeypatch would record the .env-loaded value
+        # and restore it at teardown, leaking it into later tests.
+        os.environ["GITHUB_APP_PRIVATE_KEY_PATH"] = "~/.keys/nonexistent.pem"
         err_exit = main([
             "github-pr",
             "--old", "old.yaml",
@@ -844,8 +846,6 @@ def test_cli_github_pr_dry_run_with_dotenv_and_missing_key_path(
         assert "FAILED" in err_out
         assert str(fake_home / ".keys" / "nonexistent.pem") in err_out
     finally:
-        import os
-
         for var in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
             os.environ.pop(var, None)
 

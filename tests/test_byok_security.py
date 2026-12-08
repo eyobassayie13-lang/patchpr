@@ -77,8 +77,11 @@ def _sample_spec_pair() -> tuple[dict, dict]:
                             "application/json": {
                                 "schema": {
                                     "type": "object",
-                                    "required": ["payer_pubkey"],
-                                    "properties": {"payer_pubkey": {"type": "string"}},
+                                    # Phase 4: a deterministic change (type change) rather than the
+                                    # payer -> payer_pubkey rename, which is now inferred -> needs review
+                                    # before any AI call; these tests must reach the provider call.
+                                    "required": ["payer"],
+                                    "properties": {"payer": {"type": "integer"}},
                                 }
                             }
                         },

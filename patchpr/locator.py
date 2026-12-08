@@ -21,11 +21,25 @@ _TS_PARSER = Parser(_TS_LANGUAGE)
 _TSX_PARSER = Parser(_TSX_LANGUAGE)
 
 IGNORED_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build"}
-SUPPORTED_EXTS: dict[str, tuple[Literal["python", "typescript"], str]] = {
+Lang = Literal["python", "typescript", "javascript"]
+# JavaScript (incl. JSX, ESM, CommonJS) is parsed with the TSX grammar, a syntactic superset of
+# JavaScript + JSX that uses the same node types (call_expression, member_expression, string,
+# template_string, ...), so all TypeScript analysis below applies unchanged.
+SUPPORTED_EXTS: dict[str, tuple[Lang, str]] = {
     ".py": ("python", "py"),
     ".ts": ("typescript", "ts"),
+    ".mts": ("typescript", "ts"),
+    ".cts": ("typescript", "ts"),
     ".tsx": ("typescript", "tsx"),
+    ".js": ("javascript", "tsx"),
+    ".jsx": ("javascript", "tsx"),
+    ".mjs": ("javascript", "tsx"),
+    ".cjs": ("javascript", "tsx"),
 }
+
+# Python base classes / decorators that mark a class as a data model (not just any class).
+_PY_MODEL_BASES = ("BaseModel", "TypedDict", "NamedTuple", "Schema", "Struct", "RootModel")
+_PY_MODEL_DECORATORS = ("dataclass", "attr.s", "attrs.define", "attr.define", "define", "frozen")
 
 
 def _walk_tree(node: Any):
@@ -263,9 +277,221 @@ def _extract_ts_model_fields(node: Any) -> list[str]:
     return fields
 
 
+def _node_text(node: Any, source_bytes: bytes) -> str:
+    return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+
+def _is_module_level(stmt: Any) -> bool:
+    parent = stmt.parent
+    if parent is not None and parent.type == "export_statement":
+        parent = parent.parent
+    return parent is not None and parent.type in ("module", "program")
+
+
+def _iter_module_assignments(root: Any, lang: str):
+    """Yields (name_node, value_node, statement_node) for module-level `NAME = value` bindings."""
+    for stmt in root.children:
+        inner = stmt
+        if inner.type == "export_statement":
+            inner = next((c for c in inner.children if c.type in ("lexical_declaration", "variable_declaration")), inner)
+        if lang == "python":
+            if inner.type == "expression_statement":
+                for c in inner.children:
+                    if c.type == "assignment":
+                        left, right = c.child_by_field_name("left"), c.child_by_field_name("right")
+                        if left is not None and right is not None and left.type == "identifier":
+                            yield left, right, stmt
+        elif inner.type in ("lexical_declaration", "variable_declaration"):
+            for decl in inner.children:
+                if decl.type == "variable_declarator":
+                    name, value = decl.child_by_field_name("name"), decl.child_by_field_name("value")
+                    if name is not None and value is not None and name.type == "identifier":
+                        yield name, value, stmt
+
+
+def _fold_string(node: Any, source_bytes: bytes, consts: dict[str, str], depth: int = 0) -> Optional[str]:
+    """Statically evaluates string literals, f-strings/template literals and `+` concatenation.
+
+    Identifiers resolve through module-level string constants; anything unknown returns None.
+    """
+    if node is None or depth > 8:
+        return None
+    t = node.type
+    if t == "identifier":
+        return consts.get(_node_text(node, source_bytes))
+    if t in ("parenthesized_expression",):
+        inner = [c for c in node.children if c.is_named]
+        return _fold_string(inner[0], source_bytes, consts, depth + 1) if len(inner) == 1 else None
+    if t in ("binary_operator", "binary_expression"):
+        op = node.child_by_field_name("operator")
+        if op is None or _node_text(op, source_bytes) != "+":
+            return None
+        left = _fold_string(node.child_by_field_name("left"), source_bytes, consts, depth + 1)
+        right = _fold_string(node.child_by_field_name("right"), source_bytes, consts, depth + 1)
+        return left + right if left is not None and right is not None else None
+    if t in ("string", "template_string"):
+        parts: list[str] = []
+        for c in node.children:
+            if c.type in ("string_content", "string_fragment", "escape_sequence"):
+                parts.append(_node_text(c, source_bytes))
+            elif c.type in ("interpolation", "template_substitution"):
+                exprs = [x for x in c.children if x.is_named and x.type not in ("format_specifier", "type_conversion")]
+                if len(exprs) != 1:
+                    return None
+                val = _fold_string(exprs[0], source_bytes, consts, depth + 1)
+                if val is None:
+                    return None
+                parts.append(val)
+        return "".join(parts)
+    return None
+
+
+def _collect_string_constants(root: Any, source_bytes: bytes, lang: str) -> dict[str, str]:
+    """Module-level string constants, including ones built from other constants."""
+    consts: dict[str, str] = {}
+    for name_node, value_node, _ in _iter_module_assignments(root, lang):
+        value = _fold_string(value_node, source_bytes, consts)
+        if value is not None:
+            consts[_node_text(name_node, source_bytes)] = value
+    return consts
+
+
+def _module_constant_name(enclosing: Any, source_bytes: bytes, lang: str) -> Optional[str]:
+    """Name bound by a module-level assignment statement, if enclosing is one."""
+    if enclosing is None or not _is_module_level(enclosing):
+        return None
+    root = enclosing.parent if enclosing.parent.type != "export_statement" else enclosing.parent.parent
+    for name_node, _, stmt in _iter_module_assignments(root, lang):
+        if stmt.id == enclosing.id:
+            return _node_text(name_node, source_bytes)
+    return None
+
+
+def _collect_symbol_kinds(root: Any, source_bytes: bytes, lang: str) -> dict[str, set[str]]:
+    """Maps defined names to kinds: 'function' (module/top-level callable) or 'method'."""
+    kinds: dict[str, set[str]] = defaultdict(set)
+    for n in _walk_tree(root):
+        if lang == "python":
+            if n.type == "function_definition":
+                name = n.child_by_field_name("name")
+                if name is None:
+                    continue
+                cur, kind = n.parent, "function"
+                while cur is not None:
+                    if cur.type == "class_definition":
+                        kind = "method"
+                        break
+                    if cur.type == "function_definition":
+                        break
+                    cur = cur.parent
+                kinds[_node_text(name, source_bytes)].add(kind)
+        else:
+            if n.type in ("function_declaration", "generator_function_declaration"):
+                name = n.child_by_field_name("name")
+                if name is not None:
+                    kinds[_node_text(name, source_bytes)].add("function")
+            elif n.type == "method_definition":
+                name = n.child_by_field_name("name")
+                if name is not None:
+                    kinds[_node_text(name, source_bytes)].add("method")
+            elif n.type == "variable_declarator":
+                name, value = n.child_by_field_name("name"), n.child_by_field_name("value")
+                if name is not None and value is not None and value.type in ("arrow_function", "function_expression", "function"):
+                    kinds[_node_text(name, source_bytes)].add("function")
+            elif n.type in ("pair", "public_field_definition", "field_definition"):
+                key = n.child_by_field_name("key") or n.child_by_field_name("name") or n.child_by_field_name("property")
+                value = n.child_by_field_name("value")
+                if key is not None and value is not None and value.type in ("arrow_function", "function_expression", "function"):
+                    kinds[_node_text(key, source_bytes).strip("\"'")].add("method")
+    return kinds
+
+
+def _collect_module_aliases(root: Any, source_bytes: bytes, lang: str) -> set[str]:
+    """Names bound to imported modules/namespaces (receivers whose attributes are module members)."""
+    aliases: set[str] = set()
+    for n in _walk_tree(root):
+        if lang == "python":
+            if n.type == "import_statement":
+                for c in n.children:
+                    if c.type == "dotted_name":
+                        aliases.add(_node_text(c, source_bytes).split(".")[0])
+                    elif c.type == "aliased_import":
+                        alias = c.child_by_field_name("alias")
+                        if alias is not None:
+                            aliases.add(_node_text(alias, source_bytes))
+            elif n.type == "import_from_statement":
+                # `from pkg import mod` may import a module; it is only used as an alias when
+                # it appears as a call receiver (`mod.func()`), so including it is safe.
+                for c in n.children[3:]:
+                    if c.type == "dotted_name":
+                        aliases.add(_node_text(c, source_bytes))
+                    elif c.type == "aliased_import":
+                        alias = c.child_by_field_name("alias")
+                        if alias is not None:
+                            aliases.add(_node_text(alias, source_bytes))
+        else:
+            if n.type == "namespace_import":
+                ident = next((c for c in n.children if c.type == "identifier"), None)
+                if ident is not None:
+                    aliases.add(_node_text(ident, source_bytes))
+            elif n.type == "import_clause":
+                for c in n.children:
+                    if c.type == "identifier":  # default import
+                        aliases.add(_node_text(c, source_bytes))
+            elif n.type == "variable_declarator":
+                value = n.child_by_field_name("value")
+                name = n.child_by_field_name("name")
+                if (
+                    value is not None
+                    and name is not None
+                    and name.type == "identifier"
+                    and value.type == "call_expression"
+                    and _node_text(value.child_by_field_name("function") or value, source_bytes) == "require"
+                ):
+                    aliases.add(_node_text(name, source_bytes))
+    return aliases
+
+
+def _call_target(node: Any, source_bytes: bytes, lang: str) -> tuple[Optional[str], Optional[str]]:
+    """Returns (called_name, receiver_text) for a call; receiver is None for bare calls."""
+    fn = node.child_by_field_name("function")
+    if fn is None:
+        return None, None
+    if fn.type == "identifier":
+        return _node_text(fn, source_bytes), None
+    if lang == "python" and fn.type == "attribute":
+        attr, obj = fn.child_by_field_name("attribute"), fn.child_by_field_name("object")
+    elif lang != "python" and fn.type == "member_expression":
+        attr, obj = fn.child_by_field_name("property"), fn.child_by_field_name("object")
+    else:
+        return None, None
+    if attr is None or obj is None:
+        return None, None
+    return _node_text(attr, source_bytes), _node_text(obj, source_bytes)
+
+
+def _call_matches_symbol(
+    name: str,
+    receiver: Optional[str],
+    kinds: set[str],
+    module_aliases: set[str],
+) -> bool:
+    """Decides whether a call refers to a traced symbol, using what the symbol is.
+
+    - bare call `f()`: the symbol must be a function (or of unknown kind);
+    - `obj.f()`: the symbol must be a method, or `obj` must be an imported module/namespace.
+      This keeps `cfg.get(...)` from matching a wrapper function named `get`.
+    """
+    if receiver is None:
+        return not kinds or "function" in kinds
+    if "method" in kinds:
+        return True
+    return receiver in module_aliases and (not kinds or "function" in kinds)
+
+
 def _make_target(
     file_path: str,
-    language: Literal["python", "typescript"],
+    language: Lang,
     enclosing_node: Any,
     symbol_name: Optional[str],
     imports_header: str,
@@ -341,7 +567,10 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
 
     # Walk repository and parse supported files
     repo_dir = Path(repo_path).resolve()
-    parsed_files: list[tuple[str, Literal["python", "typescript"], bytes, Any, str]] = []
+    parsed_files: list[tuple[str, Lang, bytes, Any, str]] = []
+    file_consts: dict[str, dict[str, str]] = {}
+    file_aliases: dict[str, set[str]] = {}
+    symbol_kinds: dict[str, set[str]] = defaultdict(set)
 
     for root, dirs, files in os.walk(repo_dir):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".git")]
@@ -363,20 +592,41 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             tree = parser.parse(source_bytes)
             imports_header = _extract_imports_header(tree.root_node, source_bytes, lang)
             parsed_files.append((rel_path, lang, source_bytes, tree, imports_header))
+            file_consts[rel_path] = _collect_string_constants(tree.root_node, source_bytes, lang)
+            file_aliases[rel_path] = _collect_module_aliases(tree.root_node, source_bytes, lang)
+            for name, kinds in _collect_symbol_kinds(tree.root_node, source_bytes, lang).items():
+                symbol_kinds[name].update(kinds)
+
+    def _match_paths(text: str) -> list[BreakingChange]:
+        found: list[BreakingChange] = []
+        for pat, chs in path_patterns:
+            if pat.search(text):
+                found.extend(chs)
+        return found
+
+    constant_symbols: set[str] = set()
 
     # Pass 1: Direct Call Sites & Data Models
     targets: list[CodeTarget] = []
     for rel_path, lang, source_bytes, tree, imports_header in parsed_files:
         for node in _walk_tree(tree.root_node):
             if lang == "python":
-                if node.type == "string" and _is_executable_py(node):
-                    text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
-                    matched = []
-                    for pat, chs in path_patterns:
-                        if pat.search(text):
-                            matched.extend(chs)
+                is_concat = (
+                    node.type == "binary_operator"
+                    and not (node.parent is not None and node.parent.type == "binary_operator")
+                )
+                if (node.type == "string" or is_concat) and _is_executable_py(node):
+                    matched = [] if is_concat else _match_paths(_node_text(node, source_bytes))
+                    if not matched:
+                        folded = _fold_string(node, source_bytes, file_consts[rel_path])
+                        if folded is not None and (is_concat or folded != _node_text(node, source_bytes)):
+                            matched = _match_paths(folded)
                     if matched:
                         enclosing, sym = _get_enclosing_definition(node, "python", source_bytes)
+                        if sym is None:
+                            sym = _module_constant_name(enclosing, source_bytes, lang)
+                            if sym:
+                                constant_symbols.add(sym)
                         targets.append(
                             _make_target(
                                 rel_path,
@@ -392,21 +642,26 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                 elif node.type == "class_definition":
                     sup = node.child_by_field_name("superclasses")
                     sup_text = sup.text.decode("utf-8", errors="replace") if sup else ""
-                    is_model = (
-                        "BaseModel" in sup_text
-                        or "TypedDict" in sup_text
-                        or (
-                            node.parent
-                            and node.parent.type == "decorated_definition"
-                            and "dataclass" in node.parent.text.decode("utf-8", errors="replace")
+                    decorators = (
+                        " ".join(
+                            _node_text(d, source_bytes)
+                            for d in node.parent.children
+                            if d.type == "decorator"
                         )
+                        if node.parent is not None and node.parent.type == "decorated_definition"
+                        else ""
+                    )
+                    is_model = any(b in sup_text for b in _PY_MODEL_BASES) or any(
+                        re.search(rf"@\s*{re.escape(d)}\b", decorators) for d in _PY_MODEL_DECORATORS
                     )
                     fields = _extract_py_class_fields(node)
                     matched_model_changes = []
                     for f in fields:
                         if f in field_to_changes:
                             matched_model_changes.extend(field_to_changes[f])
-                    if matched_model_changes and (is_model or fields):
+                    # Only real data models: a plain class that happens to have an attribute
+                    # named like a changed field (e.g. a RetryPolicy.timeout) is not a target.
+                    if matched_model_changes and is_model:
                         enclosing = (
                             node.parent if (node.parent and node.parent.type == "decorated_definition") else node
                         )
@@ -425,15 +680,23 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                                 is_type_definition=True,
                             )
                         )
-            else:  # typescript
-                if node.type in ("string", "template_string") and _is_executable_ts(node):
-                    text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
-                    matched = []
-                    for pat, chs in path_patterns:
-                        if pat.search(text):
-                            matched.extend(chs)
+            else:  # typescript / javascript
+                is_concat = (
+                    node.type == "binary_expression"
+                    and not (node.parent is not None and node.parent.type == "binary_expression")
+                )
+                if (node.type in ("string", "template_string") or is_concat) and _is_executable_ts(node):
+                    matched = [] if is_concat else _match_paths(_node_text(node, source_bytes))
+                    if not matched:
+                        folded = _fold_string(node, source_bytes, file_consts[rel_path])
+                        if folded is not None and (is_concat or folded != _node_text(node, source_bytes)):
+                            matched = _match_paths(folded)
                     if matched:
                         enclosing, sym = _get_enclosing_definition(node, "typescript", source_bytes)
+                        if sym is None:
+                            sym = _module_constant_name(enclosing, source_bytes, lang)
+                            if sym:
+                                constant_symbols.add(sym)
                         targets.append(
                             _make_target(
                                 rel_path,
@@ -555,45 +818,64 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
         new_symbols: set[str] = set()
 
         for rel_path, lang, source_bytes, tree, imports_header in parsed_files:
+            aliases = file_aliases[rel_path]
+            call_type = "call" if lang == "python" else "call_expression"
             for node in _walk_tree(tree.root_node):
-                if lang == "python":
-                    if node.type == "call":
-                        called = _get_called_symbol_py(node)
-                        if called and called in symbols_to_search:
-                            enclosing, sym = _get_enclosing_definition(node, "python", source_bytes)
-                            t = _make_target(
-                                rel_path,
-                                lang,
-                                enclosing,
-                                sym,
-                                imports_header,
-                                source_bytes,
-                                symbol_to_changes[called],
-                                is_caller_reference=True,
-                            )
-                            new_targets.append(t)
-                            if sym and sym not in known_symbols:
-                                new_symbols.add(sym)
-                                symbol_to_changes[sym].extend(symbol_to_changes[called])
-                else:  # typescript
-                    if node.type == "call_expression":
-                        called = _get_called_symbol_ts(node)
-                        if called and called in symbols_to_search:
-                            enclosing, sym = _get_enclosing_definition(node, "typescript", source_bytes)
-                            t = _make_target(
-                                rel_path,
-                                lang,
-                                enclosing,
-                                sym,
-                                imports_header,
-                                source_bytes,
-                                symbol_to_changes[called],
-                                is_caller_reference=True,
-                            )
-                            new_targets.append(t)
-                            if sym and sym not in known_symbols:
-                                new_symbols.add(sym)
-                                symbol_to_changes[sym].extend(symbol_to_changes[called])
+                referenced: Optional[str] = None
+                if node.type == call_type:
+                    called, receiver = _call_target(node, source_bytes, lang)
+                    if (
+                        called
+                        and called in symbols_to_search
+                        and called not in constant_symbols
+                        and _call_matches_symbol(called, receiver, symbol_kinds.get(called, set()), aliases)
+                    ):
+                        referenced = called
+                elif node.type == "identifier" and constant_symbols & symbols_to_search:
+                    name = _node_text(node, source_bytes)
+                    if name in constant_symbols and name in symbols_to_search:
+                        parent = node.parent
+                        is_definition = parent is not None and (
+                            (parent.type == "assignment" and parent.child_by_field_name("left") == node)
+                            or (parent.type == "variable_declarator" and parent.child_by_field_name("name") == node)
+                        )
+                        visible = name in file_consts[rel_path] or re.search(
+                            rf"\b{re.escape(name)}\b", imports_header
+                        )
+                        if not is_definition and visible:
+                            referenced = name
+                elif node.type in ("attribute", "member_expression") and constant_symbols & symbols_to_search:
+                    attr = node.child_by_field_name("attribute" if lang == "python" else "property")
+                    obj = node.child_by_field_name("object")
+                    if attr is not None and obj is not None:
+                        name = _node_text(attr, source_bytes)
+                        is_call_fn = node.parent is not None and node.parent.type == call_type
+                        if (
+                            not is_call_fn
+                            and name in constant_symbols
+                            and name in symbols_to_search
+                            and _node_text(obj, source_bytes) in aliases
+                        ):
+                            referenced = name
+                if referenced is None:
+                    continue
+                enclosing, sym = _get_enclosing_definition(node, lang, source_bytes)
+                if enclosing is not None and _module_constant_name(enclosing, source_bytes, lang) == referenced:
+                    continue
+                t = _make_target(
+                    rel_path,
+                    lang,
+                    enclosing,
+                    sym,
+                    imports_header,
+                    source_bytes,
+                    symbol_to_changes[referenced],
+                    is_caller_reference=True,
+                )
+                new_targets.append(t)
+                if sym and sym not in known_symbols:
+                    new_symbols.add(sym)
+                    symbol_to_changes[sym].extend(symbol_to_changes[referenced])
 
         targets.extend(new_targets)
         known_symbols.update(new_symbols)

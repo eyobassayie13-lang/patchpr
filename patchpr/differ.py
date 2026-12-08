@@ -710,6 +710,31 @@ def _diff_parameters(
     return changes
 
 
+INFERRED_MATCH_NOTE = " [inferred match, not confirmed by operationId: requires review]"
+INFERRED_RENAME_NOTE = " [inferred rename (OpenAPI has no field identity): requires review]"
+
+
+def _keep_inferred_notes(original: str, rewritten: str) -> str:
+    """Carries inferred-match notes over when a change summary is rewritten for a caller context."""
+    for note in (INFERRED_RENAME_NOTE, INFERRED_MATCH_NOTE):
+        if note in original and note not in rewritten:
+            rewritten = f"{rewritten}{note}"
+    return rewritten
+
+
+def _inferred(changes: list[BreakingChange], note: str) -> list[BreakingChange]:
+    """Marks changes derived from a heuristic match as requiring human review (strict mode)."""
+    return [
+        c.model_copy(
+            update={
+                "requires_review": True,
+                "summary": c.summary if c.summary.endswith(note) else f"{c.summary}{note}",
+            }
+        )
+        for c in changes
+    ]
+
+
 def _detect_field_renames(
     old_spec: dict,
     new_spec: dict,
@@ -980,7 +1005,7 @@ def _adapt_request_change(
         field_path=f_path,
         old_value=c.old_value,
         new_value=c.new_value,
-        summary=summary,
+        summary=_keep_inferred_notes(c.summary, summary),
         requires_review=c.requires_review,
     )
 
@@ -1013,7 +1038,7 @@ def _adapt_response_change(
         field_path=f_path,
         old_value=c.old_value,
         new_value=c.new_value,
-        summary=summary,
+        summary=_keep_inferred_notes(c.summary, summary),
         requires_review=c.requires_review,
     )
 
@@ -1051,7 +1076,7 @@ def _adapt_schema_change(
         field_path=f_path,
         old_value=c.old_value,
         new_value=c.new_value,
-        summary=summary,
+        summary=_keep_inferred_notes(c.summary, summary),
         requires_review=c.requires_review,
     )
 
@@ -1271,6 +1296,7 @@ def _diff_request_schema(
     renamed_old = {r[0] for r in renames}
     renamed_new = {r[1] for r in renames}
 
+    _rename_start = len(changes)
     for old_name, new_name in renames:
         f_path = f"{prefix}.{new_name}" if prefix else new_name
         old_f_path = f"{prefix}.{old_name}" if prefix else old_name
@@ -1299,6 +1325,7 @@ def _diff_request_schema(
                 ctx=ctx,
             )
         )
+    changes[_rename_start:] = _inferred(changes[_rename_start:], INFERRED_RENAME_NOTE)
 
     # Remaining removed properties
     for old_name in sorted(removed_names - renamed_old):
@@ -1531,6 +1558,7 @@ def _diff_response_schema(
         )
         avail_summary = f" [available response fields: {{{fields_str}}}]"
 
+    _rename_start = len(changes)
     for old_name, new_name in renames:
         f_path = f"{prefix}.{new_name}" if prefix else new_name
         old_f_path = f"{prefix}.{old_name}" if prefix else old_name
@@ -1559,6 +1587,7 @@ def _diff_response_schema(
                 ctx=ctx,
             )
         )
+    changes[_rename_start:] = _inferred(changes[_rename_start:], INFERRED_RENAME_NOTE)
 
     # Remaining removed response properties
     for old_name in sorted(removed_names - renamed_old):
@@ -2111,6 +2140,7 @@ def diff_openapi_specs(
                 if method in old_path_item:
                     old_op = old_path_item[method] or {}
                     matched_new_path = None
+                    matched_by_operation_id = False
 
                     # Try matching operationId in added paths
                     if isinstance(old_op, dict) and "operationId" in old_op:
@@ -2118,6 +2148,7 @@ def diff_openapi_specs(
                             target_op = new_paths[ap].get(method)
                             if isinstance(target_op, dict) and target_op.get("operationId") == old_op.get("operationId"):
                                 matched_new_path = ap
+                                matched_by_operation_id = True
                                 break
 
                     # If only 1 added path has this method, correlate as moved endpoint
@@ -2155,6 +2186,7 @@ def diff_openapi_specs(
                         req_summary = _summarize_schema_properties(new, new_req_schema)
                         req_ctx = f" [target request fields: {req_summary}]" if (req_summary and req_summary != "any") else ""
 
+                        move_start = len(changes)
                         changes.append(
                             BreakingChange(
                                 change_type=ChangeType.ENDPOINT_REMOVED,
@@ -2179,6 +2211,8 @@ def diff_openapi_specs(
                                 ctx,
                             )
                         )
+                        if not matched_by_operation_id:
+                            changes[move_start:] = _inferred(changes[move_start:], INFERRED_MATCH_NOTE)
                     else:
                         changes.append(
                             BreakingChange(
@@ -2214,20 +2248,23 @@ def diff_openapi_specs(
                             matched_new_method = added_m
                             break
 
+                method_inferred = False
                 if not matched_new_method and len(old_active_methods) == 1 and len(added_methods) == 1:
                     matched_new_method = added_methods[0]
+                    method_inferred = True
 
                 if matched_new_method:
-                    changes.append(
-                        BreakingChange(
-                            change_type=ChangeType.ENDPOINT_METHOD_CHANGED,
-                            method=method.upper(),
-                            path=path,
-                            old_value=method.upper(),
-                            new_value=matched_new_method.upper(),
-                            summary=f"Endpoint {path} method changed from {method.upper()} to {matched_new_method.upper()}",
-                        )
+                    method_change = BreakingChange(
+                        change_type=ChangeType.ENDPOINT_METHOD_CHANGED,
+                        method=method.upper(),
+                        path=path,
+                        old_value=method.upper(),
+                        new_value=matched_new_method.upper(),
+                        summary=f"Endpoint {path} method changed from {method.upper()} to {matched_new_method.upper()}",
                     )
+                    if method_inferred:
+                        method_change = _inferred([method_change], INFERRED_MATCH_NOTE)[0]
+                    changes.append(method_change)
                 else:
                     changes.append(
                         BreakingChange(

@@ -1001,8 +1001,11 @@ def test_cli_run_pipeline_end_to_end(tmp_path: Path):
         client=mock_patcher,
     )
 
-    assert result.verification_passed is True
-    assert result.outcome == MigrationOutcome.VERIFIED
+    # Phase 4 (strict differ): 'payer' -> 'payer_pubkey' is an inferred rename, so even though the
+    # sandbox checks pass, the run needs human review and nothing is written to the repo.
+    assert result.verification_passed is False
+    assert result.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert any(c.requires_review and c.change_type.value == "REQUEST_FIELD_RENAMED" for c in result.changes)
     assert len(result.checks) == 1
     assert result.checks[0].status == "passed"
     assert result.checks[0].command is not None
@@ -1014,7 +1017,7 @@ def test_cli_run_pipeline_end_to_end(tmp_path: Path):
     assert result.old_spec_sha256 is not None and len(result.old_spec_sha256) == 64
     assert result.new_spec_sha256 is not None and len(result.new_spec_sha256) == 64
     assert result.old_spec_sha256 != result.new_spec_sha256
-    assert "payer_pubkey" in (repo_dir / "client.py").read_text(encoding="utf-8")
+    assert (repo_dir / "client.py").read_text(encoding="utf-8") == client_code
 
 
 def test_cli_main_argument_parsing(tmp_path: Path):
@@ -1072,12 +1075,14 @@ def test_no_harness_detected_marks_needs_review_and_skips_apply(tmp_path: Path):
     old_spec = yaml.dump({
         "openapi": "3.0.0",
         "info": {"title": "API", "version": "1.0"},
-        "paths": {"/api/v1/old": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        # Phase 4: matching operationId keeps this move deterministic so the test still reaches
+        # harness detection (an inferred move would stop earlier with needs_review).
+        "paths": {"/api/v1/old": {"get": {"operationId": "fetchItems", "responses": {"200": {"description": "OK"}}}}},
     })
     new_spec = yaml.dump({
         "openapi": "3.0.0",
         "info": {"title": "API", "version": "1.1"},
-        "paths": {"/api/v2/new": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        "paths": {"/api/v2/new": {"get": {"operationId": "fetchItems", "responses": {"200": {"description": "OK"}}}}},
     })
 
     def mock_patcher(prompt: str) -> PatchBatch:
@@ -2258,9 +2263,20 @@ def test_typescript_pipeline_end_to_end_verification_and_protection(tmp_path: Pa
         apply=True,
         client=mock_valid_patcher,
     )
-    assert pass_res.verification_passed is True
+    # Phase 4 (strict differ): max_tokens -> max_output_tokens and text -> output_text are inferred
+    # renames, so the run needs review even though every sandbox check passed; --apply writes nothing.
+    assert pass_res.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert pass_res.verification_passed is False
+    assert pass_res.checks and all(c.status == "passed" for c in pass_res.checks)
     assert len(pass_res.edits_applied) == 3
-    assert pass_res.targets_found == 5
+    # Phase 4: 5 -> 6, tests/client.test.mjs is now parsed (.mjs) and traced as a caller.
+    assert pass_res.targets_found == 6
+    assert (working_repo / "src/types.ts").read_text(encoding="utf-8") == orig_types
+
+    # A reviewer accepting the patch: apply it, then compile and test the real repository.
+    from patchpr.patcher import apply_edits_safely
+
+    assert len(apply_edits_safely(working_repo, valid_edits, atomic=True)) == 3
 
     # Run tsc and npm test directly on the applied repository
     tsc_proc = subprocess.run(

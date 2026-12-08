@@ -222,7 +222,7 @@ class CodeTarget(BaseModel):
     """Represents a code location affected by a breaking change."""
 
     file_path: str
-    language: Literal["python", "typescript"]
+    language: Literal["python", "typescript", "javascript"]
     symbol_name: Optional[str] = None
     start_line: int
     end_line: int

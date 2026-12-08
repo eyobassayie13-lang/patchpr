@@ -104,13 +104,14 @@ def _build_prompt_for_file(
         "2. Do NOT rewrite entire files or touch unrelated logic.",
         "3. Every search_block MUST match an exact, verbatim block in the file (including whitespace).",
         "4. Every search_block MUST be unique (exactly 1 occurrence) in the file.",
-        "5. PRESERVE PUBLIC FUNCTION SIGNATURES: When an API renames fields, converts units (e.g. float dollars -> int cents), or adds new required metadata fields (e.g. idempotency_key):",
-        "   - Patch the API client (e.g. client.py / aiClient.ts) AND adapt parameters inside the immediate caller (e.g. checkout.py / service.ts -> calculate round(dollar_amount * 100) or str(uuid.uuid4())), preserving public function signatures so upstream callers and test files do not break unnecessarily.",
-        "   - Always use round(amount * 100) when converting float currency to integer cents (avoiding float precision bugs like 19.99 * 100 = 1998).",
-        "   - When fields are moved into nested objects according to target request fields (e.g. 'user' moved to 'metadata.user_id'), construct the nested object payload in the caller and client (e.g. metadata: userId ? { user_id: userId } : undefined or if (req.metadata) payload.metadata = req.metadata).",
-        "   - In TypeScript, update interface/type definitions in types files to reflect the new request and response shapes, and update response property access (e.g. output_text instead of text).",
+        "5. PRESERVE PUBLIC FUNCTION SIGNATURES: When an API renames fields, changes units or types, or adds new required fields:",
+        "   - Patch the API client code AND adapt values inside its immediate callers, preserving public function signatures so upstream callers and tests do not break unnecessarily.",
+        "   - Derive every new field name, nesting, type and unit ONLY from the BREAKING CHANGES and TARGET ENDPOINT SCHEMAS below; never invent fields or values that are not listed there.",
+        "   - For numeric unit conversions use exact, rounding-safe arithmetic in the target language rather than truncating floating-point results.",
+        "   - When fields move into nested objects, construct the nested payload exactly as the target request fields describe, in both the caller and the client.",
+        "   - In typed languages, update the request/response type definitions to the new shapes and update response property access to the new field names.",
         "   - Keep client method and function names consistent between callers and implementation.",
-        "   - When upstream service functions adapt or cast response types (e.g. converting a string back to an integer), downstream caller and test assertions (e.g. assert total == 4200) MUST be preserved as-is.",
+        "   - When upstream service functions adapt or cast response types, downstream caller and test assertions MUST be preserved as-is.",
         "6. TEST PRESERVATION: Never rewrite test assertions just to weaken a test. Only edit a test file if it directly mocks or calls the deprecated raw API schema itself.",
         "",
         "BREAKING CHANGES TO ADDRESS:",
@@ -800,7 +801,11 @@ def generate_patches(
 
     for file_path in sorted_files:
         file_targets = targets_by_file[file_path]
-        file_lang = file_targets[0].language if file_targets else ("python" if file_path.endswith(".py") else "typescript")
+        file_lang = file_targets[0].language if file_targets else (
+            "python"
+            if file_path.endswith(".py")
+            else ("javascript" if file_path.endswith((".js", ".jsx", ".mjs", ".cjs")) else "typescript")
+        )
 
         # Get relevant changes for this file's targets (or fallback to all changes)
         relevant = filter_changes(changes, file_targets)
@@ -1040,7 +1045,8 @@ def _get_top_import_bounds(rel_posix: str, content: str) -> tuple[int, Optional[
         return max_line, first_def_line
 
     if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
-        parser = _TSX_PARSER if ext in (".tsx", ".jsx") else _TS_PARSER
+        # Plain .js may contain JSX; the TSX grammar parses JavaScript and JSX.
+        parser = _TS_PARSER if ext == ".ts" else _TSX_PARSER
         tree = parser.parse(source_bytes)
         max_line = 0
         first_def_line = None

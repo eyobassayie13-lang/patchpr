@@ -24,6 +24,9 @@ from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.models import GitHubMigrationResult, GitHubRunStatus, PatchEdit
 from patchpr.verifier import _build_sandbox_env, verify_in_sandbox
 
+# Phase 4: fixture moves carry a matching operationId, so the /v1 -> /v2 move is deterministic
+# (inferred moves now require review; these tests exercise PR/worker paths, not inference).
+
 OLD_SPEC = """
 openapi: 3.0.3
 info:
@@ -32,6 +35,7 @@ info:
 paths:
   /v1/users:
     get:
+      operationId: listUsers
       responses:
         '200':
           description: OK
@@ -45,6 +49,7 @@ info:
 paths:
   /v2/users:
     get:
+      operationId: listUsers
       responses:
         '200':
           description: OK

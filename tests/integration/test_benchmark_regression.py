@@ -52,7 +52,15 @@ def test_benchmark_time_multiplier_resolution(monkeypatch: pytest.MonkeyPatch):
         "expected_targets",
         "expected_files",
         "expected_change_types",
+        "expected_review",
     ),
+    # Phase 4 changed expectations (strict differ + JavaScript support):
+    # - expected_review is new: changes inferred without an operationId match or by field-name
+    #   similarity are requires_review. live_demo's v1 createCharge -> v2 createPayment move has no
+    #   matching operationId, so the move and all 5 changes derived from it need review (6/6);
+    #   ts_demo's 2 field renames are inferred (2/3); stripe_demo has no inferred changes (0/8).
+    # - ts_demo targets 5 -> 6: tests/client.test.mjs is now parsed (.mjs support) and is found as
+    #   a caller of the affected client, exactly as Python test files already were.
     [
         (
             "live_demo",
@@ -66,17 +74,19 @@ def test_benchmark_time_multiplier_resolution(monkeypatch: pytest.MonkeyPatch):
                 ChangeType.REQUIRED_REQUEST_FIELD_ADDED,
                 ChangeType.RESPONSE_FIELD_RENAMED,
             },
+            6,
         ),
         (
             "ts_demo",
             3,
-            5,
-            {"src/aiClient.ts", "src/service.ts", "src/types.ts"},
+            6,
+            {"src/aiClient.ts", "src/service.ts", "src/types.ts", "tests/client.test.mjs"},
             {
                 ChangeType.REQUEST_FIELD_REMOVED,
                 ChangeType.REQUEST_FIELD_RENAMED,
                 ChangeType.RESPONSE_FIELD_RENAMED,
             },
+            2,
         ),
         (
             "stripe_demo",
@@ -87,6 +97,7 @@ def test_benchmark_time_multiplier_resolution(monkeypatch: pytest.MonkeyPatch):
                 ChangeType.REQUEST_FIELD_REMOVED,
                 ChangeType.RESPONSE_FIELD_TYPE_CHANGED,
             },
+            0,
         ),
     ],
 )
@@ -96,6 +107,7 @@ def test_deterministic_demo_benchmarks(
     expected_targets: int,
     expected_files: set[str],
     expected_change_types: set[ChangeType],
+    expected_review: int,
 ):
     """Asserts exact breaking-change counts, AST target counts, and latency thresholds across all demos."""
     multiplier = _benchmark_time_multiplier()
@@ -118,6 +130,7 @@ def test_deterministic_demo_benchmarks(
     )
     assert len(changes) == expected_changes
     assert {c.change_type for c in changes} == expected_change_types
+    assert sum(c.requires_review for c in changes) == expected_review
 
     t1 = time.perf_counter()
     targets = locate_affected_targets(demo_dir / "client_repo", changes)

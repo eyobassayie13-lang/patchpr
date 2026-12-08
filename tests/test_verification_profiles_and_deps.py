@@ -26,6 +26,9 @@ TEST_WEBHOOK_SECRET = "test-s3-webhook-secret"
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_API_KEY}"}
 
 
+# Phase 4: fixture moves carry a matching operationId, so the /v1 -> /v2 move is deterministic
+# (inferred moves now require review; these tests exercise PR/worker paths, not inference).
+
 def _init_bare_repo(root: Path, files: dict[str, str]) -> Path:
     bare_path = root / "bare.git"
     seed_dir = root / "seed"
@@ -137,14 +140,14 @@ def test_custom_test_cmd_propagates_from_jobs_api_to_worker_and_runner(
         {
             "openapi": "3.0.3",
             "info": {"title": "API", "version": "1.0.0"},
-            "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+            "paths": {"/v1/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
         }
     )
     new_spec = json.dumps(
         {
             "openapi": "3.0.3",
             "info": {"title": "API", "version": "2.0.0"},
-            "paths": {"/v2/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+            "paths": {"/v2/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
         }
     )
     (tmp_path / "old.json").write_text(old_spec, encoding="utf-8")
@@ -294,12 +297,12 @@ def test_dependency_prep_requires_package_lock_and_pinned_requirements(tmp_path:
     old_spec = {
         "openapi": "3.0.3",
         "info": {"title": "API", "version": "1.0.0"},
-        "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        "paths": {"/v1/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
     }
     new_spec = {
         "openapi": "3.0.3",
         "info": {"title": "API", "version": "2.0.0"},
-        "paths": {"/v2/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        "paths": {"/v2/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
     }
     (tmp_path / "old.json").write_text(json.dumps(old_spec), encoding="utf-8")
     (tmp_path / "new.json").write_text(json.dumps(new_spec), encoding="utf-8")
@@ -396,14 +399,14 @@ def test_docker_mode_runs_dependency_fetch_inside_container_not_host(
         {
             "openapi": "3.0.3",
             "info": {"title": "API", "version": "1.0.0"},
-            "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+            "paths": {"/v1/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
         }
     )
     new_spec = json.dumps(
         {
             "openapi": "3.0.3",
             "info": {"title": "API", "version": "2.0.0"},
-            "paths": {"/v2/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+            "paths": {"/v2/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
         }
     )
     (tmp_path / "old.json").write_text(old_spec, encoding="utf-8")

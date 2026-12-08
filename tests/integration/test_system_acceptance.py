@@ -42,6 +42,9 @@ from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository
 from patchpr.verifier import verify_in_sandbox
 
+# Phase 4: fixture moves carry a matching operationId, so the /v1 -> /v2 move is deterministic
+# (inferred moves now require review; these tests exercise PR/worker paths, not inference).
+
 OLD_SPEC = """openapi: 3.0.3
 info:
   title: Acceptance API
@@ -49,6 +52,7 @@ info:
 paths:
   /v1/users:
     get:
+      operationId: listUsers
       responses:
         '200':
           description: OK
@@ -61,6 +65,7 @@ info:
 paths:
   /v2/users:
     get:
+      operationId: listUsers
       responses:
         '200':
           description: OK
@@ -617,7 +622,7 @@ def test_sys_08_malicious_openapi_ssrf_and_external_ref_blocked(tmp_path: Path):
     old_doc = {
         "openapi": "3.0.3",
         "info": {"title": "SSRF Spec", "version": "1.0.0"},
-        "paths": {"/v1/users": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        "paths": {"/v1/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "OK"}}}}},
     }
     changes = diff_openapi_specs(old_doc, spec_with_ext_ref)
     assert any(

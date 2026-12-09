@@ -114,8 +114,12 @@ def _resolve_allowed_repos(request: Request) -> Optional[set[str]]:
 
 
 def _sanitize_job(job: MigrationJob) -> MigrationJob:
+    delivery_id = job.delivery_id
+    if delivery_id and delivery_id.startswith("api:"):
+        delivery_id = delivery_id.split(":", 2)[2]  # the caller's own key, without its namespace
     return job.model_copy(
         update={
+            "delivery_id": delivery_id,
             "old_spec_source": sanitize_text(job.old_spec_source) or "",
             "new_spec_source": sanitize_text(job.new_spec_source) or "",
             "test_cmd": sanitize_text(job.test_cmd),
@@ -230,6 +234,13 @@ def create_job(
                 detail=f"Repository '{body.repo_slug}' is not authorized",
             )
 
+    # Client idempotency keys are only unique per caller. Namespace them so one tenant (or the
+    # platform key) can neither read another caller's job by guessing its key nor pre-claim it,
+    # and so they never collide with GitHub webhook delivery GUIDs, stored unprefixed.
+    scoped_delivery_id = (
+        _scoped_api_delivery_id(tenant_id, body.delivery_id) if body.delivery_id is not None else None
+    )
+
     try:
         job, is_duplicate = manager.enqueue_job(
             repo_slug=body.repo_slug,
@@ -238,7 +249,7 @@ def create_job(
             base_branch=body.base_branch,
             commit_sha=body.commit_sha,
             old_commit_sha=body.old_commit_sha,
-            delivery_id=body.delivery_id,
+            delivery_id=scoped_delivery_id,
             event_type="manual",
             payload_summary={"source": "api", "repo_slug": body.repo_slug},
             outcome="accepted",
@@ -253,9 +264,15 @@ def create_job(
             detail=sanitize_text(str(exc)) or "Invalid job payload",
         ) from exc
 
+    if is_duplicate and job.tenant_id != tenant_id:  # defence in depth; unreachable when scoped
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="delivery_id already in use")
     if is_duplicate:
         response.status_code = status.HTTP_200_OK
     return _sanitize_job(job)
+
+
+def _scoped_api_delivery_id(tenant_id: str | None, delivery_id: str) -> str:
+    return f"api:{tenant_id or '_platform'}:{delivery_id}"
 
 
 @router.post("/{job_id}/retry", response_model=MigrationJob, status_code=status.HTTP_202_ACCEPTED)

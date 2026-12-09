@@ -71,6 +71,7 @@ Do not store installation tokens, App private keys, provider API keys, or other 
 Assume webhook delivery and worker execution are **at least once**, not exactly once. Make effects idempotent:
 
 - Unique delivery ID prevents duplicate jobs from GitHub delivery retries.
+- A `delivery_id` supplied to `POST /jobs` is an idempotency key private to the caller: it is stored as `api:<tenant id or _platform>:<key>`, so two tenants (or a tenant and the platform key) may use the same key without seeing or blocking each other's jobs, and an API key can never match a GitHub `X-GitHub-Delivery` GUID (stored unprefixed). Responses show the caller's key without the namespace.
 - A job has a stable internal ID used to identify its branch/PR operation.
 - A worker re-checks current job state before performing a non-repeatable transition.
 - Branch and PR operations should detect an existing result for that job before creating another one.

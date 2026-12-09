@@ -110,13 +110,21 @@ _BARE_ASSIGN_RE = re.compile(
     r"""(?P<val>[^\s"'`()\[\]{},;=]+)(?=\s*(?:$|#|;|,|//))""",
     re.MULTILINE,
 )
-# Unquoted YAML-style `password: hunter2`. Values without a digit or symbol look like type
-# annotations (`token: str`, `api_key: SecretStr`) and are left alone.
+# Unquoted YAML/INI-style `password: hunter2` / `password: changeme` at the end of a line.
+# In code the same shape is a type annotation (`token: str`, `api_key: SecretStr`,
+# `password: string`), so a plain word value is only redacted when it does not look like a type:
+# see _is_type_like_word.
 _BARE_COLON_RE = re.compile(
     rf"""(?P<pre>(?<![A-Za-z0-9_$.])(?P<name>{_IDENT})[ \t]*:[ \t]+)"""
-    r"""(?P<val>(?=[^\s"'`()\[\]{},;]*[0-9!@#%^&*+/~\-])[^\s"'`()\[\]{},;]+)(?=\s*(?:$|#))""",
+    r"""(?P<val>[^\s"'`()\[\]{},;]+)(?=\s*(?:$|#))""",
     re.MULTILINE,
 )
+_TYPE_WORDS = frozenset({
+    "str", "string", "bytes", "int", "integer", "float", "number", "bool", "boolean", "any",
+    "unknown", "object", "dict", "list", "tuple", "set", "none", "null", "nil", "undefined",
+    "never", "void", "optional", "secretstr", "secretbytes", "bigint", "symbol", "char",
+})
+_PLAIN_WORD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 # Every detector needs one of these substrings on the line where a value is learned; used to
 # skip irrelevant lines when scanning whole repositories (correctness does not depend on it for
 # prompt redaction, which always runs every detector over the full text).
@@ -156,6 +164,13 @@ def _is_propagatable(value: str) -> bool:
     return len(value) >= _PROPAGATE_ANY_LEN or any(not c.isalpha() for c in value)
 
 
+def _is_type_like_word(value: str) -> bool:
+    """True for bare words that read as a type annotation rather than a configured value."""
+    if not _PLAIN_WORD_RE.match(value) or any(c.isdigit() for c in value):
+        return False
+    return value[0].isupper() or value.lower() in _TYPE_WORDS or "." in value or len(value) < 4
+
+
 def _is_redactable_value(value: str) -> bool:
     stripped = value.strip()
     return stripped.lower() not in _NON_SECRET_LITERALS and REDACTED not in stripped
@@ -180,7 +195,9 @@ def _redact(text: str, known_values: Iterable[str]) -> tuple[str, Counter[str], 
             return REDACTED
         redacted = pattern.sub(_sub_token, redacted)
 
-    def _value_sub(kind: str, *, needs_secret_name: bool, bare: bool = False) -> Callable[[re.Match[str]], str]:
+    def _value_sub(
+        kind: str, *, needs_secret_name: bool, bare: bool = False, colon: bool = False
+    ) -> Callable[[re.Match[str]], str]:
         def _sub(m: re.Match[str]) -> str:
             value = m.group("val")
             if needs_secret_name and not is_secret_name(m.group("name")):
@@ -188,6 +205,8 @@ def _redact(text: str, known_values: Iterable[str]) -> tuple[str, Counter[str], 
             # An unquoted identifier is a code reference (self.api_key = api_key), not a literal,
             # except in env-file style NAME=value lines.
             if bare and _CODE_REFERENCE_RE.match(value) and not _ENV_STYLE_ASSIGN_RE.match(m.group("pre")):
+                return m.group(0)
+            if colon and _is_type_like_word(value):
                 return m.group(0)
             quoted = len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]
             inner = value[1:-1] if quoted else value
@@ -205,7 +224,7 @@ def _redact(text: str, known_values: Iterable[str]) -> tuple[str, Counter[str], 
     for pattern in (_QUOTED_ASSIGN_RE, _SUBSCRIPT_ASSIGN_RE, _ENV_DEFAULT_RE, _ENV_COALESCE_RE, _INLINE_ENV_RE):
         redacted = pattern.sub(_value_sub("secret_assignment", needs_secret_name=True), redacted)
     redacted = _BARE_ASSIGN_RE.sub(_value_sub("secret_assignment", needs_secret_name=True, bare=True), redacted)
-    redacted = _BARE_COLON_RE.sub(_value_sub("secret_assignment", needs_secret_name=True), redacted)
+    redacted = _BARE_COLON_RE.sub(_value_sub("secret_assignment", needs_secret_name=True, colon=True), redacted)
 
     # A detected value may also appear elsewhere without its name, e.g. in a failing assertion
     # printed by the test runner; scrub every copy, longest first.

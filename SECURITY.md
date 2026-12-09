@@ -6,6 +6,7 @@ PatchPR executes verification commands on target client repositories and fetches
 
 ### 1. Sandbox Execution (ADR-002)
 - **Container Isolation (`--sandbox docker`, default for automation & worker):** Runs repository test/typecheck commands inside `patchpr-sandbox:latest` with `--network=none`, `--read-only`, ephemeral `/tmp` tmpfs (`noexec,nosuid,size=64m`), `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, unprivileged UID/GID `10001:10001`, `--cpus=1.0`, `--memory=512m`, `--pids-limit=128`, and guaranteed `docker rm -f` cleanup on timeout.
+- **Local Mode (`--sandbox local`, CLI default and the GitHub Action):** Not an isolation boundary. Commands run as the invoking user with the real `HOME` and network; only the environment variables are reduced to an allowlist. Repository code can read the user's files (`~/.ssh`, cloud credentials) by path. `HOME` is deliberately not replaced: doing so would break toolchains installed under it (pyenv, nvm, user-site packages) without protecting files reachable by absolute path. Use Docker mode for any repository you would not run locally anyway.
 - **Path & Symlink Containment:** `resolve_contained_path()` and `apply_edits_safely()` reject absolute paths, `..` traversal, and symlinks resolving outside the workspace root. Docker workspace setup strips escaping symlinks before mounting `/workspace`.
 - **Fail-Closed Verification Gate:** No repository files are overwritten (local `--apply`) or pushed to GitHub unless edits apply cleanly and at least one real verification check runs and passes (`MigrationOutcome.VERIFIED`). Missing test harnesses result in `MigrationOutcome.NEEDS_REVIEW`.
 
@@ -21,6 +22,7 @@ PatchPR executes verification commands on target client repositories and fetches
 - Verification subprocesses receive only a minimal `SAFE_ENV_ALLOWLIST`; `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, `GITHUB_APP_PRIVATE_KEY`, and `DATABASE_URL` are stripped.
 - Git clone/push operations use ephemeral `0o700` `GIT_ASKPASS` scripts with `GIT_TERMINAL_PROMPT=0` so tokens never appear in process `argv` or `.git/config`.
 - Error messages, logs, sandbox outputs, and persisted `job_events` pass through secret redaction (`redact_secret` / `sanitize_text` / `sanitize_details`).
+- Redaction is best-effort, content-based (`patchpr/redaction.py`): known token formats (GitHub, Stripe, AWS, Slack, JWT, private keys), URL and connection-string passwords, values assigned to secret-looking names (`DB_PASS = ...`, `password: ...`), and every echo of a value learned from the repository's own files. It cannot recognise an arbitrary secret with no recognisable format or name (for example a random string printed on its own). AI retries are skipped when the repository scan is incomplete.
 
 ## Safe Source Archiving
 

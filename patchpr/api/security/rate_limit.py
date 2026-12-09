@@ -20,6 +20,7 @@ from typing import Any, Callable
 from fastapi import Depends, HTTPException, Request, status
 
 from patchpr.api.security.auth import AuthContext, require_api_key
+from patchpr.observability.metrics import METRICS
 
 DEFAULT_RATE_LIMIT_PER_MIN = 60
 DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN = 300
@@ -259,6 +260,7 @@ def require_rate_limit(
     bucket_key = f"api:tenant:{auth.tenant_id}" if auth.tenant_id else "api:admin"
     allowed, retry_after = _allow_or_503(limiter, bucket_key)
     if not allowed:
+        METRICS.rate_limited.inc(scope="api")
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Rate limit exceeded",
@@ -272,6 +274,7 @@ def enforce_webhook_rate_limit(request: Request, bucket_key: str) -> None:
     limiter = _get_or_create_webhook_limiter(request)
     allowed, retry_after = _allow_or_503(limiter, f"webhook:{bucket_key}")
     if not allowed:
+        METRICS.rate_limited.inc(scope="webhook")
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Webhook rate limit exceeded",

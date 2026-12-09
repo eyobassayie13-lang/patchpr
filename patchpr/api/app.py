@@ -1,12 +1,13 @@
 """FastAPI application factory for the PatchPR Webhook Gateway (Milestone 2C-2)."""
 
+import time
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Optional
 
 try:
     from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, Response
 except ImportError as exc:
     raise ImportError(
         "FastAPI is required for the PatchPR API server. "
@@ -14,12 +15,17 @@ except ImportError as exc:
     ) from exc
 
 from patchpr import __version__
-from patchpr.env import load_entrypoint_dotenv
-
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.tenants import router as tenants_router
 from patchpr.api.routes.webhooks import router as webhooks_router
+from patchpr.env import load_entrypoint_dotenv
 from patchpr.jobs.manager import JobManager
+from patchpr.observability import (
+    METRICS,
+    configure_logging,
+    metrics_authorized,
+    render_metrics,
+)
 from patchpr.storage.database import Database
 from patchpr.storage.migrations import check_database_readiness
 from patchpr.storage.repositories import JobRepository
@@ -50,6 +56,36 @@ async def _send_json_error(
 ) -> None:
     response = JSONResponse(status_code=status_code, content={"detail": detail})
     await response(scope, receive, send)
+
+
+class MetricsMiddleware:
+    """Records request count and latency per route template (never the raw path, which would
+    let callers create unbounded label values)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.monotonic()
+        status_holder = {"status": 500}
+
+        async def _send(message: dict) -> None:
+            if message.get("type") == "http.response.start":
+                status_holder["status"] = int(message.get("status", 500))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        finally:
+            route = scope.get("route")
+            template = getattr(route, "path", None) or "unmatched"
+            METRICS.http_requests.inc(
+                method=str(scope.get("method", "")), route=template, status=str(status_holder["status"])
+            )
+            METRICS.http_duration.observe(time.monotonic() - started, route=template)
 
 
 class BodySizeLimitMiddleware:
@@ -186,6 +222,18 @@ def create_app(
     fastapi_app.state.schema_initialized = False
 
     fastapi_app.add_middleware(BodySizeLimitMiddleware)
+    fastapi_app.add_middleware(MetricsMiddleware)
+
+    @fastapi_app.get("/metrics", include_in_schema=False)
+    def metrics(request: Request) -> Response:
+        """Prometheus metrics; 404 unless PATCHPR_METRICS_TOKEN is set, then bearer-protected."""
+        authorized = metrics_authorized(request.headers.get("Authorization"))
+        if authorized is None:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        if not authorized:
+            return JSONResponse(status_code=401, content={"detail": "invalid_metrics_token"},
+                                headers={"WWW-Authenticate": "Bearer"})
+        return Response(render_metrics(), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @fastapi_app.get("/health", tags=["health"])
     def health() -> dict[str, str]:
@@ -249,6 +297,7 @@ def __getattr__(name: str) -> Any:
     if name == "app":
         if _server_app is None:
             load_entrypoint_dotenv(mode="service")
+            configure_logging()
             _server_app = create_app()
         return _server_app
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

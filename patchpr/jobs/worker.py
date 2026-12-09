@@ -24,6 +24,8 @@ from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
 from patchpr.budget import TokenBudget
+from patchpr.observability import METRICS, configure_logging
+from patchpr.observability.server import start_metrics_server
 from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.models import (
     BreakingChange,
@@ -128,6 +130,7 @@ class MigrationWorker:
         self.concurrency = resolve_worker_concurrency(concurrency)
         self.vault = vault
         self.repository_verifier = repository_verifier
+        self._job_metrics = threading.local()
 
     def _resolve_spec_replay(
         self, recorded_sha: Optional[str], label: str
@@ -280,7 +283,9 @@ class MigrationWorker:
         limit = int(tenant["max_tokens_per_job"]) if tenant and tenant.get("max_tokens_per_job") else 0
         if limit <= 0:
             return creds
-        return dataclasses.replace(creds, token_budget=TokenBudget(limit))
+        budget = TokenBudget(limit)
+        self._job_metrics.budget = budget  # read back by _process_claimed_job for metrics
+        return dataclasses.replace(creds, token_budget=budget)
 
     def _can_resume_pr_only(
         self, job: MigrationJob, events: list[JobEvent]
@@ -567,6 +572,29 @@ class MigrationWorker:
     def _process_claimed_job(
         self,
         job: MigrationJob,
+        claim_now: datetime | None = None,
+    ) -> MigrationJob | None:
+        """Processes one claimed job and records metrics (duration, final status, AI tokens)."""
+        self._job_metrics.budget = None
+        METRICS.jobs_in_progress.add(1)
+        started = time.monotonic()
+        final_status = "error"
+        try:
+            done = self._process_claimed_job_inner(job, claim_now=claim_now)
+            final_status = done.status.value if done is not None else "abandoned"
+            return done
+        finally:
+            METRICS.jobs_in_progress.add(-1)
+            tenant = job.tenant_id or "platform"
+            METRICS.jobs_finished.inc(status=final_status, tenant=tenant)
+            METRICS.job_duration.observe(time.monotonic() - started, status=final_status)
+            budget = getattr(self._job_metrics, "budget", None)
+            if budget is not None and budget.used:
+                METRICS.ai_tokens.inc(budget.used, tenant=tenant)
+
+    def _process_claimed_job_inner(
+        self,
+        job: MigrationJob,
         claim_now: Optional[datetime] = None,
     ) -> Optional[MigrationJob]:
         """Executes a previously claimed job with per-claim fencing token and lease heartbeat."""
@@ -823,6 +851,9 @@ class MigrationWorker:
             return
         try:
             counts = self.repository_verifier.run_once()
+            for result, n in counts.items():
+                if n:
+                    METRICS.repo_verifications.inc(n, result=result)
             if any(counts.values()):
                 logger.info("Worker %s repository verification: %s", self.worker_id, counts)
         except Exception as exc:  # noqa: BLE001 - must never stop the job loop; logged, retried next poll
@@ -944,6 +975,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Maximum concurrent jobs per worker process (default: PATCHPR_WORKER_CONCURRENCY or 1).",
     )
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=int(os.environ.get("PATCHPR_WORKER_METRICS_PORT", "0") or 0),
+        help="Serve Prometheus /metrics on this port (requires PATCHPR_METRICS_TOKEN; default off).",
+    )
     return parser
 
 
@@ -953,6 +990,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Service entry point: an explicit --env-file / PATCHPR_ENV_FILE, else ./.env from the
     # operator's deployment directory (never parent directories).
     load_entrypoint_dotenv(mode="service", env_file=args.env_file)
+    configure_logging()
+    metrics_server = start_metrics_server(args.metrics_port) if args.metrics_port else None
     db = Database(db_path=args.db_path) if args.db_path else Database.from_env()
     try:
         repo = JobRepository(db)
@@ -986,6 +1025,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         worker.run_forever(stop_event=stop_event)
         return 0
     finally:
+        if metrics_server is not None:
+            metrics_server.shutdown()
         db.close()
 
 

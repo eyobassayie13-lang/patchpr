@@ -1,0 +1,16 @@
+# Never send local secrets, history or environments to the Docker build context.
+.git
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+venv/
+.venv/
+**/__pycache__
+*.egg-info
+.patchpr/
+*.db
+tests/
+examples/
+deploy/*.env

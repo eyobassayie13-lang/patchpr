@@ -1,0 +1,84 @@
+# PatchPR staging stack: PostgreSQL, API server, worker.
+#
+#   cp deploy/api.env.example deploy/api.env        # fill in
+#   cp deploy/worker.env.example deploy/worker.env  # fill in
+#   export POSTGRES_PASSWORD=...  DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+#   sudo install -d -o 10010 -g 10010 -m 0700 /var/lib/patchpr/work   # owned by the worker user;
+#       or set PATCHPR_WORK_DIR / PATCHPR_WORKER_USER to an absolute host path and its owner
+#   docker compose -f deploy/compose.yaml --profile build build
+#   docker compose -f deploy/compose.yaml up -d
+#
+# Read docs/deployment.md first: the worker controls the Docker daemon, which is root-equivalent
+# on its host. Run it on a dedicated host or VM that holds nothing else.
+name: patchpr
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: patchpr
+      POSTGRES_USER: patchpr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U patchpr -d patchpr"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend]
+    restart: unless-stopped
+
+  api:
+    build: {context: .., dockerfile: docker/Dockerfile.service}
+    image: patchpr-service:${PATCHPR_IMAGE_TAG:-dev}
+    <<: *hardening
+    env_file: [api.env]
+    environment:
+      DATABASE_URL: postgresql://patchpr:${POSTGRES_PASSWORD}@postgres:5432/patchpr
+    # Publish on loopback only; put a TLS-terminating reverse proxy in front.
+    ports: ["127.0.0.1:${PATCHPR_API_PORT:-8000}:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [backend]
+
+  worker:
+    image: patchpr-service:${PATCHPR_IMAGE_TAG:-dev}
+    <<: *hardening
+    command: ["patchpr-worker", "--sandbox", "docker"]
+    # Must own PATCHPR_WORK_DIR on the host (the worker refuses to start otherwise).
+    user: "${PATCHPR_WORKER_USER:-10010:10010}"
+    env_file: [worker.env]
+    environment:
+      DATABASE_URL: postgresql://patchpr:${POSTGRES_PASSWORD}@postgres:5432/patchpr
+      # Workspaces are bind-mounted into sandbox containers by the host daemon, so they must
+      # live at a path that is identical inside this container and on the host.
+      TMPDIR: ${PATCHPR_WORK_DIR:-/var/lib/patchpr/work}
+    group_add: ["${DOCKER_GID:?set DOCKER_GID to the group id of /var/run/docker.sock}"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PATCHPR_WORK_DIR:-/var/lib/patchpr/work}:${PATCHPR_WORK_DIR:-/var/lib/patchpr/work}
+      - ${GITHUB_APP_PRIVATE_KEY_FILE:?set GITHUB_APP_PRIVATE_KEY_FILE}:/run/secrets/github-app.pem:ro
+    healthcheck: {disable: true}
+    depends_on:
+      api: {condition: service_healthy}  # the API applies migrations first
+    networks: [backend]
+
+  # Builds patchpr-sandbox:latest, the image verification runs in. Not a running service.
+  sandbox-image:
+    build: {context: .., dockerfile: docker/Dockerfile.sandbox}
+    image: patchpr-sandbox:latest
+    profiles: [build]
+    command: ["true"]
+
+volumes:
+  pgdata:
+
+networks:
+  backend:

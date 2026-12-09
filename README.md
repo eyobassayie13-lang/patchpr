@@ -140,6 +140,10 @@ Endpoints exposed by the gateway:
 
 Job statuses: `verified`, `pr_created`, `no_changes`, `no_impact`, `needs_review`, `failed` (infrastructure: auth, spec fetch, clone, sandbox). See [API & Worker Architecture](docs/architecture/api_worker_architecture.md). Dependency installation is disabled for worker jobs ([policy](docs/security/dependency_installation.md)).
 
+### 5. Hosted (multi-tenant) deployment
+
+See [docs/deployment.md](docs/deployment.md): service image (`docker/Dockerfile.service`), reference stack (`deploy/compose.yaml`), worker-host security, scaling, metrics and the operations checklist.
+
 ## Docker Verification Sandbox
 
 Build the hardened unprivileged verification image (`python:3.12.8-slim-bookworm` + Node 22 + TypeScript 5.9.3 + `pytest`, running as UID/GID `10001:10001`):

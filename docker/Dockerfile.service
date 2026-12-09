@@ -1,0 +1,37 @@
+# PatchPR API server and worker image (one image, two commands).
+#   API:    uvicorn patchpr.api.app:app --host 0.0.0.0 --port 8000
+#   Worker: patchpr-worker --sandbox docker
+# Repository verification never runs in this image: the worker starts separate, locked-down
+# containers from docker/Dockerfile.sandbox through the Docker daemon (ADR-002).
+FROM docker:27.5.1-cli AS docker_cli
+
+FROM python:3.12.8-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# git: cloning and pushing migration branches. docker CLI: launching sandbox containers.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
+
+WORKDIR /opt/patchpr
+COPY pyproject.toml README.md LICENSE ./
+COPY patchpr ./patchpr
+RUN pip install --no-cache-dir ".[all]" \
+    && rm -rf /root/.cache
+
+# Unprivileged service user (distinct from the sandbox UID 10001).
+RUN groupadd --gid 10010 patchpr \
+    && useradd --uid 10010 --gid 10010 --no-log-init --create-home --home-dir /home/patchpr --shell /usr/sbin/nologin patchpr
+USER 10010:10010
+WORKDIR /home/patchpr
+
+ENV PATCHPR_LOG_FORMAT=json
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"
+CMD ["uvicorn", "patchpr.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]

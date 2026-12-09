@@ -64,6 +64,7 @@ labelled as such.
 - **URL detection:** URL constants and `+`/f-string/template URL building are resolved.
 - **Configurable limits (F12):** `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS`, `PATCHPR_DOCKER_MEMORY_MB`, `PATCHPR_DOCKER_CPUS`, `PATCHPR_DOCKER_PIDS_LIMIT`. All are range-checked and fail closed.
 - **Action input** `allow-no-impact`; CLI and worker option `--env-file`.
+- **Deployment:** `docker/Dockerfile.service` (API and worker, non-root UID 10010), `deploy/compose.yaml` staging stack (PostgreSQL, API, worker; API holds no GitHub App key), `.dockerignore`, and `docs/deployment.md`. The worker refuses to start in Docker mode when `TMPDIR` is unusable, since workspaces would otherwise silently land where the Docker daemon cannot see them. Schema migrations are serialized across processes with a PostgreSQL advisory lock.
 - **Observability:** JSON logs with content redaction (`PATCHPR_LOG_FORMAT`, `PATCHPR_LOG_LEVEL`) for the API server and worker; Prometheus `/metrics` on the API and on the worker (`--metrics-port`), off unless `PATCHPR_METRICS_TOKEN` is set and then bearer-protected. Counters: HTTP requests and latency per route template, jobs by status and tenant, AI tokens per tenant, repository verifications, rate-limit rejections, jobs in progress. Tests: `tests/test_observability.py`.
 
 ## [0.8.0] - 2026-12-04

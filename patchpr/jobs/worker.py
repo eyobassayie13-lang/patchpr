@@ -1,5 +1,6 @@
 """Independently executable background migration worker (Milestone 2C)."""
 
+from pathlib import Path
 import dataclasses
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -984,6 +985,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def check_docker_workspace_dir(sandbox_mode: str) -> str | None:
+    """Returns an error message when Docker-mode workspaces would be invisible to the daemon.
+
+    The daemon resolves `docker run -v <path>` on its own host. Inside a container, workspaces must
+    therefore live in a directory mounted at the identical path on the host, named by TMPDIR.
+    Python's tempfile silently falls back to /tmp when TMPDIR is not writable, which would make
+    every sandbox run see an empty or wrong workspace, so this is checked up front.
+    """
+    if sandbox_mode != "docker":
+        return None
+    configured = os.environ.get("TMPDIR", "").strip()
+    if configured:
+        # tempfile falls back to /tmp exactly when TMPDIR is not a writable, searchable directory.
+        if not (os.path.isdir(configured) and os.access(configured, os.W_OK | os.X_OK)):
+            return (
+                f"TMPDIR={configured!r} is not usable by this process (uid {os.getuid()}); temporary "
+                "files would silently go to /tmp, which the Docker daemon cannot see. Make TMPDIR "
+                "a directory writable by the worker user."
+            )
+        return None
+    if Path("/.dockerenv").exists():
+        return (
+            "Running inside a container with --sandbox docker but TMPDIR is unset: set TMPDIR to a "
+            "directory mounted at the same path on the Docker host (see docs/deployment.md)."
+        )
+    return None
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint for running the PatchPR background worker."""
     args = build_parser().parse_args(argv)
@@ -991,6 +1020,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     # operator's deployment directory (never parent directories).
     load_entrypoint_dotenv(mode="service", env_file=args.env_file)
     configure_logging()
+    workspace_error = check_docker_workspace_dir(resolve_sandbox_mode(args.sandbox))
+    if workspace_error is not None:
+        logger.error("Worker refused to start: %s", workspace_error)
+        print(f"patchpr-worker: error: {workspace_error}", file=sys.stderr)
+        return 2
     metrics_server = start_metrics_server(args.metrics_port) if args.metrics_port else None
     db = Database(db_path=args.db_path) if args.db_path else Database.from_env()
     try:

@@ -320,6 +320,23 @@ def _apply_0008_async_repository_verification(tx: Transaction, backend: str) -> 
     )
 
 
+def _apply_0009_rate_limit_counters(tx: Transaction, backend: str) -> None:
+    """Shared per-window request counters, so rate limits hold across API replicas."""
+    tx.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rate_limit_counters (
+            bucket_key TEXT NOT NULL,
+            window_start BIGINT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (bucket_key, window_start)
+        )
+        """
+    )
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rate_limit_counters_window ON rate_limit_counters (window_start)"
+    )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -360,6 +377,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0008_async_repository_verification",
         description="Add worker-side repository ownership verification state to tenant_repositories",
         apply=_apply_0008_async_repository_verification,
+    ),
+    SchemaMigration(
+        version="0009_rate_limit_counters",
+        description="Add shared rate_limit_counters table for multi-replica API rate limiting",
+        apply=_apply_0009_rate_limit_counters,
     ),
 )
 

@@ -19,7 +19,6 @@ from patchpr.env import load_entrypoint_dotenv
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.tenants import router as tenants_router
 from patchpr.api.routes.webhooks import router as webhooks_router
-from patchpr.api.security.rate_limit import SlidingWindowRateLimiter
 from patchpr.jobs.manager import JobManager
 from patchpr.storage.database import Database
 from patchpr.storage.migrations import check_database_readiness
@@ -180,22 +179,10 @@ def create_app(
     fastapi_app.state.webhook_rate_limit_per_min = webhook_rate_limit_per_min
     fastapi_app.state.key_validator = key_validator
     fastapi_app.state.key_vault = key_vault
-    fastapi_app.state.rate_limiter = (
-        SlidingWindowRateLimiter(limit_per_minute=rate_limit_per_min)
-        if rate_limit_per_min is not None
-        else None
-    )
-    fastapi_app.state.webhook_rate_limiter = (
-        SlidingWindowRateLimiter(
-            limit_per_minute=(
-                webhook_rate_limit_per_min
-                if webhook_rate_limit_per_min is not None
-                else rate_limit_per_min
-            )
-        )
-        if (webhook_rate_limit_per_min is not None or rate_limit_per_min is not None)
-        else None
-    )
+    # Limiters are created on first use (rate_limit.py) once the database is open: shared
+    # database counters by default, in-memory with PATCHPR_RATE_LIMIT_BACKEND=memory.
+    fastapi_app.state.rate_limiter = None
+    fastapi_app.state.webhook_rate_limiter = None
     fastapi_app.state.schema_initialized = False
 
     fastapi_app.add_middleware(BodySizeLimitMiddleware)

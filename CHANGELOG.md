@@ -36,6 +36,9 @@ labelled as such.
   - Tests: `tests/test_dotenv_loading.py`, `tests/test_dotenv_policy.py`.
 - **Local sandbox mode** is documented as not an isolation boundary: repository code runs with the user's real `HOME`, files and network (README, SECURITY.md).
 
+- **Shared rate limits:** ⚠ API and webhook rate limits are counted in the database (migration `0009`, table `rate_limit_counters`), so they hold across API replicas; `PATCHPR_RATE_LIMIT_BACKEND=memory` restores per-process counters. A store failure returns 503. Tests: `tests/test_shared_rate_limit.py`.
+- **Tenant cost and sandbox limits:** ⚠ `max_tokens_per_job` is enforced on every AI call of a tenant job (retries and fallbacks included; exhausted budget ends `needs_review`, stage `token_budget`). ⚠ Workers refuse tenant jobs unless running in the Docker sandbox. Tests: `tests/test_token_budget_and_tenant_sandbox.py`.
+
 ### Fixed
 - **Atomic apply (F7, N3):** `--apply` is all-or-nothing, and failed writes are rolled back. Tests: `tests/test_atomic_apply.py`.
 - **Verification correctness (F1):**

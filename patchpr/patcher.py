@@ -21,7 +21,7 @@ from patchpr.models import (
     ProviderAuthError,
     ProviderCredentials,
 )
-from patchpr.redaction import describe_redactions, redact_text
+from patchpr.redaction import describe_redactions, redact_for_llm, redact_text
 
 
 def _import_gemini():
@@ -207,6 +207,8 @@ def _invoke_gemini(
     session: Optional[PatcherSession] = None,
 ) -> PatchBatch:
     """Calls Gemini or the injected client/callable and extracts PatchBatch with backoff retry."""
+    # Provider boundary: whatever the caller built, only redacted text may leave this process.
+    prompt = redact_for_llm(prompt)
     active_creds = creds or (session.creds if session is not None else None)
     if active_creds is None:
         active_creds = ProviderCredentials()
@@ -432,6 +434,8 @@ def _invoke_groq(
     session: Optional[PatcherSession] = None,
 ) -> PatchBatch:
     """Calls Groq/OpenAI-compatible chat completion endpoint with JSON mode via httpx."""
+    # Provider boundary: whatever the caller built, only redacted text may leave this process.
+    prompt = redact_for_llm(prompt)
     active_creds = creds or (session.creds if session is not None else None)
     if active_creds is None:
         raise ValueError("ProviderCredentials must be provided to _invoke_groq.")

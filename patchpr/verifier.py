@@ -46,7 +46,7 @@ from patchpr.sandbox.executor import (
     get_verify_command_timeout,
     resolve_sandbox_mode,
 )
-from patchpr.redaction import collect_repository_secret_values, redact_for_llm
+from patchpr.redaction import SecretScan, collect_secret_values, redact_for_llm, scan_repository_secrets
 from patchpr.sandbox.workspace import (
     SandboxWorkspace,
     copy_repo_to_sandbox,
@@ -703,7 +703,9 @@ def verify_in_sandbox(
     explicit_cmd = test_cmd.strip() if isinstance(test_cmd, str) and test_cmd.strip() else None
 
     attempt = 0
-    repo_secret_values: frozenset[str] | None = None
+    secret_scan: SecretScan | None = None
+    # Credentials written into an operator-supplied verify command can be echoed by the runner.
+    cmd_secret_values = frozenset(collect_secret_values(explicit_cmd or ""))
     last_output = ""
     last_passed = False
     last_applied: list[PatchEdit] = []
@@ -1060,8 +1062,23 @@ def verify_in_sandbox(
 
                             # Literal secrets anywhere in the checkout (incl. .env/config files) are
                             # learned locally so copies echoed by the test runner are scrubbed too.
-                            if repo_secret_values is None:
-                                repo_secret_values = collect_repository_secret_values(resolved_repo)
+                            if secret_scan is None:
+                                secret_scan = scan_repository_secrets(
+                                    resolved_repo, max_files=get_max_file_count()
+                                )
+                            if not secret_scan.complete:
+                                # Fail closed: without a complete scan, a secret printed by a test
+                                # with no recognisable name or format could not be scrubbed, so no
+                                # test output is sent to the provider at all.
+                                skip_msg = (
+                                    "[AI retry skipped: repository secret scan incomplete ("
+                                    + "; ".join(secret_scan.incomplete_reasons)
+                                    + "); failure output was not sent to the AI provider.]"
+                                )
+                                print(f"   🔒 {skip_msg}", flush=True)
+                                last_output = f"{last_output}\n{skip_msg}".strip()
+                                break
+                            repo_secret_values = secret_scan.values | cmd_secret_values
                             referenced = _extract_referenced_repo_files(
                                 failure_context, sandbox_path, repo_secret_values
                             )

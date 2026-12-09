@@ -13,10 +13,12 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
 from patchpr.sandbox.executor import _redact_secrets as _redact_runtime_secrets
+from patchpr.sandbox.workspace import IGNORED_WORKSPACE_NAMES
 
 REDACTED = "[REDACTED]"
 
@@ -26,13 +28,13 @@ REDACTED = "[REDACTED]"
 _PROPAGATE_MIN_LEN = 8
 _PROPAGATE_ANY_LEN = 16
 
-# Bounds for the local repository scan that learns which literal values are secrets.
-_SCAN_MAX_FILES = 5000
-_SCAN_MAX_FILE_BYTES = 256 * 1024
-_SCAN_SKIP_DIRS = frozenset({
-    ".git", "node_modules", "venv", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache",
-    ".ruff_cache", ".tox", "dist", "build", ".next", "coverage",
-})
+# Bounds for the local repository scan that learns which literal values are secrets. Reaching
+# either bound makes the scan incomplete (see SecretScan), never silently "done".
+_SCAN_MAX_FILES = 10_000  # callers pass the sandbox file quota; this is only the default
+_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024
+# Only directories the sandbox does not copy (IGNORED_WORKSPACE_NAMES) plus installed third-party
+# dependencies are excluded. Build output such as dist/ or build/ is copied, so it is scanned.
+_SCAN_EXCLUDED_DIRS = IGNORED_WORKSPACE_NAMES | {".patchpr_pydeps"}
 
 # Well-known credential formats, redacted wherever they appear.
 _TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -74,16 +76,29 @@ _SECRET_SEGMENT_PAIRS = frozenset({
 _NON_SECRET_LITERALS = frozenset({"", "none", "null", "nil", "undefined", "true", "false"})
 
 _IDENT = r"[A-Za-z_$][A-Za-z0-9_$.-]*"
-_TYPE_ANNOTATION = r"(?:\s*:\s*[A-Za-z_][A-Za-z0-9_.\[\]|<>, ]*?)?"
+# Annotations and the whitespace before a separator stay on one line: otherwise `class Settings:`
+# followed by `DB_PASS = "..."` parses as name=Settings with annotation "DB_PASS", and the
+# rejected non-secret match swallows the real assignment.
+_TYPE_ANNOTATION = r"(?:[ \t]*:[ \t]*[A-Za-z_][A-Za-z0-9_.\[\]|<>, \t]*?)?"
 
 # name = "value" / name: "value" / "name": "value" / name: str = "value" / name := "value" / name => "value"
 _QUOTED_ASSIGN_RE = re.compile(
-    rf"""(?P<pre>(?P<kq>["'`]?)(?P<name>{_IDENT})(?P=kq){_TYPE_ANNOTATION}\s*(?::=|=>|=(?!=)|:)\s*)"""
+    rf"""(?P<pre>(?<![A-Za-z0-9_$.-])(?P<kq>["'`]?)(?P<name>{_IDENT})(?P=kq){_TYPE_ANNOTATION}[ \t]*(?::=|=>|=(?!=)|:)\s*)"""
     r"""(?P<q>["'`])(?P<val>[^"'`\n]*)(?P=q)"""
 )
 # getenv("DB_PASS", "fallback") / environ.get('API_KEY', 'fallback') / process.env.X ?? "fallback"
 _ENV_DEFAULT_RE = re.compile(
     rf"""(?P<pre>(?P<kq>["'])(?P<name>{_IDENT})(?P=kq)\s*,\s*)(?P<q>["'])(?P<val>[^"'\n]*)(?P=q)"""
+)
+# os.environ["DB_PASS"] = "value" / process.env["API_TOKEN"] = 'value'
+_SUBSCRIPT_ASSIGN_RE = re.compile(
+    rf"""(?P<pre>\[\s*(?P<kq>["'])(?P<name>{_IDENT})(?P=kq)\s*\]\s*(?<![!<>=])=(?![=>])\s*)"""
+    r"""(?P<q>["'`])(?P<val>[^"'`\n]*)(?P=q)"""
+)
+# Inline environment in shell commands: `DB_PASSWORD=value pytest`, `"test": "API_KEY=x jest"`.
+_INLINE_ENV_RE = re.compile(
+    r"""(?P<pre>(?<![A-Za-z0-9_$.])(?P<name>[A-Z][A-Z0-9_]*)=)"""
+    r"""(?P<q>["']?)(?P<val>[^\s"'`;&|]+)(?P=q)(?=\s+\S)"""
 )
 _ENV_COALESCE_RE = re.compile(
     rf"""(?P<pre>\benv\.(?P<name>{_IDENT})\s*(?:\?\?|\|\|)\s*)(?P<q>["'`])(?P<val>[^"'`\n]*)(?P=q)"""
@@ -98,10 +113,19 @@ _BARE_ASSIGN_RE = re.compile(
 # Unquoted YAML-style `password: hunter2`. Values without a digit or symbol look like type
 # annotations (`token: str`, `api_key: SecretStr`) and are left alone.
 _BARE_COLON_RE = re.compile(
-    rf"""(?P<pre>(?<![A-Za-z0-9_$.])(?P<name>{_IDENT})\s*:\s+)"""
+    rf"""(?P<pre>(?<![A-Za-z0-9_$.])(?P<name>{_IDENT})[ \t]*:[ \t]+)"""
     r"""(?P<val>(?=[^\s"'`()\[\]{},;]*[0-9!@#%^&*+/~\-])[^\s"'`()\[\]{},;]+)(?=\s*(?:$|#))""",
     re.MULTILINE,
 )
+# Every detector needs one of these substrings on the line where a value is learned; used to
+# skip irrelevant lines when scanning whole repositories (correctness does not depend on it for
+# prompt redaction, which always runs every detector over the full text).
+_SCAN_HINTS = (
+    r"pass|pwd|secret|token|key|credential|dsn|conn|url|://|eyj|akia|asia|abia|acca|sk_|rk_|whsec_"
+    r"|gh[opsur]_|github_pat_|xox[abposr]-"
+)
+_SCAN_HINT_LOWER_RE = re.compile(_SCAN_HINTS)  # searched on lower-cased text (much faster)
+_SCAN_HINT_RE = re.compile(_SCAN_HINTS, re.IGNORECASE)
 _CODE_REFERENCE_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$")
 _ENV_STYLE_ASSIGN_RE = re.compile(r"^[A-Z][A-Z0-9_]*=$")
 _SEGMENT_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[0-9]|\b|_)|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
@@ -165,19 +189,20 @@ def _redact(text: str, known_values: Iterable[str]) -> tuple[str, Counter[str], 
             # except in env-file style NAME=value lines.
             if bare and _CODE_REFERENCE_RE.match(value) and not _ENV_STYLE_ASSIGN_RE.match(m.group("pre")):
                 return m.group(0)
-            inner = value[1:-1] if value[:1] in "'\"" and value[-1:] == value[:1] and len(value) > 1 else value
+            quoted = len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]
+            inner = value[1:-1] if quoted else value
             if not _is_redactable_value(inner):
                 return m.group(0)
             _record(kind, inner)
             groups = m.groupdict()
-            q = groups.get("q") or ""
+            q = groups.get("q") or (value[0] if quoted else "")
             post = groups.get("post") or ""
             return f"{m.group('pre')}{q}{REDACTED}{q}{post}"
         return _sub
 
     redacted = _URL_CREDENTIAL_RE.sub(_value_sub("url_password", needs_secret_name=False), redacted)
     redacted = _CONN_STRING_PASSWORD_RE.sub(_value_sub("connection_string_password", needs_secret_name=False), redacted)
-    for pattern in (_QUOTED_ASSIGN_RE, _ENV_DEFAULT_RE, _ENV_COALESCE_RE):
+    for pattern in (_QUOTED_ASSIGN_RE, _SUBSCRIPT_ASSIGN_RE, _ENV_DEFAULT_RE, _ENV_COALESCE_RE, _INLINE_ENV_RE):
         redacted = pattern.sub(_value_sub("secret_assignment", needs_secret_name=True), redacted)
     redacted = _BARE_ASSIGN_RE.sub(_value_sub("secret_assignment", needs_secret_name=True, bare=True), redacted)
     redacted = _BARE_COLON_RE.sub(_value_sub("secret_assignment", needs_secret_name=True), redacted)
@@ -218,34 +243,123 @@ def collect_secret_values(text: str) -> set[str]:
     """Literal credential values detected in text that are distinctive enough to scrub anywhere."""
     if not text:
         return set()
-    return _redact(text, ())[2]
+    # Gather each line containing a hint, plus the following line (value on the next line in
+    # pretty-printed JSON/YAML), without a Python-level loop over every line.
+    spans: list[tuple[int, int]] = []
+    last_end = -1
+    lowered = text.lower()
+    # lower() keeps offsets for almost all text; fall back when a character changes length.
+    hints = (
+        _SCAN_HINT_LOWER_RE.finditer(lowered) if len(lowered) == len(text) else _SCAN_HINT_RE.finditer(text)
+    )
+    for m in hints:
+        if m.start() < last_end:
+            continue
+        start = text.rfind("\n", 0, m.start()) + 1
+        end = text.find("\n", m.end())
+        end = len(text) if end == -1 else text.find("\n", end + 1)
+        end = len(text) if end == -1 else end
+        spans.append((start, end))
+        last_end = end
+    relevant = "\n".join(text[a:b] for a, b in spans)
+    values = _redact(relevant, ())[2] if relevant else set()
+    for kind, pattern in _TOKEN_PATTERNS:
+        if kind == "private_key":
+            values.update(m.group(0) for m in pattern.finditer(text))
+    return values
 
 
-def collect_repository_secret_values(root: Path) -> frozenset[str]:
+@dataclass(frozen=True)
+class SecretScan:
+    """Result of scanning a checkout for literal secret values.
+
+    complete is False whenever any file the sandbox can read was not inspected (limits reached,
+    unreadable files, symlinks escaping the repository). Callers must not treat the values of an
+    incomplete scan as covering the repository.
+    """
+
+    values: frozenset[str]
+    complete: bool
+    files_scanned: int
+    incomplete_reasons: tuple[str, ...] = ()
+
+
+def scan_repository_secrets(
+    root: Path,
+    *,
+    max_files: int = _SCAN_MAX_FILES,
+    max_file_bytes: int | None = None,
+) -> SecretScan:
     """Scans a local checkout (bounded) for literal credential values.
 
     The scan is purely local: file contents are only inspected here so that copies of a secret
     echoed elsewhere (test output, assertion diffs) can be scrubbed before a prompt is built.
-    Every file is considered, including .env and config files, because those hold the values that
-    must never be sent. Symlinks and vendored/build directories are skipped.
+    Every file the sandbox copies is considered, including .env and config files, because those
+    hold the values that must never be sent. Non-UTF-8 files are decoded leniently, not skipped.
     """
+    file_limit = max_file_bytes if max_file_bytes is not None else _SCAN_MAX_FILE_BYTES
+    root_resolved = Path(root).resolve()
     values: set[str] = set()
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS]
+    oversized = unreadable = escaping_links = 0
+    hit_file_limit = False
+
+    def _escapes(link: Path) -> bool:
+        try:
+            return not link.resolve().is_relative_to(root_resolved)
+        except (OSError, RuntimeError):
+            return True
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        current = Path(dirpath)
+        kept_dirs = []
+        for d in dirnames:
+            if d in _SCAN_EXCLUDED_DIRS:
+                continue
+            if (current / d).is_symlink():
+                # Contained directory links are scanned at their real location; escaping ones
+                # expose content outside the checkout that this scan cannot vouch for.
+                escaping_links += _escapes(current / d)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
         for name in filenames:
-            path = Path(dirpath) / name
+            path = current / name
+            if path.is_symlink():
+                escaping_links += _escapes(path)
+                continue
+            if scanned >= max_files:
+                hit_file_limit = True
+                break
             try:
-                if path.is_symlink() or path.stat().st_size > _SCAN_MAX_FILE_BYTES:
+                if path.stat().st_size > file_limit:
+                    oversized += 1
                     continue
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                text = path.read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                unreadable += 1
                 continue
             values |= collect_secret_values(text)
             scanned += 1
-            if scanned >= _SCAN_MAX_FILES:
-                return frozenset(values)
-    return frozenset(values)
+        if hit_file_limit:
+            break
+
+    reasons: list[str] = []
+    if hit_file_limit:
+        reasons.append(f"file limit of {max_files} reached")
+    if oversized:
+        reasons.append(f"{oversized} file(s) larger than {file_limit} bytes not scanned")
+    if unreadable:
+        reasons.append(f"{unreadable} unreadable file(s)")
+    if escaping_links:
+        reasons.append(f"{escaping_links} symlink(s) pointing outside the repository")
+    return SecretScan(
+        values=frozenset(values),
+        complete=not reasons,
+        files_scanned=scanned,
+        incomplete_reasons=tuple(reasons),
+    )
 
 
 def describe_redactions(found: Counter[str]) -> str:

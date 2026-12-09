@@ -442,6 +442,7 @@ def _execute_github_pr_migration(
                     "dependency_prep_incomplete",
                     "invalid_verification_profile",
                     "no_effective_change",
+                    "incomplete_change_coverage",
                 ) and check.status in (
                     "failed",
                     "skipped",

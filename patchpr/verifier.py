@@ -31,6 +31,7 @@ from patchpr.models import (
 )
 from patchpr.patcher import (
     _is_forbidden_or_sensitive_path,
+    _is_test_file,
     apply_edits_safely,
     generate_patches,
     resolve_contained_path,
@@ -630,44 +631,128 @@ _CODE_TOKEN_PARSERS = {
 }
 
 
-def _code_tokens(text: str, suffix: str) -> Optional[list[str]]:
-    """Returns the file's non-comment leaf tokens, or None if it cannot be parsed reliably."""
+INCOMPLETE_COVERAGE_CHECK = "incomplete_change_coverage"
+# Diffs consisting only of these tokens (a trailing comma, redundant parentheses, a semicolon)
+# do not migrate anything.
+_NEUTRAL_TOKENS = frozenset({",", ";", "(", ")"})
+
+
+def _is_python_docstring(node: Any) -> bool:
+    """A standalone string statement (docstring or bare string) has no effect on behaviour."""
+    if node.type != "expression_statement":
+        return False
+    named = [c for c in node.children if c.is_named]
+    return bool(named) and all(c.type in ("string", "concatenated_string") for c in named)
+
+
+def _code_token_lines(text: str, suffix: str) -> list[tuple[str, int]]:
+    """Returns (token, 1-based line) for the file's code tokens.
+
+    Comments and whitespace never appear; Python docstrings/bare string statements are skipped.
+    Files that cannot be parsed reliably fall back to whitespace-split tokens per line, which still
+    ignores whitespace but treats comment text as code (never under-reports a change).
+    """
     parser = _CODE_TOKEN_PARSERS.get(suffix.lower())
-    if parser is None:
-        return text.split()
     data = text.encode("utf-8")
-    tree = parser.parse(data)
-    if tree.root_node.has_error:
-        return None
-    tokens: list[str] = []
+    tree = parser.parse(data) if parser is not None else None
+    if tree is None or tree.root_node.has_error:
+        return [(tok, n) for n, line in enumerate(text.splitlines(), 1) for tok in line.split()]
+    is_python = parser is _PY_PARSER
+    tokens: list[tuple[str, int]] = []
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
-        if "comment" in node.type:
+        if "comment" in node.type or (is_python and _is_python_docstring(node)):
             continue
         if node.child_count == 0:
-            tokens.append(data[node.start_byte : node.end_byte].decode("utf-8", "replace"))
+            tokens.append((data[node.start_byte : node.end_byte].decode("utf-8", "replace"), node.start_point[0] + 1))
             continue
         stack.extend(reversed(node.children))
     return tokens
 
 
-def _has_effective_code_change(original_root: Path, patched_root: Path, applied: list[PatchEdit]) -> bool:
-    """True if the applied edits change at least one file beyond comments and whitespace."""
+def _code_tokens(text: str, suffix: str) -> Optional[list[str]]:
+    """Returns the file's code tokens (see _code_token_lines)."""
+    return [tok for tok, _ in _code_token_lines(text, suffix)]
+
+
+def _effective_changed_lines(
+    original_root: Path, patched_root: Path, applied: list[PatchEdit]
+) -> dict[str, set[int]]:
+    """Maps each edited file to the ORIGINAL line numbers where code tokens actually changed.
+
+    Comment, whitespace, docstring and punctuation-only differences produce no lines, so a file
+    whose edits are purely cosmetic is absent from the result. Insertions are attributed to the
+    original line at the insertion point.
+    """
+    changed: dict[str, set[int]] = {}
     for rel in dict.fromkeys(e.file_path for e in applied):
         try:
             before = resolve_contained_path(original_root, rel).read_text(encoding="utf-8")
             after = resolve_contained_path(patched_root, rel).read_text(encoding="utf-8")
         except (ValueError, OSError, UnicodeDecodeError):
-            return True  # cannot prove the edit is cosmetic
+            continue
         if before == after:
             continue
         suffix = Path(rel).suffix
-        before_tokens = _code_tokens(before, suffix)
-        after_tokens = _code_tokens(after, suffix)
-        if before_tokens is None or after_tokens is None or before_tokens != after_tokens:
-            return True
-    return False
+        old = _code_token_lines(before, suffix)
+        new = _code_token_lines(after, suffix)
+        matcher = difflib.SequenceMatcher(a=[t for t, _ in old], b=[t for t, _ in new], autojunk=False)
+        lines: set[int] = set()
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            diff_tokens = {t for t, _ in old[i1:i2]} | {t for t, _ in new[j1:j2]}
+            if diff_tokens <= _NEUTRAL_TOKENS:
+                continue
+            if i2 > i1:
+                lines.update(line for _, line in old[i1:i2])
+            elif old:
+                lines.add(old[min(i1, len(old) - 1)][1])
+            else:
+                lines.add(1)
+        if lines:
+            changed[rel] = lines
+    return changed
+
+
+def _has_effective_code_change(original_root: Path, patched_root: Path, applied: list[PatchEdit]) -> bool:
+    """True if the applied edits change at least one file beyond comments, whitespace and docstrings."""
+    return bool(_effective_changed_lines(original_root, patched_root, applied))
+
+
+def _change_coverage(
+    changes: list[BreakingChange],
+    targets: list[CodeTarget],
+    changed_lines: dict[str, set[int]],
+) -> tuple[list[BreakingChange], list[BreakingChange]]:
+    """Returns (uncovered, unlocated) non-review breaking changes.
+
+    A change is covered when an effective code change falls inside the line span of a target the
+    locator matched to that change. Test-file targets only count when the change has no other
+    target, so editing a test cannot stand in for migrating the client code.
+    unlocated changes matched no code at all; they are reported, not treated as covered.
+    """
+    uncovered: list[BreakingChange] = []
+    unlocated: list[BreakingChange] = []
+    for change in dict.fromkeys(c for c in changes if not c.requires_review):
+        located = [t for t in targets if change in t.matched_changes]
+        if not located:
+            unlocated.append(change)
+            continue
+        non_test = [t for t in located if not _is_test_file(t.file_path)]
+        candidates = non_test or located
+        if not any(
+            changed_lines.get(t.file_path, set()) & set(range(t.start_line, t.end_line + 1))
+            for t in candidates
+        ):
+            uncovered.append(change)
+    return uncovered, unlocated
+
+
+def _describe_change(change: BreakingChange) -> str:
+    field = f" [{change.field_path}]" if change.field_path else ""
+    return f"{change.change_type.value}: {change.method} {change.path}{field}"
 
 
 def _summarize_check_output(output: str, max_chars: int = 2000) -> Optional[str]:
@@ -713,6 +798,7 @@ def verify_in_sandbox(
     last_edit_errors: list[str] = []
     last_outcome = MigrationOutcome.VERIFICATION_FAILED
     last_effective = False
+    last_changed_lines: dict[str, set[int]] = {}
     diff_str = ""
     active_targets: Optional[list[CodeTarget]] = targets
     if active_targets is None and changes:
@@ -996,7 +1082,8 @@ def verify_in_sandbox(
 
                 last_output = "\n\n".join(output_parts)
                 diff_str = _compute_unified_diff(resolved_repo, sandbox_path, applied)
-                last_effective = _has_effective_code_change(resolved_repo, sandbox_path, applied)
+                last_changed_lines = _effective_changed_lines(resolved_repo, sandbox_path, applied)
+                last_effective = bool(last_changed_lines)
 
                 if last_passed or any_timed_out:
                     break
@@ -1213,6 +1300,36 @@ def verify_in_sandbox(
             ),
         ]
         last_output = f"{last_output}\n\n{reason}".strip()
+
+    # Every breaking change the locator tied to code must be addressed by an effective edit inside
+    # one of its targets; passing tests after a partial migration prove nothing about the rest.
+    if last_outcome == MigrationOutcome.VERIFIED and active_targets and changes:
+        uncovered, unlocated = _change_coverage(changes, active_targets, last_changed_lines)
+        if uncovered:
+            reason = (
+                f"Checks passed, but {len(uncovered)} breaking change(s) located in the code have no "
+                "effective edit in any of their affected targets; the migration is incomplete:\n"
+                + "\n".join(f"- {_describe_change(c)}" for c in uncovered)
+            )
+            last_passed = False
+            last_outcome = MigrationOutcome.NEEDS_REVIEW
+            last_checks = [
+                *last_checks,
+                CheckResult(
+                    name=INCOMPLETE_COVERAGE_CHECK,
+                    status="skipped",
+                    command=None,
+                    duration_seconds=0.0,
+                    output_summary=_summarize_check_output(reason),
+                ),
+            ]
+            last_output = f"{last_output}\n\n{reason}".strip()
+        elif unlocated:
+            last_output = (
+                f"{last_output}\n\nNote: {len(unlocated)} breaking change(s) matched no code in this "
+                "repository and were not migrated:\n"
+                + "\n".join(f"- {_describe_change(c)}" for c in unlocated)
+            ).strip()
 
     # If verification succeeded and user requested --apply, write to real repo
     if last_passed and apply_to_repo:

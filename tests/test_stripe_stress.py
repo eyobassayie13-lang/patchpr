@@ -17,7 +17,7 @@ import pytest
 from patchpr.cli import run_pipeline
 from patchpr.differ import diff_openapi_specs, load_spec
 from patchpr.locator import locate_affected_targets
-from patchpr.models import BreakingChange, ChangeType, MigrationResult, PatchBatch, PatchEdit
+from patchpr.models import BreakingChange, ChangeType, MigrationOutcome, MigrationResult, PatchBatch, PatchEdit
 from patchpr.patcher import filter_changes, generate_patches, _file_patching_tier
 from patchpr.verifier import verify_in_sandbox
 
@@ -513,8 +513,37 @@ def test_stripe_cli_end_to_end_pipeline(tmp_path: Path):
         ),
     ]
 
+    # The six edits above leave the invoice `total` integer -> string change (located in
+    # retrieve_invoice/fetch_invoice_amount) unaddressed. Before the change-coverage gate this
+    # partial migration was reported VERIFIED; it must now require review and leave the repo alone.
+    partial_repo = tmp_path / "stripe_client_repo_partial"
+    shutil.copytree(STRIPE_CLIENT_REPO_PATH, partial_repo)
+    partial = run_pipeline(
+        old_spec_source=STRIPE_V1_SPEC_PATH,
+        new_spec_source=STRIPE_V2_SPEC_PATH,
+        repo_path=partial_repo,
+        apply=True,
+        client=lambda prompt: PatchBatch(edits=valid_edits),
+    )
+    assert partial.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert partial.verification_passed is False
+    assert any(c.name == "incomplete_change_coverage" for c in partial.checks)
+    assert "/v1/invoices" in partial.verification_output
+
+    # Completing the migration: the client now returns the v2 string type for `total`
+    # (fetch_invoice_amount already converts it with int()).
+    complete_edits = [
+        *valid_edits,
+        PatchEdit(
+            file_path="stripe_client.py",
+            search_block='            "total": 4200,',
+            replace_block='            "total": "4200",',
+            rationale="Invoice total is a string in v2",
+        ),
+    ]
+
     def mock_patcher(prompt: str) -> PatchBatch:
-        return PatchBatch(edits=valid_edits)
+        return PatchBatch(edits=complete_edits)
 
     res = run_pipeline(
         old_spec_source=STRIPE_V1_SPEC_PATH,
@@ -525,7 +554,8 @@ def test_stripe_cli_end_to_end_pipeline(tmp_path: Path):
     )
 
     assert res.verification_passed is True
-    assert len(res.edits_applied) == 6
+    assert res.outcome == MigrationOutcome.VERIFIED
+    assert len(res.edits_applied) == 7
     assert res.targets_found == 11
 
     # Verify that pytest passes directly on the applied working repo

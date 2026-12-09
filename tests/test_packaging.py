@@ -16,8 +16,9 @@ def test_version_sync_and_console_entrypoints():
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     project_meta = pyproject["project"]
 
-    # Phase 6: synced to the latest tag v0.8.0 (it pointed at 5c4c198 but its metadata said 0.7.1).
-    assert patchpr.__version__ == "0.8.0"
+    # Unreleased work after the v0.8.0 tag (5c4c198) carries a PEP 440 dev version so a build of it
+    # is never mistaken for the published release.
+    assert patchpr.__version__ == "0.9.0.dev0"
     assert project_meta["version"] == patchpr.__version__
     assert create_app().version == patchpr.__version__
 

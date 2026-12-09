@@ -99,7 +99,10 @@ Run PatchPR automatically inside any GitHub Actions workflow using the repositor
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: eyob-dev/patchpr@v0.8.0
+# Pin a full commit SHA. The behaviour described below (exit codes, allow-no-impact, .env
+# handling) is unreleased: the v0.8.0 tag predates it, exits 0 on NO_IMPACT and has no
+# allow-no-impact input. Use a release tag once the next version is published.
+- uses: eyob-dev/patchpr@<full-commit-sha>
   with:
     old-spec: https://raw.githubusercontent.com/org/api/v1/openapi.yaml
     new-spec: https://raw.githubusercontent.com/org/api/v2/openapi.yaml

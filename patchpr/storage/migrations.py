@@ -252,6 +252,12 @@ def _apply_0007_no_changes_no_impact_statuses(tx: Transaction, backend: str) -> 
     'needs_review', and auth/clone/sandbox infrastructure errors as 'needs_review'. The
     original outcome is recovered from each job's latest terminal event; jobs whose history
     does not say otherwise keep their status. Events are append-only and are not modified.
+
+    Provenance (re-checked against 5c4c198 / v0.8.0): the worker copied the pipeline outcome into
+    event details (`details["outcome"] = mr.outcome.value`); a NO_IMPACT pipeline result left the
+    runner as NEEDS_REVIEW with its migration_result attached, so it was stored as
+    `job_needs_review` with `outcome: "no_impact"`. NO_CHANGES set `outcome: "no_changes"` on
+    `job_verified`. Both branches therefore match real v0.8.0 rows.
     """
     rows = tx.fetchall(
         """

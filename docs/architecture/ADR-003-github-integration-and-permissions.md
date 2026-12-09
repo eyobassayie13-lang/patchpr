@@ -1,6 +1,6 @@
 # ADR-003: GitHub Integration and Repository Permissions
 
-- **Status:** Implemented (Verified in v0.7.1)
+- **Status:** Implemented (verified in v0.7.1 and v0.8.0; amended by unreleased post-v0.8.0 remediation, see CHANGELOG `[Unreleased]`)
 - **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
 - **Related milestones:** 2B, 2C, Pre-SaaS Hardening (`v0.7.1`)
@@ -33,6 +33,15 @@ Do not request administration, workflow, secrets, checks, issues, organization-m
 - Keep tokens in memory or a narrowly scoped credential helper for the Git operation that needs them.
 - Do not persist tokens in job records, logs, `.git/config`, branch names, PR descriptions, or subprocess environments used for repository verification.
 - Redact authenticated clone URLs and authorization headers from logs and error messages.
+
+### Processes that hold the GitHub App private key
+
+Two processes hold the App private key (`GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH`) and can therefore mint an installation token for **any** installation of the App:
+
+- **Worker** (`patchpr-worker`): clone, push and pull-request creation for each job, with a token for that job's installation only.
+- **API server** (`patchpr.api.app:app`): when a tenant registers a repository (`POST /tenants/{id}/repositories`), `installation_repository_access()` mints a strict installation token for the tenant's own installation and lists that installation's repositories to verify ownership of `full_name` and `target_repo`. The check fails closed: 403 if a repository is outside the installation, 503 if GitHub cannot be reached. The token is used for that request only and never stored.
+
+Consequence: the internet-facing API is as sensitive as the worker. A compromise of the API process exposes the App key, and through it every installation's repositories within the App's permissions (contents and pull requests read/write). Deploy the API with the same secret-storage requirements as the worker, give it no other credentials it does not need, and rotate the App key if either process is compromised. Moving the ownership check behind a separate, narrowly scoped service would remove the key from the API; that is not implemented.
 
 ### Repository and branch workflow
 

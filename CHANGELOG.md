@@ -7,55 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Pre-SaaS remediation. Each finding has a regression test that reproduces the original defect and
-fails on `5c4c198` (v0.8.0). **Behaviour changes** are marked with ⚠.
+Pre-SaaS remediation after v0.8.0 (`5c4c198`); not released or tagged. Package metadata reads
+`0.9.0.dev0`. **Behaviour changes** are marked with ⚠. Most fixes have a regression test that fails
+on the code before the fix; tests that only add coverage for behaviour that was already correct are
+labelled as such.
 
 ### Security
 - **Tenant credential isolation (F5):**
   - Tenant jobs only ever use their own GitHub App installation's token. `GITHUB_TOKEN` and the platform installation are never substituted.
-  - An explicit installation with missing App credentials now raises an error instead of falling back to a personal token.
-  - ⚠ `POST /tenants` requires a numeric `github_installation_id`.
-  - ⚠ `POST /jobs` returns 409 for tenants without one.
-  - Tests: `tests/test_tenant_credential_isolation.py`.
+  - An explicit installation with missing App credentials raises an error instead of falling back to a personal token.
+  - ⚠ `POST /tenants` requires a numeric `github_installation_id`; ⚠ `POST /jobs` returns 409 for tenants without one.
+  - Tests: `tests/test_tenant_credential_isolation.py`; coverage of clone, push, PR and PR-resume tokens (already correct, no code change): `tests/test_github_credential_paths.py`.
 - **Repository ownership (F6):**
   - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
-  - The API process needs the GitHub App ID and private key.
-- **Retry context (F8, N1):**
-  - Sensitive files are never sent to the AI provider.
-  - Each file is capped at 8 KB and the total at 32 KB, and secrets are redacted.
-  - `x.json` is no longer misread as `x.js`.
-  - Tests: `tests/test_retry_context_safety.py`.
+  - The API process therefore holds the GitHub App private key (ADR-003).
+- **Tenant-scoped `delivery_id`:** ⚠ `POST /jobs` idempotency keys are private to the caller. Previously a tenant reusing another tenant's key received that tenant's job. No schema change; keys stored before the upgrade do not match new requests. Tests: `tests/test_delivery_id_tenant_scope.py`.
+- **Secrets and AI providers (F8, N1):**
+  - Files with sensitive names (`.env*`, keys, credentials) are not used as retry context; context is capped at 8 KB per file and 32 KB in total.
+  - Prompts and retry context are content-redacted before every provider call (Groq, Gemini, OpenAI-compatible): token formats, URL and connection-string passwords, values of secret-named assignments, and echoes of values learned from the repository.
+  - The AI retry is skipped when the repository secret scan is incomplete (file or size limits).
+  - Redaction is best-effort: a secret with no recognisable format or name is not detected.
+  - Tests: `tests/test_retry_context_safety.py`, `tests/test_llm_prompt_secret_redaction.py`, `tests/test_prompt_redaction_closure.py`, `tests/test_secret_detection_limits.py`.
+- **Secrets in job records and logs:** sandbox output is redacted before truncation; job records, job events, `GET /jobs/{id}`, CLI output, Action logs and step summaries get the same content redaction. Tests: `tests/test_output_redaction.py`.
 - **`.env` loading (F11):**
-  - ⚠ Only the CLI, the worker and the served API app load `.env`, from the working directory.
-  - Library code (`run_pipeline`, `create_app`, `resolve_github_token`) and the package's install directory are never read.
-  - Tests: `tests/test_dotenv_loading.py`.
+  - ⚠ Only the CLI, the worker and the served API app load `.env`, and only from the working directory (no parent-directory search). Library code never reads one.
+  - `--env-file` / `PATCHPR_ENV_FILE` load an explicit, trusted file; a missing explicit file is a usage error.
+  - ⚠ The CLI ignores `./.env` when the working directory is inside `--repo`, and never takes endpoint, sandbox or allowlist settings (`PATCHPR_BASE_URL`, `OPENAI_BASE_URL`, `PATCHPR_SANDBOX_*`, `PATCHPR_TARGET_PYTHON`, `PATCHPR_ALLOWED_*`) from an implicit `./.env`. `patchpr action-run` reads no implicit `.env`.
+  - Tests: `tests/test_dotenv_loading.py`, `tests/test_dotenv_policy.py`.
+- **Local sandbox mode** is documented as not an isolation boundary: repository code runs with the user's real `HOME`, files and network (README, SECURITY.md).
 
 ### Fixed
 - **Atomic apply (F7, N3):** `--apply` is all-or-nothing, and failed writes are rolled back. Tests: `tests/test_atomic_apply.py`.
-- **Verification correctness (F1):** ⚠ zero-edit and comment- or whitespace-only patches are `needs_review` (`no_effective_change`), not `verified`. Tests: `tests/test_verification_statuses.py`.
-- **Job statuses (F9, N2):**
-  - ⚠ New `no_changes` and `no_impact` job statuses, with migration `0007` backfill.
+- **Verification correctness (F1):**
+  - ⚠ Zero-edit and comment- or whitespace-only patches are `needs_review` (`no_effective_change`), not `verified`.
+  - ⚠ `verified` requires every auto-migratable change the locator matched to code to be covered by an effective edit in one of its targets; otherwise `needs_review` (`incomplete_change_coverage`). Changes that matched no code are reported in the output.
+  - Tests: `tests/test_verification_statuses.py`, `tests/test_change_coverage.py`.
+- **Job statuses and exit codes (F9, N2):**
+  - ⚠ New `no_changes` and `no_impact` job statuses. Migration `0007` reclassifies existing rows from their recorded event outcome (checked against rows produced by the real v0.8.0 worker).
   - ⚠ Auth, spec-fetch, clone and sandbox-preflight failures are `failed`.
   - ⚠ CLI exit codes: 3 = needs review, 4 = no impact (previously 1 and 0).
+  - ⚠ The GitHub Action exits like the CLI; `NO_IMPACT` fails the step unless `allow-no-impact: "true"`. Tests: `tests/test_action_exit_codes.py`.
 - **Strict differ (F2):** ⚠ endpoint moves and method changes not matched by `operationId`, every field rename, and changes derived from them are `requires_review`.
+- **Differ edge cases:** a pure path-parameter rename (`/users/{id}` -> `/users/{userId}`) is no longer reported as a moved endpoint; ⚠ a success status replaced (`200` -> `201`) is reported for review instead of being ignored, and ambiguous multi-status replacements are not paired. Tests: `tests/test_differ_edge_cases.py`.
 - **Locator (F3):** callers are traced by what a symbol is (no more `cfg.get` false positives), and real data models are required. Tests: `tests/test_differ_locator_accuracy.py`.
 - **Prompt (F4):** no demo-fixture identifiers in the patch prompt.
 - **Worker dependencies (F10):** the worker explicitly passes `allow_dependency_install=False`, and review reasons explain it. Installation stays disabled; see `docs/security/dependency_installation.md`. Tests: `tests/test_worker_deps_and_limits.py`.
 - **Documentation (F13):**
-  - Added the missing `api_worker_architecture.md` and `live_integration_testing.md`.
-  - Updated the support matrix, ADR-004 statuses and README.
-  - The README Action reference now points to `v0.8.0` (`action.yml` does not exist at `v0.7.1`).
+  - Added `api_worker_architecture.md` and `live_integration_testing.md`; updated the support matrix (review-only runs, coverage gate, status replacement), ADR statuses, ADR-003 (API holds the App key) and ADR-004 (`delivery_id` scope).
+  - The README Action example pins a commit SHA: the documented exit codes and inputs are not in any published tag yet.
 
 ### Added
 - **JavaScript support:** `.js`, `.jsx`, `.mjs` and `.cjs` are parsed, with endpoint detection, caller tracing, ESM, CommonJS and JSX.
 - **URL detection:** URL constants and `+`/f-string/template URL building are resolved.
-- **Configurable limits (F12):**
-  - `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS`
-  - `PATCHPR_DOCKER_MEMORY_MB`
-  - `PATCHPR_DOCKER_CPUS`
-  - `PATCHPR_DOCKER_PIDS_LIMIT`
-
-  All are range-checked and fail closed.
+- **Configurable limits (F12):** `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS`, `PATCHPR_DOCKER_MEMORY_MB`, `PATCHPR_DOCKER_CPUS`, `PATCHPR_DOCKER_PIDS_LIMIT`. All are range-checked and fail closed.
+- **Action input** `allow-no-impact`; CLI and worker option `--env-file`.
 
 ## [0.8.0] - 2026-12-04
 

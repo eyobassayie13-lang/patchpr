@@ -79,14 +79,14 @@ def test_proprietary_license_and_version_062_sync():
 
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    # Phase 6: version synced to the latest tag v0.8.0 (metadata previously lagged at 0.7.1).
-    assert project["version"] == "0.8.0"
+    # Unreleased work after v0.8.0 carries a dev version (see CHANGELOG [Unreleased]).
+    assert project["version"] == "0.9.0.dev0"
     assert project["license"] == {"text": "Proprietary"}
     classifiers = project.get("classifiers", [])
     assert not any("MIT" in str(c) for c in classifiers)
 
-    assert patchpr.__version__ == "0.8.0"
-    assert create_app().version == "0.8.0"
+    assert patchpr.__version__ == "0.9.0.dev0"
+    assert create_app().version == "0.9.0.dev0"
 
     readme_text = Path("README.md").read_text(encoding="utf-8")
     assert "## License" in readme_text
@@ -369,7 +369,7 @@ def test_versioned_schema_migrations_and_readiness_endpoint(tmp_path: Path):
         with TestClient(app) as client:
             live_resp = client.get("/health")
             assert live_resp.status_code == 200
-            assert live_resp.json() == {"status": "ok", "version": "0.8.0"}  # Phase 6 version sync
+            assert live_resp.json() == {"status": "ok", "version": "0.9.0.dev0"}  # dev version until the next release
 
             ready_resp = client.get("/health/ready")
             assert ready_resp.status_code == 200

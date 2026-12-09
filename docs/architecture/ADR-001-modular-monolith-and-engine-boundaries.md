@@ -1,6 +1,6 @@
 # ADR-001: Modular Monolith and Engine Boundaries
 
-- **Status:** Implemented (Verified in v0.7.1)
+- **Status:** Implemented (verified in v0.7.1 and v0.8.0; amended by unreleased post-v0.8.0 remediation, see CHANGELOG `[Unreleased]`)
 - **Date:** 2026-11-25 (Modernized 2026-11-30)
 - **Decision owners:** PatchPR maintainers
 - **Related milestones:** 2A, 2B, 2C, Pre-SaaS Hardening (`v0.7.1`)

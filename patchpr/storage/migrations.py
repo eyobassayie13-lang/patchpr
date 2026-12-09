@@ -389,9 +389,26 @@ LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 EXPECTED_MIGRATION_VERSIONS = tuple(m.version for m in MIGRATIONS)
 
 
+# Arbitrary constant identifying PatchPR's schema-migration lock (pg_advisory_xact_lock key).
+_MIGRATION_LOCK_KEY = 0x50415443_4850
+
+
+def _serialize_migrations(tx: Transaction, backend: str) -> None:
+    """Serializes migration transactions across processes (API replicas and workers starting at
+    once). PostgreSQL: transaction-scoped advisory lock, released at commit or rollback. SQLite
+    write transactions are already serialized by the database lock."""
+    if backend == "postgres":
+        tx.fetchone("SELECT pg_advisory_xact_lock(?) AS locked", (_MIGRATION_LOCK_KEY,))
+
+
 def run_migrations(db: Database) -> list[str]:
-    """Applies all pending schema migrations transactionally and returns applied version IDs."""
+    """Applies all pending schema migrations transactionally and returns applied version IDs.
+
+    Safe to call from several processes at once: each migration runs under a cross-process lock
+    and re-checks whether another process applied it first.
+    """
     with db.transaction() as tx:
+        _serialize_migrations(tx, db.backend)
         _ensure_migrations_table(tx)
         applied_rows = tx.fetchall("SELECT version FROM schema_migrations")
         applied = {str(row["version"]) for row in applied_rows}
@@ -402,6 +419,7 @@ def run_migrations(db: Database) -> list[str]:
             continue
         applied_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with db.transaction() as tx:
+            _serialize_migrations(tx, db.backend)
             _ensure_migrations_table(tx)
             already = tx.fetchone(
                 "SELECT version FROM schema_migrations WHERE version = ?",

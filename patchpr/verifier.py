@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from typing import Any, Literal, Optional
 import yaml
 
@@ -41,11 +42,11 @@ from patchpr.sandbox.executor import (
     LocalSubprocessExecutor,
     SandboxExecutor,
     _build_sandbox_env,
-    _redact_secrets,
     create_executor,
     get_verify_command_timeout,
     resolve_sandbox_mode,
 )
+from patchpr.redaction import collect_repository_secret_values, redact_for_llm
 from patchpr.sandbox.workspace import (
     SandboxWorkspace,
     copy_repo_to_sandbox,
@@ -510,10 +511,6 @@ _SENSITIVE_NAME_RE = re.compile(
     r"secret|credential|passw|token|private[_-]?key|api[_-]?key|apikey", re.IGNORECASE
 )
 _SENSITIVE_FILENAMES = frozenset({"settings.py", "local_settings.py"})
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"""(?P<key>["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(?P<q>["'])[^"'\n]*(?P=q)""",
-    re.IGNORECASE,
-)
 
 
 def _is_sensitive_context_file(rel_posix: str) -> bool:
@@ -524,10 +521,9 @@ def _is_sensitive_context_file(rel_posix: str) -> bool:
     return name in _SENSITIVE_FILENAMES or bool(_SENSITIVE_NAME_RE.search(name))
 
 
-def _redact_context_text(text: str) -> str:
-    """Redacts runtime secrets, token patterns, and literal secret assignments from file context."""
-    redacted = _redact_secrets(text)
-    return _SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group('key')}{m.group('q')}[REDACTED]{m.group('q')}", redacted)
+def _redact_context_text(text: str, known_secret_values: Iterable[str] = ()) -> str:
+    """Redacts credentials by content (not filename) from file context; see patchpr.redaction."""
+    return redact_for_llm(text, known_secret_values)
 
 
 def _cap_text(text: str, limit: int) -> str:
@@ -536,10 +532,14 @@ def _cap_text(text: str, limit: int) -> str:
     return text[:limit] + f"\n...[truncated {len(text) - limit} chars]..."
 
 
-def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str, str]:
+def _extract_referenced_repo_files(
+    error_text: str, repo_dir: Path, known_secret_values: Iterable[str] = ()
+) -> dict[str, str]:
     """Finds repo files mentioned in compiler/test/edit errors and returns bounded, redacted context.
 
     Sensitive files (env, keys, lockfiles, CI config, secret/credential/settings names) are skipped.
+    Every other file, whatever its name or extension (config.py, appsettings.json, config.ts), is
+    redacted by content, so a harmless-looking name never lets a credential through.
     Each file contributes at most MAX_REFERENCED_FILE_CHARS and the total is capped at
     MAX_REFERENCED_TOTAL_CHARS, because this text is sent to an external AI provider.
     """
@@ -606,7 +606,7 @@ def _extract_referenced_repo_files(error_text: str, repo_dir: Path) -> dict[str,
         else:
             continue
 
-        content = _cap_text(_redact_context_text(content), MAX_REFERENCED_FILE_CHARS)
+        content = _cap_text(_redact_context_text(content, known_secret_values), MAX_REFERENCED_FILE_CHARS)
         previous = len(found_files.get(rel_name, ""))
         if total_chars - previous + len(content) > MAX_REFERENCED_TOTAL_CHARS:
             continue
@@ -703,6 +703,7 @@ def verify_in_sandbox(
     explicit_cmd = test_cmd.strip() if isinstance(test_cmd, str) and test_cmd.strip() else None
 
     attempt = 0
+    repo_secret_values: frozenset[str] | None = None
     last_output = ""
     last_passed = False
     last_applied: list[PatchEdit] = []
@@ -1057,9 +1058,17 @@ def verify_in_sandbox(
                                 err_summary = "Unapplied Edit Errors:\n" + "\n".join(f"- {e}" for e in edit_errors)
                                 failure_context = f"{err_summary}\n\n{failure_context}" if failure_context else err_summary
 
-                            referenced = _extract_referenced_repo_files(failure_context, sandbox_path)
+                            # Literal secrets anywhere in the checkout (incl. .env/config files) are
+                            # learned locally so copies echoed by the test runner are scrubbed too.
+                            if repo_secret_values is None:
+                                repo_secret_values = collect_repository_secret_values(resolved_repo)
+                            referenced = _extract_referenced_repo_files(
+                                failure_context, sandbox_path, repo_secret_values
+                            )
                             if not referenced:
-                                referenced = _extract_referenced_repo_files(failure_context, resolved_repo)
+                                referenced = _extract_referenced_repo_files(
+                                    failure_context, resolved_repo, repo_secret_values
+                                )
 
                             retry_context = failure_context
                             if referenced:
@@ -1072,6 +1081,7 @@ def verify_in_sandbox(
                                     context_parts.append(f"\n--- Content of '{file_rel}' ---")
                                     context_parts.append(content)
                                 retry_context = "\n".join(context_parts)
+                            retry_context = redact_for_llm(retry_context, repo_secret_values)
 
                             retry_kwargs: dict[str, Any] = {
                                 "changes": changes,

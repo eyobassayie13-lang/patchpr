@@ -21,6 +21,7 @@ from patchpr.models import (
     ProviderAuthError,
     ProviderCredentials,
 )
+from patchpr.redaction import describe_redactions, redact_text
 
 
 def _import_gemini():
@@ -185,7 +186,15 @@ def _build_prompt_for_file(
             "Carefully analyze this failure and output corrected search/replace blocks that resolve the error.",
         ])
 
-    return "\n".join(prompt_lines)
+    # Last line of defence: snippets, headers, diffs and failure output all come from the customer
+    # repository, so the whole prompt is redacted by content before it can reach a provider.
+    prompt, found = redact_text("\n".join(prompt_lines))
+    if found:
+        print(
+            f"   🔒 Redacted potential secret(s) from the AI prompt for '{file_path}': {describe_redactions(found)}",
+            flush=True,
+        )
+    return prompt
 
 
 def _invoke_gemini(

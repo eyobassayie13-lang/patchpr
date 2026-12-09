@@ -6,7 +6,7 @@ import os
 import sys
 from typing import Iterator, Optional
 
-from patchpr.env import load_entrypoint_dotenv
+from patchpr.env import EnvFileError, load_entrypoint_dotenv
 from patchpr.integrations.github.client import redact_secret, resolve_github_token
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.models import GitHubMigrationResult, GitHubRunStatus, MigrationOutcome
@@ -68,6 +68,30 @@ def github_run_exit_code(status: GitHubRunStatus) -> int:
     return EXIT_FAILED
 
 
+_ENV_FILE_HELP = (
+    "Trusted environment file to load (also PATCHPR_ENV_FILE). Without it, only ./.env in the "
+    "current directory is read, never parent directories, never when the current directory is "
+    "inside --repo, and never for endpoint/sandbox settings such as PATCHPR_BASE_URL."
+)
+
+
+def _load_cli_environment(argv: list[str] | None) -> None:
+    """Loads configuration before the full parser reads env-derived defaults (see patchpr.env)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", default=None)
+    pre.add_argument("--repo", default=None)
+    known, _ = pre.parse_known_args(args)
+    if "action-run" in args:
+        # The Action's working directory is the checked-out repository: no implicit .env.
+        load_entrypoint_dotenv(mode="none", env_file=known.env_file)
+        return
+    untrusted: list[str] = []
+    if known.repo and "github-pr" not in args:  # github-pr --repo is a slug, cloned elsewhere
+        untrusted.append(known.repo)
+    load_entrypoint_dotenv(mode="cli", env_file=known.env_file, untrusted_roots=untrusted)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds CLI argument parser supporting both local and GitHub workflows."""
     default_sandbox = os.environ.get("PATCHPR_SANDBOX_MODE", "").strip().lower() or "local"
@@ -92,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
             default=default_sandbox if p is parser else argparse.SUPPRESS,
             help="Verification sandbox backend (default: PATCHPR_SANDBOX_MODE or 'local')",
         )
+        p.add_argument(
+            "--env-file",
+            default=argparse.SUPPRESS,
+            help=_ENV_FILE_HELP,
+        )
 
     # GitHub PR Automator subcommand (Milestone 2B)
     gh_parser = subparsers.add_parser("github-pr", help="Automate GitHub clone, verified migration, push, and PR creation")
@@ -108,19 +137,19 @@ def build_parser() -> argparse.ArgumentParser:
         default="docker",
         help="Verification sandbox backend (default: 'docker'; pass '--sandbox local' explicitly for local runs)",
     )
+    gh_parser.add_argument("--env-file", default=argparse.SUPPRESS, help=_ENV_FILE_HELP)
 
-    subparsers.add_parser(
+    action_parser = subparsers.add_parser(
         "action-run",
         help="Run PatchPR in GitHub Action mode using INPUT_* / GITHUB_* environment variables",
     )
+    action_parser.add_argument("--env-file", default=argparse.SUPPRESS, help=_ENV_FILE_HELP)
 
     return parser
 
 
 def _resolve_github_token() -> Optional[str]:
     """Resolves GitHub token from GITHUB_TOKEN or exchanges GitHub App credentials."""
-    load_entrypoint_dotenv()
-
     token, source = resolve_github_token(allow_missing=True)
     if source == "github_app":
         print("🔑 Authenticated via GitHub App installation", flush=True)
@@ -129,7 +158,11 @@ def _resolve_github_token() -> Optional[str]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Main CLI execution handler."""
-    load_entrypoint_dotenv()
+    try:
+        _load_cli_environment(argv)
+    except EnvFileError as exc:
+        print(f"patchpr: error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     parser = build_parser()
     args = parser.parse_args(argv)
 

@@ -8,9 +8,24 @@ Decisions are recorded in ADR-002 to ADR-004. This page describes the implemente
 
 | Process | Entry point | Loads `.env` | Needs |
 |---|---|---|---|
-| API server | `uvicorn patchpr.api.app:app` | yes, from the working directory, when `app` is first accessed | `PATCHPR_API_KEY`, `GITHUB_WEBHOOK_SECRET`, database, `PATCHPR_MASTER_KEY` (BYOK), **GitHub App ID + private key** (repository ownership checks) |
-| Worker | `patchpr-worker` | yes, from the working directory | database, Docker, GitHub App ID + private key, `PATCHPR_MASTER_KEY` |
-| CLI | `patchpr ...` | yes, from the working directory | as used |
+| API server | `uvicorn patchpr.api.app:app` | `PATCHPR_ENV_FILE`, else `./.env` in the working directory, when `app` is first accessed | `PATCHPR_API_KEY`, `GITHUB_WEBHOOK_SECRET`, database, `PATCHPR_MASTER_KEY` (BYOK), **GitHub App ID + private key** (repository ownership checks) |
+| Worker | `patchpr-worker` | `--env-file`/`PATCHPR_ENV_FILE`, else `./.env` in the working directory | database, Docker, GitHub App ID + private key, `PATCHPR_MASTER_KEY` |
+| CLI | `patchpr run`/`github-pr` | `--env-file`/`PATCHPR_ENV_FILE`, else `./.env` in the working directory, with restrictions (below) | as used |
+| GitHub Action | `action.yml` / `patchpr action-run` | only an explicit `PATCHPR_ENV_FILE`/`--env-file`; never the checkout's `.env` | provider key, `GITHUB_TOKEN` |
+
+`.env` policy (`patchpr/env.py`):
+
+- Parent directories are never searched, so a checkout cannot plant a `.env` above the
+  directory PatchPR is started from.
+- An explicit file (`--env-file`, `PATCHPR_ENV_FILE`) is the operator's configuration and is
+  trusted fully. A missing explicit file is a usage error (exit 2).
+- The API server and worker read `./.env` from their working directory: run them from the
+  deployment directory the operator controls, never from a customer checkout.
+- The CLI skips `./.env` when the working directory is inside `--repo`, and never takes
+  `PATCHPR_BASE_URL`, `OPENAI_BASE_URL`, `PATCHPR_SANDBOX_MODE`, `PATCHPR_SANDBOX_IMAGE`,
+  `PATCHPR_TARGET_PYTHON` or `PATCHPR_ALLOWED_*` from an implicit `./.env` (it prints the
+  ignored names, never values). Set those in the environment or an explicit env file.
+- Variables already in the process environment always win.
 
 Library code (`run_pipeline`, `resolve_github_token`, `create_app`, the engine modules) never
 reads a `.env` file. Programs embedding PatchPR load their own environment.

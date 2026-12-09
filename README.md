@@ -38,7 +38,7 @@ cp .env.example .env
 
 Never commit `.env` or private keys (`*.pem`) to version control.
 
-`.env` is loaded only by the entry points (`patchpr`, `patchpr-worker`, and the API server when `patchpr.api.app:app` is served), from the current working directory upward. Importing PatchPR or calling `run_pipeline()` from your own code never reads a `.env` file: load your environment yourself. Set `PYTHON_DOTENV_DISABLED=1` to disable loading entirely.
+`.env` is loaded only by the entry points (`patchpr`, `patchpr-worker`, and the API server when `patchpr.api.app:app` is served), and only from the current working directory, never from parent directories. Pass `--env-file PATH` (or set `PATCHPR_ENV_FILE`) to load a specific trusted file. Because the CLI is often run near untrusted checkouts, it does not read `./.env` when the current directory is inside `--repo`, and it never takes endpoint, sandbox or allowlist settings (`PATCHPR_BASE_URL`, `OPENAI_BASE_URL`, `PATCHPR_SANDBOX_MODE`, `PATCHPR_SANDBOX_IMAGE`, `PATCHPR_TARGET_PYTHON`, `PATCHPR_ALLOWED_*`) from an implicit `./.env`: put those in the environment or an explicit `--env-file`. The GitHub Action never reads the checkout's `.env`. Importing PatchPR or calling `run_pipeline()` from your own code never reads a `.env` file. Set `PYTHON_DOTENV_DISABLED=1` to disable loading entirely. Full policy: [API & Worker Architecture](docs/architecture/api_worker_architecture.md).
 
 ## Usage
 

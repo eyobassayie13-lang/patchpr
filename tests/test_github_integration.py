@@ -522,6 +522,9 @@ def test_dotenv_loading_and_tilde_key_path_expansion(
         assert seen == {}
 
         # The CLI entry point loads the cwd .env, expands ~ in the key path, and prints progress
+        from patchpr.cli import _load_cli_environment
+
+        _load_cli_environment(["github-pr"])
         cli_token = _resolve_github_token()
         assert cli_token == "ghs_minted_from_dotenv_token"
         assert seen["app_id"] == "554433"

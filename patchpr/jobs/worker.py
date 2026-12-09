@@ -891,6 +891,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional SQLite database file path override.",
     )
     parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Trusted environment file to load (also PATCHPR_ENV_FILE); default ./.env in the working directory.",
+    )
+    parser.add_argument(
         "--sandbox",
         choices=["local", "docker"],
         default="docker",
@@ -907,9 +912,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint for running the PatchPR background worker."""
-    load_entrypoint_dotenv()
-
     args = build_parser().parse_args(argv)
+    # Service entry point: an explicit --env-file / PATCHPR_ENV_FILE, else ./.env from the
+    # operator's deployment directory (never parent directories).
+    load_entrypoint_dotenv(mode="service", env_file=args.env_file)
     db = Database(db_path=args.db_path) if args.db_path else Database.from_env()
     try:
         repo = JobRepository(db)

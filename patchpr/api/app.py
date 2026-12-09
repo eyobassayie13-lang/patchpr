@@ -263,7 +263,7 @@ def __getattr__(name: str) -> Any:
     global _server_app
     if name == "app":
         if _server_app is None:
-            load_entrypoint_dotenv()
+            load_entrypoint_dotenv(mode="service")
             _server_app = create_app()
         return _server_app
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -109,6 +109,10 @@ Run PatchPR automatically inside any GitHub Actions workflow using the repositor
 
 Outputs include `outcome`, `changes-count`, `edits-applied`, `pr-url`, `pr-number`, and `migration-branch`, plus a Markdown job summary in `$GITHUB_STEP_SUMMARY`.
 
+The step's exit code follows the CLI: `0` for `VERIFIED`, `PR_CREATED` and `NO_CHANGES`; `3` for `NEEDS_REVIEW`; `4` for `NO_IMPACT`; `1` for failures (`VERIFICATION_FAILED`, `VERIFIED_PUSH_FAILED`, `PUSHED_PR_FAILED`, invalid input). `NO_IMPACT` means the API changed but PatchPR located no affected code, which is not proof the code is unaffected, so it fails the step by default. Set `allow-no-impact: "true"` to accept it; the step then passes with a warning annotation.
+
+Trust model: the Action verifies with `--sandbox local` and runs the checked-out repository's own tests (and may use its `.venv`/`venv` interpreter), exactly as the repository's CI already does. Use it on `push` or same-repository pull requests; do not run it on `pull_request_target` for untrusted forks.
+
 ### 4. Webhook Gateway & Background Worker
 
 Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required; multi-tenant deployments also need `PATCHPR_MASTER_KEY` and the GitHub App ID and private key, which are used to check repository ownership):

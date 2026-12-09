@@ -39,6 +39,10 @@ inputs:
     description: "Run diff, patch, and sandbox verification without pushing or opening a PR"
     required: false
     default: "false"
+  allow-no-impact:
+    description: "Exit 0 when the API changed but no affected code was located (NO_IMPACT). Default false: NO_IMPACT fails the step with exit code 4."
+    required: false
+    default: "false"
   github-token:
     description: "GitHub token used strictly for pushing the verified branch and opening the PR"
     required: false
@@ -111,6 +115,7 @@ runs:
         INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
         INPUT_OPEN_PR: ${{ inputs.open-pr }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_ALLOW_NO_IMPACT: ${{ inputs.allow-no-impact }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         "${PATCHPR_VENV}/bin/python" -m patchpr.integrations.github.action_entrypoint

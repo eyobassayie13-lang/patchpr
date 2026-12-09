@@ -33,7 +33,31 @@ from patchpr.models import (
 from patchpr.pipeline import run_pipeline
 
 _MAX_SUMMARY_DIFF_CHARS = 4000
-_PASSING_OUTCOMES = frozenset({"NO_CHANGES", "NO_IMPACT", "VERIFIED", "PR_CREATED"})
+# Exit codes match the CLI (patchpr.cli): 0 ok, 1 failed, 3 needs review, 4 no impact.
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_NEEDS_REVIEW = 3
+EXIT_NO_IMPACT = 4
+_SUCCESS_OUTCOMES = frozenset({"NO_CHANGES", "VERIFIED", "PR_CREATED"})
+NO_IMPACT_MESSAGE = (
+    "The OpenAPI specs differ with breaking changes, but PatchPR could not locate any affected "
+    "code in this repository. This is not a successful migration: the code may be unaffected, "
+    "or it may call the API in a way PatchPR cannot see. Review the changes manually, or set "
+    "`allow-no-impact: true` to accept this outcome."
+)
+
+
+def action_exit_code(outcome: str, *, error: bool, allow_no_impact: bool = False) -> int:
+    """Maps the Action outcome to its exit code (NO_IMPACT fails unless explicitly allowed)."""
+    if error:
+        return EXIT_FAILED
+    if outcome in _SUCCESS_OUTCOMES:
+        return EXIT_OK
+    if outcome == "NO_IMPACT":
+        return EXIT_OK if allow_no_impact else EXIT_NO_IMPACT
+    if outcome in ("NEEDS_REVIEW", "PATCH_GENERATED"):
+        return EXIT_NEEDS_REVIEW
+    return EXIT_FAILED
 
 
 def _parse_bool(raw: Optional[str], *, default: bool) -> bool:
@@ -223,6 +247,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pr_number: Optional[int] = None
     migration_branch = ""
     error_message = ""
+    allow_no_impact = False
     extra_secrets: list[str] = list(secrets_for_redaction(github_token))
 
     def _redact(text: str) -> str:
@@ -246,6 +271,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         test_cmd = validate_verification_command(raw_test_cmd) if raw_test_cmd else None
         open_pr = _parse_bool(os.environ.get("INPUT_OPEN_PR"), default=True)
         dry_run = _parse_bool(os.environ.get("INPUT_DRY_RUN"), default=False)
+        allow_no_impact = _parse_bool(os.environ.get("INPUT_ALLOW_NO_IMPACT"), default=False)
 
         creds = _build_action_credentials()
         old_spec = _resolve_spec_source(old_spec_raw, working_dir)
@@ -360,8 +386,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Pull Request: {pr_url}", flush=True)
     if error_message:
         print(f"Error: {error_message}", file=sys.stderr, flush=True)
+    if outcome == "NO_IMPACT" and not error_message:
+        prefix = "::warning::" if allow_no_impact else "::error::"
+        print(f"{prefix}{NO_IMPACT_MESSAGE}", file=sys.stderr, flush=True)
 
-    return 0 if (outcome in _PASSING_OUTCOMES and not error_message) else 1
+    return action_exit_code(outcome, error=bool(error_message), allow_no_impact=allow_no_impact)
 
 
 if __name__ == "__main__":

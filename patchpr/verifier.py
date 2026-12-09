@@ -756,8 +756,8 @@ def _describe_change(change: BreakingChange) -> str:
 
 
 def _summarize_check_output(output: str, max_chars: int = 2000) -> Optional[str]:
-    """Trims and bounds check output for CheckResult summaries."""
-    trimmed = (output or "").strip()
+    """Redacts, then trims and bounds check output for CheckResult summaries."""
+    trimmed = redact_for_llm(output or "").strip()
     if not trimmed:
         return None
     if len(trimmed) <= max_chars:
@@ -1361,6 +1361,23 @@ def verify_in_sandbox(
             last_output = f"{last_output}\n\n{apply_err_summary}".strip()
 
     targets_count = len(active_targets) if active_targets is not None else 0
+
+    # Everything below is persisted (job records, API), printed (CLI, Action logs) or shown in
+    # step summaries. Content redaction already ran on sandbox output; values learned from the
+    # repository also scrub nameless echoes (e.g. a password printed by a failing assertion).
+    if last_output or last_checks or diff_str or last_edit_errors:
+        if secret_scan is None:
+            secret_scan = scan_repository_secrets(resolved_repo, max_files=get_max_file_count())
+        known = secret_scan.values | cmd_secret_values
+        last_output = redact_for_llm(last_output, known)
+        diff_str = redact_for_llm(diff_str, known)
+        last_edit_errors = [redact_for_llm(e, known) for e in last_edit_errors]
+        last_checks = [
+            c.model_copy(update={"output_summary": redact_for_llm(c.output_summary, known)})
+            if c.output_summary
+            else c
+            for c in last_checks
+        ]
 
     return MigrationResult(
         changes=changes or [],

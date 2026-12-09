@@ -64,7 +64,11 @@ def redact_secret(text: str, secrets: Optional[Iterable[Optional[str]]] = None) 
     for pattern in SECRET_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
 
-    return redacted
+    # Content-based detection (DB_PASS=..., connection strings, sk_live_, AKIA...) so error
+    # messages, job records and logs get the same protection as AI prompts.
+    from patchpr.redaction import redact_for_llm  # lazy: keeps this module import-light
+
+    return redact_for_llm(redacted)
 
 
 def github_basic_auth_b64(token: str) -> str:

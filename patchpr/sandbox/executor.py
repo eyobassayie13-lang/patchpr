@@ -272,7 +272,12 @@ def _truncate_output(text: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
 
 
 def _format_output(raw_output: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
-    return _truncate_output(_redact_secrets(raw_output), max_bytes=max_bytes)
+    """Redacts credentials by content, then truncates (never the reverse: truncating first could
+    cut a secret in half so that no pattern recognises the remaining fragment)."""
+    # Lazy import: patchpr.redaction imports this module.
+    from patchpr.redaction import redact_for_llm
+
+    return _truncate_output(redact_for_llm(raw_output), max_bytes=max_bytes)
 
 
 def rewrite_command_for_container(cmd: str) -> str:

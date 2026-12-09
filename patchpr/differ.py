@@ -4,6 +4,7 @@ from collections import defaultdict
 import difflib
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 import yaml
@@ -2039,10 +2040,30 @@ def _diff_operation_contract(
     added_2xx = [c for c in sorted(new_resp_map.keys()) if c.startswith("2") and c not in old_resp_map]
     removed_2xx_pool = [c for c in sorted(old_resp_map.keys()) if c.startswith("2") and c not in new_resp_map]
 
-    # Pair removed 2xx -> newly introduced 2xx so e.g. 200->201 diffs schemas instead of spurious status removal
+    # A single replaced success code (e.g. 200 -> 201) is paired so its body schema is still
+    # diffed, and the code change itself is reported: clients comparing `status == 200` break,
+    # clients using `raise_for_status()`/`ok` do not. PatchPR cannot tell which, so it is a
+    # review item rather than an auto-patch target. With several removed/added codes the
+    # mapping is a guess, so nothing is paired and every removed code is flagged for review.
     paired_2xx: dict[str, str] = {}
-    for old_c, new_c in zip(removed_2xx_pool, added_2xx):
-        paired_2xx[old_c] = new_c
+    if len(removed_2xx_pool) == 1 and len(added_2xx) == 1:
+        paired_2xx[removed_2xx_pool[0]] = added_2xx[0]
+        changes.append(
+            BreakingChange(
+                change_type=ChangeType.RESPONSE_STATUS_REMOVED,
+                method=method_upper,
+                path=path,
+                old_value=removed_2xx_pool[0],
+                new_value=added_2xx[0],
+                summary=(
+                    f"Success status of {method_upper} {path} changed from '{removed_2xx_pool[0]}' "
+                    f"to '{added_2xx[0]}'; code comparing the exact status code must be updated "
+                    "(review: PatchPR cannot tell whether clients depend on it)"
+                ),
+                requires_review=True,
+            )
+        )
+    ambiguous_2xx = set(removed_2xx_pool) if not paired_2xx and removed_2xx_pool and added_2xx else set()
 
     for code_str in sorted(old_resp_map.keys()):
         if code_str in new_resp_map:
@@ -2050,7 +2071,23 @@ def _diff_operation_contract(
         elif code_str in paired_2xx:
             target_code = paired_2xx[code_str]
         else:
-            if code_str and code_str[0] in ("2", "3", "4"):
+            if code_str in ambiguous_2xx:
+                changes.append(
+                    BreakingChange(
+                        change_type=ChangeType.RESPONSE_STATUS_REMOVED,
+                        method=method_upper,
+                        path=path,
+                        old_value=code_str,
+                        new_value=", ".join(added_2xx),
+                        summary=(
+                            f"Response status '{code_str}' was removed from {method_upper} {path}; "
+                            f"new success statuses {', '.join(added_2xx)} cannot be paired with "
+                            "removed ones unambiguously (review)"
+                        ),
+                        requires_review=True,
+                    )
+                )
+            elif code_str and code_str[0] in ("2", "3", "4"):
                 changes.append(
                     BreakingChange(
                         change_type=ChangeType.RESPONSE_STATUS_REMOVED,
@@ -2110,6 +2147,68 @@ def _diff_operation_contract(
     return changes
 
 
+_PATH_PARAM_RE = re.compile(r"\{([^{}]+)\}")
+
+
+def _rename_path_params(spec: dict, path_item: dict, mapping: dict[str, str]) -> dict:
+    """Returns a copy of path_item whose path parameters are renamed per mapping (new -> old)."""
+
+    def _rename(params: Any) -> Any:
+        if not isinstance(params, list):
+            return params
+        renamed = []
+        for raw in params:
+            param = _resolve_ref(spec, raw)
+            if isinstance(param, dict) and param.get("in") == "path" and param.get("name") in mapping:
+                param = {**param, "name": mapping[param["name"]]}
+                renamed.append(param)
+            else:
+                renamed.append(raw)
+        return renamed
+
+    item = dict(path_item)
+    if "parameters" in item:
+        item["parameters"] = _rename(item["parameters"])
+    for method in HTTP_METHODS:
+        op = item.get(method)
+        if isinstance(op, dict) and "parameters" in op:
+            item[method] = {**op, "parameters": _rename(op["parameters"])}
+    return item
+
+
+def _align_renamed_path_templates(old_paths: dict, new_paths: dict, new_spec: dict) -> dict:
+    """Treats `/users/{id}` -> `/users/{userId}` as the same endpoint.
+
+    Path parameter names never appear on the wire, so a pure rename is not a breaking change.
+    Returns a copy of new_paths where each such renamed template is stored under its old key
+    with its path parameters renamed back (matched by position), so the normal per-operation
+    diff reports only real changes (a changed parameter type, a removed field, ...).
+    Ambiguous cases (several candidate templates) are left alone.
+    """
+    def _shape(path: str) -> str:
+        return _PATH_PARAM_RE.sub("{}", path)
+
+    removed = [p for p in old_paths if p not in new_paths and isinstance(old_paths[p], dict)]
+    added = [p for p in new_paths if p not in old_paths and isinstance(new_paths[p], dict)]
+    if not removed or not added:
+        return new_paths
+    aligned = dict(new_paths)
+    for old_path in removed:
+        candidates = [p for p in added if _shape(p) == _shape(old_path)]
+        if len(candidates) != 1 or sum(_shape(o) == _shape(old_path) for o in removed) != 1:
+            continue
+        new_path = candidates[0]
+        old_names = _PATH_PARAM_RE.findall(old_path)
+        new_names = _PATH_PARAM_RE.findall(new_path)
+        if len(set(new_names)) != len(new_names):
+            continue
+        mapping = {n: o for n, o in zip(new_names, old_names) if n != o}
+        aligned[old_path] = _rename_path_params(new_spec, new_paths[new_path], mapping)
+        del aligned[new_path]
+        added.remove(new_path)
+    return aligned
+
+
 def diff_openapi_specs(
     old_spec: dict | str | Path,
     new_spec: dict | str | Path,
@@ -2125,7 +2224,7 @@ def diff_openapi_specs(
     ctx = DiffContext(old, new, unchanged_refs, changed_refs, max_depth=8)
 
     old_paths = old.get("paths", {}) or {}
-    new_paths = new.get("paths", {}) or {}
+    new_paths = _align_renamed_path_templates(old_paths, new.get("paths", {}) or {}, new)
     added_paths = [p for p in new_paths if p not in old_paths and isinstance(new_paths[p], dict)]
 
     changes: list[BreakingChange] = []

@@ -1526,11 +1526,14 @@ def test_response_status_and_media_type_removals_and_request_body_required():
     resp_st = next(c for c in reports_changes if c.change_type == ChangeType.RESPONSE_STATUS_REMOVED)
     assert resp_st.old_value == "404"
 
-    # Replaced 200 -> 201 should NOT emit RESPONSE_STATUS_REMOVED
-    assert not any(
-        c.path == "/v1/paired-status" and c.change_type == ChangeType.RESPONSE_STATUS_REMOVED
-        for c in changes
-    )
+    # Replaced 200 -> 201 is paired (body schemas still diffed, no spurious plain removal), and the
+    # code change itself is reported for review: clients comparing `status == 200` break.
+    paired = [
+        c for c in changes
+        if c.path == "/v1/paired-status" and c.change_type == ChangeType.RESPONSE_STATUS_REMOVED
+    ]
+    assert len(paired) == 1
+    assert (paired[0].old_value, paired[0].new_value, paired[0].requires_review) == ("200", "201", True)
 
 
 def test_security_requirement_added_and_scheme_changed():

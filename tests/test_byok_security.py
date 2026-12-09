@@ -342,7 +342,7 @@ def test_failed_tenant_key_never_falls_back_to_platform_env_key_and_marks_invali
             manager=manager,
             runner=runner_via_pipeline,
             worker_id="w-byok-auth",
-            sandbox_mode="local",
+            sandbox_mode="docker",
             vault=vault,
         )
         done = worker.process_once()
@@ -459,7 +459,7 @@ def test_tenant_key_never_appears_in_repr_job_events_logs_or_api_responses(
                 manager=manager,
                 runner=runner_echo,
                 worker_id="w-leak-check",
-                sandbox_mode="local",
+                sandbox_mode="docker",
                 vault=vault,
             )
             done = worker.process_once()
@@ -540,7 +540,7 @@ def test_tenant_without_active_key_fails_fast_and_model_allowlist_enforced(
             manager=manager,
             runner=fail_if_called,
             worker_id="w-no-key",
-            sandbox_mode="local",
+            sandbox_mode="docker",
             vault=vault,
         )
         done = worker.process_once()

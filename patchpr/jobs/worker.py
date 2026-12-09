@@ -1,5 +1,6 @@
 """Independently executable background migration worker (Milestone 2C)."""
 
+import dataclasses
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
@@ -22,6 +23,7 @@ from patchpr.integrations.github import pull_requests as _gh_pull_requests
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
+from patchpr.budget import TokenBudget
 from patchpr.models import (
     BreakingChange,
     GitHubMigrationResult,
@@ -54,6 +56,10 @@ WORKER_ALLOW_DEPENDENCY_INSTALL = False
 WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE = (
     " Dependency installation is disabled for automated worker jobs, so checks needing "
     "third-party packages cannot run; review the patch manually."
+)
+TENANT_DOCKER_SANDBOX_REQUIRED_MSG = (
+    "Tenant jobs run only in the Docker sandbox; this worker is configured with --sandbox local, "
+    "which executes repository code directly on the worker host."
 )
 TENANT_INSTALLATION_REQUIRED_MSG = (
     "Tenant job has no GitHub App installation; platform credentials are never used for tenant jobs."
@@ -264,6 +270,14 @@ class MigrationWorker:
             if mr.new_spec_sha256:
                 details["new_spec_sha256"] = mr.new_spec_sha256
         return details
+
+    def _with_token_budget(self, job: MigrationJob, creds: ProviderCredentials) -> ProviderCredentials:
+        """Attaches the tenant's max_tokens_per_job budget, shared by every AI call of this job."""
+        tenant = self.manager.repository.get_tenant(job.tenant_id) if job.tenant_id else None
+        limit = int(tenant["max_tokens_per_job"]) if tenant and tenant.get("max_tokens_per_job") else 0
+        if limit <= 0:
+            return creds
+        return dataclasses.replace(creds, token_budget=TokenBudget(limit))
 
     def _can_resume_pr_only(
         self, job: MigrationJob, events: list[JobEvent]
@@ -554,16 +568,21 @@ class MigrationWorker:
     ) -> Optional[MigrationJob]:
         """Executes a previously claimed job with per-claim fencing token and lease heartbeat."""
         claim_token = job.claim_token or ""
+        refusal: tuple[str, str] | None = None
         if job.tenant_id and not (job.installation_id or "").strip():
             # Tenant jobs must never fall back to platform-wide GitHub credentials.
-            logger.warning(
-                "Worker %s refused tenant job %s: no GitHub installation", self.worker_id, job.id
-            )
+            refusal = ("auth", TENANT_INSTALLATION_REQUIRED_MSG)
+        elif job.tenant_id and self.sandbox_mode != "docker":
+            # Customer code must never run on the worker host itself (ADR-002).
+            refusal = ("sandbox", TENANT_DOCKER_SANDBOX_REQUIRED_MSG)
+        if refusal is not None:
+            stage, message = refusal
+            logger.warning("Worker %s refused tenant job %s at %s: %s", self.worker_id, job.id, stage, message)
             try:
                 return self.manager.mark_failed(
                     job.id,
-                    stage="auth",
-                    error_message=TENANT_INSTALLATION_REQUIRED_MSG,
+                    stage=stage,
+                    error_message=message,
                     expected_claimed_by=self.worker_id,
                     expected_claim_token=claim_token,
                     now=claim_now,
@@ -623,6 +642,7 @@ class MigrationWorker:
                     creds = self.manager.repository.load_tenant_credentials(
                         job.tenant_id, vault
                     )
+                    creds = self._with_token_budget(job, creds)
                     secret_stack.enter_context(scoped_redacted_secrets(creds.secrets()))
                 events = self.manager.get_job_events(job.id)
                 if self._can_resume_pr_only(job, events):

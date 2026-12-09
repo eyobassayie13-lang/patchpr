@@ -13,6 +13,7 @@ from typing import Any, Optional
 import httpx
 
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
+from patchpr.budget import TokenBudgetExceededError, estimate_tokens
 from patchpr.models import (
     BreakingChange,
     CodeTarget,
@@ -197,6 +198,24 @@ def _build_prompt_for_file(
     return prompt
 
 
+_MAX_OUTPUT_TOKENS = 8192
+
+
+def _reported_gemini_tokens(response: Any) -> int | None:
+    usage = getattr(response, "usage_metadata", None)
+    total = getattr(usage, "total_token_count", None) if usage is not None else None
+    return total if isinstance(total, int) and total > 0 else None
+
+
+def _estimate_response_tokens(response: Any) -> int:
+    if isinstance(response, str):
+        return estimate_tokens(response)
+    text = getattr(response, "text", None)
+    if isinstance(text, str):
+        return estimate_tokens(text)
+    return estimate_tokens(str(response)[:200_000])
+
+
 def _invoke_gemini(
     client: Any,
     model: str,
@@ -229,10 +248,15 @@ def _invoke_gemini(
     else:
         models_to_try = [initial_model] + [m for m in FALLBACK_MODELS if m != initial_model]
 
+    budget = active_creds.token_budget
+    prompt_tokens = estimate_tokens(prompt)
+
     response = None
     for model_idx, current_model in enumerate(models_to_try):
         model_succeeded = False
         for model_attempt in range(2):
+            # Checked before every attempt, retries and fallbacks included (raises when spent).
+            output_cap = budget.output_cap(prompt_tokens, _MAX_OUTPUT_TOKENS) if budget is not None else None
             try:
                 # 1. GenAI Client instance or mock object with .models.generate_content
                 if hasattr(client, "models") and hasattr(client.models, "generate_content"):
@@ -241,6 +265,8 @@ def _invoke_gemini(
                         "response_mime_type": "application/json",
                         "response_schema": PatchBatch,
                     }
+                    if output_cap is not None:
+                        kwargs["max_output_tokens"] = output_cap
                     thinking_cfg = active_creds.thinking
                     if thinking_cfg is not None and thinking_cfg.lower() in ("0", "false", "no", "off"):
                         pass  # Explicitly disabled
@@ -272,12 +298,14 @@ def _invoke_gemini(
                         response = client()
                 else:
                     raise ValueError(f"Unsupported client object: {type(client)}")
+                if budget is not None:
+                    budget.charge(_reported_gemini_tokens(response) or prompt_tokens + _estimate_response_tokens(response))
                 if session is not None:
                     session.sticky_model = current_model
                 model_succeeded = True
                 break
             except Exception as e:
-                if isinstance(e, ProviderAuthError):
+                if isinstance(e, (ProviderAuthError, TokenBudgetExceededError)):
                     raise
                 err_str = str(e)
                 status_code = (
@@ -481,6 +509,7 @@ def _invoke_groq(
             models_to_try.remove(preferred)
             models_to_try.insert(0, preferred)
 
+    budget = active_creds.token_budget
     raw_text: Optional[str] = None
     for idx, groq_model in enumerate(models_to_try):
         model_done = False
@@ -501,8 +530,12 @@ def _invoke_groq(
                 ],
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
-                "max_tokens": 8192,
+                "max_tokens": _MAX_OUTPUT_TOKENS,
             }
+            prompt_tokens = estimate_tokens(body["messages"][0]["content"] + prompt)
+            if budget is not None:
+                # Checked before every attempt, retries and fallbacks included (raises when spent).
+                body["max_tokens"] = budget.output_cap(prompt_tokens, _MAX_OUTPUT_TOKENS)
 
             print(f"   🤖 Calling Groq ({groq_model}) for patch generation...", flush=True)
             try:
@@ -525,13 +558,20 @@ def _invoke_groq(
                         )
                     data = resp.json()
                     raw_text = data["choices"][0]["message"]["content"]
+                    if budget is not None:
+                        usage = data.get("usage") if isinstance(data, dict) else None
+                        reported = usage.get("total_tokens") if isinstance(usage, dict) else None
+                        budget.charge(
+                            reported if isinstance(reported, int) and reported > 0
+                            else prompt_tokens + estimate_tokens(raw_text or "")
+                        )
                     print(f"   ✨ Received response from Groq ({groq_model}).", flush=True)
                     if session is not None:
                         session.sticky_groq_model = groq_model
                     model_done = True
                     break
             except Exception as e:
-                if isinstance(e, ProviderAuthError):
+                if isinstance(e, (ProviderAuthError, TokenBudgetExceededError)):
                     raise
                 resp_obj = getattr(e, "response", None)
                 status_code = getattr(resp_obj, "status_code", None)

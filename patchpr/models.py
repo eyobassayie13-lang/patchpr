@@ -384,6 +384,8 @@ class ProviderCredentials:
     groq_endpoint: Optional[str] = field(default=None, repr=False)
     thinking: Optional[str] = field(default=None, repr=False)
     allow_env_overrides: bool = field(default=False, repr=False)
+    # Shared, mutable per-job budget (patchpr.budget.TokenBudget); None means unlimited.
+    token_budget: Any = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
         groq_state = "set" if self.groq_key else "unset"

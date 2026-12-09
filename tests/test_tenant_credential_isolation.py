@@ -106,7 +106,7 @@ def test_tenant_job_without_installation_never_uses_platform_token(
             manager=JobManager(repo),
             runner=recording_runner,
             worker_id="w-no-inst",
-            sandbox_mode="local",
+            sandbox_mode="docker",
             vault=vault,
         )
         done = worker.process_once()
@@ -152,7 +152,7 @@ def test_tenant_job_with_installation_requires_installation_in_runner(
             manager=JobManager(repo),
             runner=runner,
             worker_id="w-inst",
-            sandbox_mode="local",
+            sandbox_mode="docker",
             vault=vault,
         ).process_once()
 

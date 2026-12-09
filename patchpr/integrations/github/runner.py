@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from patchpr.budget import TokenBudgetExceededError
 from patchpr.differ import compute_spec_sha256, diff_openapi_specs, load_spec_with_sha256
 from patchpr.integrations.github.branches import (
     prepare_and_push_migration_branch,
@@ -412,7 +413,7 @@ def _execute_github_pr_migration(
                 base_branch=resolved_base_branch,
                 base_commit_sha=base_commit_sha,
                 status=GitHubRunStatus.NEEDS_REVIEW,
-                error_stage="migration",
+                error_stage="token_budget" if isinstance(exc, TokenBudgetExceededError) else "migration",
                 error_message=err_msg,
                 old_spec_sha256=old_spec_sha256,
                 new_spec_sha256=new_spec_sha256,

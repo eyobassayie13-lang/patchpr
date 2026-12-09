@@ -15,6 +15,7 @@ from typing import Any, Literal, Optional
 import yaml
 
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER, locate_affected_targets
+from patchpr.budget import TokenBudgetExceededError
 from patchpr.models import (
     BreakingChange,
     CheckResult,
@@ -1207,6 +1208,9 @@ def verify_in_sandbox(
                                 continue
                         except ProviderAuthError:
                             raise
+                        except TokenBudgetExceededError as err:
+                            last_output += f"\n[AI retry skipped: {err}]"
+                            break
                         except Exception as err:
                             last_output += f"\n[Patcher Retry Error: {err}]"
                             break

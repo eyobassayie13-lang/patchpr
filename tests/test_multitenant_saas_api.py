@@ -545,7 +545,7 @@ def test_worker_mints_github_token_using_job_installation_id(
             queue=queue,
             manager=manager,
             worker_id="w-inst-token",
-            sandbox_mode="local",
+            sandbox_mode="docker",
             vault=vault,
         )
         done = worker.process_once()

@@ -145,7 +145,7 @@ def _pr_failed_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy_wi
         )
 
     first = MigrationWorker(queue=queue, manager=manager, runner=pr_fail_runner, worker_id="w1",
-                            sandbox_mode="local", vault=vault)
+                            sandbox_mode="docker", vault=vault)
     failed = first.process_once()
     assert failed is not None and failed.status == JobStatus.FAILED and failed.error_stage == "pull_request"
     if legacy_without_installation:
@@ -159,7 +159,7 @@ def _pr_failed_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy_wi
         raise AssertionError("resume must not re-run the migration")
 
     second = MigrationWorker(queue=queue, manager=manager, runner=must_not_rerun, worker_id="w2",
-                             sandbox_mode="local", vault=vault)
+                             sandbox_mode="docker", vault=vault)
     return db, manager, job, second
 
 

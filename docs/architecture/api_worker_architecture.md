@@ -8,7 +8,7 @@ Decisions are recorded in ADR-002 to ADR-004. This page describes the implemente
 
 | Process | Entry point | Loads `.env` | Needs |
 |---|---|---|---|
-| API server | `uvicorn patchpr.api.app:app` | `PATCHPR_ENV_FILE`, else `./.env` in the working directory, when `app` is first accessed | `PATCHPR_API_KEY`, `GITHUB_WEBHOOK_SECRET`, database, `PATCHPR_MASTER_KEY` (BYOK), **GitHub App ID + private key** (repository ownership checks) |
+| API server | `uvicorn patchpr.api.app:app` | `PATCHPR_ENV_FILE`, else `./.env` in the working directory, when `app` is first accessed | `PATCHPR_API_KEY`, `GITHUB_WEBHOOK_SECRET`, database, `PATCHPR_MASTER_KEY` (BYOK). **No GitHub App key**: do not give it one |
 | Worker | `patchpr-worker` | `--env-file`/`PATCHPR_ENV_FILE`, else `./.env` in the working directory | database, Docker, GitHub App ID + private key, `PATCHPR_MASTER_KEY` |
 | CLI | `patchpr run`/`github-pr` | `--env-file`/`PATCHPR_ENV_FILE`, else `./.env` in the working directory, with restrictions (below) | as used |
 | GitHub Action | `action.yml` / `patchpr action-run` | only an explicit `PATCHPR_ENV_FILE`/`--env-file`; never the checkout's `.env` | provider key, `GITHUB_TOKEN` |
@@ -46,17 +46,20 @@ reads a `.env` file. Programs embedding PatchPR load their own environment.
   3. Runner and `resolve_github_token(strict_installation=True)`: with an installation ID, the
      token is minted for exactly that installation; caller-supplied tokens are ignored, and
      missing App credentials raise an error instead of falling back to a personal token.
-- Repository registration (`POST /tenants/{id}/repositories`) checks that both `full_name`
-  and `target_repo` are accessible to the tenant's installation
-  (`GET /installation/repositories` with the installation token, paginated, fail closed):
+- Repository registration (`POST /tenants/{id}/repositories`) is asynchronous. The API stores
+  the registration as `pending` (202) and never contacts GitHub; it holds no App key. The
+  worker's `RepositoryOwnershipVerifier` checks each pending registration with a token for the
+  tenant's own installation (`GET /installation/repositories`, paginated) and records the result:
 
-  | Case | Response |
+  | Case | Result (`verification_status`, visible in `GET .../repositories`) |
   |---|---|
-  | Repo not in the installation | 403 `repository_not_in_installation` |
-  | Tenant has no installation | 409 `tenant_github_installation_required` |
-  | GitHub unreachable | 503 `repository_access_check_unavailable` |
+  | `full_name` and `target_repo` both in the installation | `verified` |
+  | Either repo not in the installation | `rejected` (`verification_error` says why) |
+  | Tenant has no installation | 409 `tenant_github_installation_required` at registration; `rejected` for legacy rows |
+  | GitHub unreachable | stays `pending`, error recorded, retried after 60 s |
 
-  Tests inject `create_app(repo_access_verifier=...)`.
+  Jobs (`POST /jobs`) and webhooks are accepted only for `verified` repositories. Rows registered
+  before migration `0008` were checked synchronously and default to `verified`.
 
 ## Job lifecycle
 

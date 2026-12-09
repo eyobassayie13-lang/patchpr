@@ -24,6 +24,7 @@ from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
 from patchpr.budget import TokenBudget
+from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.models import (
     BreakingChange,
     GitHubMigrationResult,
@@ -108,6 +109,7 @@ class MigrationWorker:
         heartbeat_interval: Optional[float] = None,
         concurrency: Optional[int] = None,
         vault: Optional[KeyVault] = None,
+        repository_verifier: RepositoryOwnershipVerifier | None = None,
     ) -> None:
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
@@ -125,6 +127,7 @@ class MigrationWorker:
         self.heartbeat_interval = heartbeat_interval
         self.concurrency = resolve_worker_concurrency(concurrency)
         self.vault = vault
+        self.repository_verifier = repository_verifier
 
     def _resolve_spec_replay(
         self, recorded_sha: Optional[str], label: str
@@ -814,10 +817,23 @@ class MigrationWorker:
                 hb_stop.set()
                 hb_thread.join(timeout=5.0)
 
+    def verify_pending_repositories(self) -> None:
+        """Runs one batch of tenant repository ownership checks (never raises)."""
+        if self.repository_verifier is None:
+            return
+        try:
+            counts = self.repository_verifier.run_once()
+            if any(counts.values()):
+                logger.info("Worker %s repository verification: %s", self.worker_id, counts)
+        except Exception as exc:  # noqa: BLE001 - must never stop the job loop; logged, retried next poll
+            safe_err = sanitize_text(str(exc)) or type(exc).__name__
+            logger.error("Worker %s repository verification error: %s", self.worker_id, safe_err)
+
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously polls the DB queue until stop_event is set."""
         if self.concurrency == 1:
             while not (stop_event and stop_event.is_set()):
+                self.verify_pending_repositories()
                 try:
                     processed = self.process_once()
                 except Exception as exc:
@@ -838,6 +854,7 @@ class MigrationWorker:
             thread_name_prefix=f"patchpr-worker-{self.worker_id}",
         ) as pool:
             while not (stop_event and stop_event.is_set()):
+                self.verify_pending_repositories()
                 done = {f for f in in_flight if f.done()}
                 for fut in done:
                     in_flight.discard(fut)
@@ -948,8 +965,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             poll_interval=args.poll_interval,
             sandbox_mode=args.sandbox,
             concurrency=args.concurrency,
+            repository_verifier=RepositoryOwnershipVerifier(repo),
         )
         if args.once:
+            worker.verify_pending_repositories()
             worker.process_once()
             return 0
 

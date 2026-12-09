@@ -294,6 +294,32 @@ def _apply_0007_no_changes_no_impact_statuses(tx: Transaction, backend: str) -> 
             )
 
 
+def _apply_0008_async_repository_verification(tx: Transaction, backend: str) -> None:
+    """Adds repository ownership verification state (checked by the worker, not the API).
+
+    Additive only. Rows registered before 0008 were verified synchronously by the API, so the
+    column default for them is 'verified'; new registrations are inserted as 'pending'.
+    """
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    columns = (
+        ("verification_status", "TEXT NOT NULL DEFAULT 'verified'"),
+        ("verification_error", "TEXT"),
+        ("verification_checked_at", ts_type),
+    )
+    if backend == "postgres":
+        for col_name, col_type in columns:
+            tx.execute(f"ALTER TABLE tenant_repositories ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        existing = {str(r["name"]) for r in tx.fetchall("PRAGMA table_info(tenant_repositories)")}
+        for col_name, col_type in columns:
+            if col_name not in existing:
+                tx.execute(f"ALTER TABLE tenant_repositories ADD COLUMN {col_name} {col_type}")
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tenant_repositories_verification "
+        "ON tenant_repositories (verification_status, verification_checked_at)"
+    )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -329,6 +355,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0007_no_changes_no_impact_statuses",
         description="Reclassify jobs into distinct no_changes, no_impact and infrastructure-failed statuses",
         apply=_apply_0007_no_changes_no_impact_statuses,
+    ),
+    SchemaMigration(
+        version="0008_async_repository_verification",
+        description="Add worker-side repository ownership verification state to tenant_repositories",
+        apply=_apply_0008_async_repository_verification,
     ),
 )
 

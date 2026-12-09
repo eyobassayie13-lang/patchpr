@@ -6,6 +6,7 @@ GITHUB_APP_INSTALLATION_ID and any repository name could be registered.
 """
 
 import base64
+from datetime import UTC, datetime, timedelta
 import hashlib
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ from patchpr.integrations.github.client import (
 )
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
+from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.jobs.queue import JobQueue
 from patchpr.jobs.worker import TENANT_INSTALLATION_REQUIRED_MSG, MigrationWorker
 from patchpr.models import JobStatus
@@ -245,14 +247,28 @@ def _verifier(calls: list):
     return verify
 
 
-def _new_app(tmp_path: Path, verifier) -> tuple:
+def _new_app(tmp_path: Path, verifier=None) -> tuple:
+    """The API takes no ownership verifier: it never contacts GitHub (it holds no App key)."""
     db = Database(db_path=tmp_path / "api.db")
-    app = create_app(db=db, webhook_secret="whsec_p1", api_key=ADMIN_KEY, repo_access_verifier=verifier)
+    app = create_app(db=db, webhook_secret="whsec_p1", api_key=ADMIN_KEY)
     return db, app
 
 
+def _run_worker_verification(db: Database, verifier, now=None) -> dict:
+    """What the worker does each poll: verify pending registrations with the App key."""
+    return RepositoryOwnershipVerifier(JobRepository(db), access_check=verifier).run_once(now=now)
+
+
+def _job_status(client, key: str, repo_slug: str) -> int:
+    return client.post("/jobs", headers=_auth(key), json={
+        "repo_slug": repo_slug,
+        "old_spec_source": "https://example.com/v1.yaml",
+        "new_spec_source": "https://example.com/v2.yaml",
+    }).status_code
+
+
 def test_tenant_creation_requires_numeric_installation(tmp_path: Path):
-    db, app = _new_app(tmp_path, _verifier([]))
+    db, app = _new_app(tmp_path)
     try:
         with TestClient(app) as client:
             for payload in (
@@ -272,7 +288,7 @@ def test_tenant_creation_requires_numeric_installation(tmp_path: Path):
 
 def test_tenant_without_installation_cannot_register_repos_or_create_jobs(tmp_path: Path):
     calls: list = []
-    db, app = _new_app(tmp_path, _verifier(calls))
+    db, app = _new_app(tmp_path)
     try:
         repo = JobRepository(db)
         repo.init_schema()
@@ -309,7 +325,7 @@ def test_tenant_without_installation_cannot_register_repos_or_create_jobs(tmp_pa
 
 def test_register_repo_outside_installation_rejected(tmp_path: Path):
     calls: list = []
-    db, app = _new_app(tmp_path, _verifier(calls))
+    db, app = _new_app(tmp_path)
     try:
         with TestClient(app) as client:
             t = client.post(
@@ -318,54 +334,76 @@ def test_register_repo_outside_installation_rejected(tmp_path: Path):
             url, key = f"/tenants/{t['id']}/repositories", t["api_key"]
 
             outside = client.post(url, headers=_auth(key), json={"full_name": "victim/private-repo"})
-            assert outside.status_code == 403
-            assert outside.json()["detail"] == "repository_not_in_installation"
-
             bad_target = client.post(
-                url,
-                headers=_auth(key),
-                json={"full_name": "tenant-org/api", "target_repo": "victim/private-repo"},
+                url, headers=_auth(key), json={"full_name": "tenant-org/api", "target_repo": "victim/private-repo"}
             )
-            assert bad_target.status_code == 403
+            assert outside.status_code == bad_target.status_code == 202
+            assert outside.json()["verification_status"] == "pending"
+            # bad_target conflicts on full_name with the next one, so register the good pair under
+            # a different full_name.
+            ok = client.post(url, headers=_auth(key), json={"full_name": "Tenant-Org/Client"})
+            assert ok.status_code == 202
+            assert calls == []  # the API itself contacted nothing
 
-            ok = client.post(
-                url, headers=_auth(key), json={"full_name": "Tenant-Org/API", "target_repo": "tenant-org/client"}
-            )
-            assert ok.status_code == 201
+            # Nothing runs against an unverified repository.
+            assert _job_status(client, key, "tenant-org/client") == 403
+            assert _job_status(client, key, "victim/private-repo") == 403
 
-            listed = {r["full_name"].lower() for r in client.get(url, headers=_auth(key)).json()}
-            assert listed == {"tenant-org/api"}
-        # Both the spec repo and the target repo were checked, always against the tenant's installation.
+            counts = _run_worker_verification(db, _verifier(calls))
+            assert counts == {"verified": 1, "rejected": 2, "pending": 0}
+
+            listed = {r["full_name"].lower(): r for r in client.get(url, headers=_auth(key)).json()}
+            assert listed["tenant-org/client"]["verification_status"] == "verified"
+            assert listed["victim/private-repo"]["verification_status"] == "rejected"
+            assert listed["tenant-org/api"]["verification_status"] == "rejected"
+            assert "cannot access" in listed["tenant-org/api"]["verification_error"]
+
+            assert _job_status(client, key, "tenant-org/client") == 202
+            assert _job_status(client, key, "victim/private-repo") == 403
+            assert _job_status(client, key, "tenant-org/api") == 403
+        # Spec repo and target repo were both checked, always against the tenant's installation.
         assert len(calls) == 3 and all(c[0] == "7001" for c in calls)
-        assert [n.lower() for n in calls[1][1]] == ["tenant-org/api", "victim/private-repo"]
+        assert sorted(n.lower() for n in calls[1][1]) == ["tenant-org/api", "victim/private-repo"]
+        # Decided rows are not re-checked.
+        assert _run_worker_verification(db, _verifier(calls)) == {"verified": 0, "rejected": 0, "pending": 0}
     finally:
         db.close()
 
 
 def test_register_repo_fails_closed_when_github_unreachable(tmp_path: Path):
+    attempts: list[str] = []
+
     def unreachable(installation_id: str, full_names: list[str]) -> bool:
+        attempts.append(installation_id)
         raise RuntimeError("Failed to list installation repositories: connection reset")
 
-    db, app = _new_app(tmp_path, unreachable)
+    db, app = _new_app(tmp_path)
     try:
         with TestClient(app) as client:
             t = client.post(
                 "/tenants", headers=_auth(ADMIN_KEY), json={"name": "T", "github_installation_id": "7001"}
             ).json()
-            resp = client.post(
-                f"/tenants/{t['id']}/repositories",
-                headers=_auth(t["api_key"]),
-                json={"full_name": "tenant-org/api"},
-            )
-            assert resp.status_code == 503
-            assert resp.json()["detail"] == "repository_access_check_unavailable"
-            assert client.get(f"/tenants/{t['id']}/repositories", headers=_auth(t["api_key"])).json() == []
+            url, key = f"/tenants/{t['id']}/repositories", t["api_key"]
+            assert client.post(url, headers=_auth(key), json={"full_name": "tenant-org/api"}).status_code == 202
+
+            t0 = datetime.now(UTC)
+            assert _run_worker_verification(db, unreachable, now=t0) == {"verified": 0, "rejected": 0, "pending": 1}
+            row = client.get(url, headers=_auth(key)).json()[0]
+            assert row["verification_status"] == "pending"
+            assert "will retry" in row["verification_error"]
+            assert _job_status(client, key, "tenant-org/api") == 403
+
+            # Backoff: not retried immediately, retried after the window.
+            _run_worker_verification(db, unreachable, now=t0 + timedelta(seconds=5))
+            assert attempts == ["7001"]
+            _run_worker_verification(db, unreachable, now=t0 + timedelta(seconds=120))
+            assert attempts == ["7001", "7001"]
     finally:
         db.close()
 
 
 def test_non_admin_gets_403_before_body_validation(tmp_path: Path):
-    db, app = _new_app(tmp_path, _verifier([]))
+    db, app = _new_app(tmp_path)
     try:
         with TestClient(app) as client:
             t = client.post(

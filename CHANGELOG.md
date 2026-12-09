@@ -20,7 +20,7 @@ labelled as such.
   - Tests: `tests/test_tenant_credential_isolation.py`; coverage of clone, push, PR and PR-resume tokens (already correct, no code change): `tests/test_github_credential_paths.py`.
 - **Repository ownership (F6):**
   - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
-  - The API process therefore holds the GitHub App private key (ADR-003).
+  - ⚠ The check runs in the worker, not the API: `POST /tenants/{id}/repositories` returns 202 with `verification_status: pending`; the worker marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. The API no longer needs or holds the GitHub App private key. Migration `0008` (additive) adds the verification columns; existing rows default to `verified`. Tests: `tests/test_repo_verification.py`.
 - **Tenant-scoped `delivery_id`:** ⚠ `POST /jobs` idempotency keys are private to the caller. Previously a tenant reusing another tenant's key received that tenant's job. No schema change; keys stored before the upgrade do not match new requests. Tests: `tests/test_delivery_id_tenant_scope.py`.
 - **Secrets and AI providers (F8, N1):**
   - Files with sensitive names (`.env*`, keys, credentials) are not used as retry context; context is capped at 8 KB per file and 32 KB in total.

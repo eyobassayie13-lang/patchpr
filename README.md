@@ -118,7 +118,7 @@ Trust model: the Action verifies with `--sandbox local` and runs the checked-out
 
 ### 4. Webhook Gateway & Background Worker
 
-Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required; multi-tenant deployments also need `PATCHPR_MASTER_KEY` and the GitHub App ID and private key, which are used to check repository ownership):
+Start the FastAPI webhook and job API server (`PATCHPR_API_KEY` and `GITHUB_WEBHOOK_SECRET` required; multi-tenant deployments also need `PATCHPR_MASTER_KEY`; the API needs no GitHub App key, only the worker holds it):
 
 ```bash
 uvicorn patchpr.api.app:app --host 0.0.0.0 --port 8000
@@ -136,7 +136,7 @@ Endpoints exposed by the gateway:
 - `GET /health` (liveness) and `GET /health/ready` (DB + schema readiness)
 - `POST /webhooks/github` (HMAC-SHA256 `X-Hub-Signature-256` + `X-GitHub-Delivery` deduplication)
 - `GET /jobs`, `GET /jobs/{job_id}`, `POST /jobs`, `POST /jobs/{job_id}/retry` (Bearer `PATCHPR_API_KEY` auth)
-- `POST /tenants` (admin; `github_installation_id` required) and `/tenants/{id}/repositories`, `/tenants/{id}/keys/{provider}` (tenant key). Repositories can only be registered if they belong to the tenant's own GitHub App installation, and tenant jobs only ever use that installation's token.
+- `POST /tenants` (admin; `github_installation_id` required) and `/tenants/{id}/repositories`, `/tenants/{id}/keys/{provider}` (tenant key). A registered repository starts `pending`; the worker verifies that it belongs to the tenant's own GitHub App installation and marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. Tenant jobs only ever use that installation's token.
 
 Job statuses: `verified`, `pr_created`, `no_changes`, `no_impact`, `needs_review`, `failed` (infrastructure: auth, spec fetch, clone, sandbox). See [API & Worker Architecture](docs/architecture/api_worker_architecture.md). Dependency installation is disabled for worker jobs ([policy](docs/security/dependency_installation.md)).
 

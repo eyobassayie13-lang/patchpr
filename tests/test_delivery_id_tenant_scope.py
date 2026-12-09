@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patchpr.api.app import create_app
+from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository
 
@@ -35,7 +36,6 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db = Database(db_path=tmp_path / "scope.db")
     app = create_app(
         db=db, webhook_secret="whsec-scope", api_key=ADMIN, rate_limit_per_min=100,
-        repo_access_verifier=lambda inst, names: all(n.lower() in REPOS.get(str(inst), set()) for n in names),
         key_validator=lambda _p, _k: True,
     )
     with TestClient(app) as client:
@@ -47,7 +47,11 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             keys[name] = r.json()["api_key"]
             tid = r.json()["id"]
             assert client.post(f"/tenants/{tid}/repositories", headers=_auth(keys[name]),
-                               json={"full_name": repo}).status_code == 201
+                               json={"full_name": repo}).status_code == 202
+        RepositoryOwnershipVerifier(
+            JobRepository(db),
+            access_check=lambda inst, names: all(n.lower() in REPOS.get(str(inst), set()) for n in names),
+        ).run_once()
         yield client, keys, db
 
 

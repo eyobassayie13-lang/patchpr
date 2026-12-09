@@ -20,6 +20,7 @@ from patchpr.api.app import create_app
 from patchpr.api.routes.tenants import validate_provider_key
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
+from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.jobs.worker import MigrationWorker
 from patchpr.models import JobStatus
 from patchpr.security.vault import KeyVault
@@ -42,6 +43,11 @@ _INSTALLATION_REPOS = {
 def _stub_repo_access(installation_id: str, full_names: list[str]) -> bool:
     allowed = _INSTALLATION_REPOS.get(str(installation_id), set())
     return all(name.lower() in allowed for name in full_names)
+
+
+def _verify_pending(db: Database) -> dict:
+    """Runs the worker's repository ownership check with the offline installation allowlist."""
+    return RepositoryOwnershipVerifier(JobRepository(db), access_check=_stub_repo_access).run_once()
 
 
 def _make_master_key_b64() -> str:
@@ -95,7 +101,6 @@ def test_tenant_creation_hashed_api_key_and_cross_tenant_job_isolation(
     db = Database(db_path=tmp_path / "mt_isolation.db")
     app = create_app(
         db=db,
-        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         rate_limit_per_min=12,
@@ -148,13 +153,15 @@ def test_tenant_creation_hashed_api_key_and_cross_tenant_job_isolation(
                 headers=_auth(key_a),
                 json={"full_name": "org-a/api", "target_repo": "org-a/client"},
             )
-            assert reg_a.status_code == 201
+            assert reg_a.status_code == 202 and reg_a.json()["verification_status"] == "pending"
             reg_b = client.post(
                 f"/tenants/{data_b['id']}/repositories",
                 headers=_auth(key_b),
                 json={"full_name": "org-b/api", "target_repo": "org-b/client"},
             )
-            assert reg_b.status_code == 201
+            assert reg_b.status_code == 202
+            # The worker, not the API, verifies ownership against each tenant's installation.
+            assert _verify_pending(db) == {"verified": 2, "rejected": 0, "pending": 0}
 
             # Tenant A cannot access Tenant B's repos or keys
             assert client.get(f"/tenants/{data_b['id']}/repositories", headers=_auth(key_a)).status_code == 403
@@ -247,7 +254,6 @@ def test_write_only_byok_key_lifecycle_and_live_validation_rejection(
 
     app = create_app(
         db=db,
-        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         key_validator=fake_validator,
@@ -346,7 +352,6 @@ def test_webhook_per_installation_routing_repo_ownership_and_daily_quota(
     db = Database(db_path=tmp_path / "webhook_mt.db")
     app = create_app(
         db=db,
-        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         webhook_rate_limit_per_min=4,
@@ -378,7 +383,8 @@ def test_webhook_per_installation_routing_repo_ownership_and_daily_quota(
                     "base_branch": "develop",
                 },
             )
-            assert reg_resp.status_code == 201
+            assert reg_resp.status_code == 202
+            assert _verify_pending(db)["verified"] == 1
 
             # 1. installation / installation_repositories lifecycle events return 200 OK
             inst_body = json.dumps({"action": "created", "installation": {"id": 555111}}).encode("utf-8")
@@ -571,7 +577,6 @@ def test_data_deletion_purges_job_events_and_tenant_cascade(
     db = Database(db_path=db_file)
     app = create_app(
         db=db,
-        repo_access_verifier=_stub_repo_access,
         webhook_secret=WEBHOOK_SECRET,
         api_key=ADMIN_KEY,
         key_validator=lambda _p, _k: True,
@@ -602,7 +607,7 @@ def test_data_deletion_purges_job_events_and_tenant_cascade(
                     headers=_auth(t_key),
                     json={"full_name": "acme/purge-repo"},
                 ).status_code
-                == 201
+                == 202
             )
 
             repo = JobRepository(db)

@@ -33,6 +33,13 @@ from patchpr.storage.migrations import run_migrations
 
 MAX_SPEC_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
+REPO_VERIFICATION_PENDING = "pending"
+REPO_VERIFICATION_VERIFIED = "verified"
+REPO_VERIFICATION_REJECTED = "rejected"
+REPO_VERIFICATION_STATUSES = frozenset(
+    {REPO_VERIFICATION_PENDING, REPO_VERIFICATION_VERIFIED, REPO_VERIFICATION_REJECTED}
+)
+
 _EXTRA_SECRET_PATTERNS = [
     re.compile(r"gsk_[A-Za-z0-9_\-]{16,}"),
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
@@ -1380,8 +1387,15 @@ class JobRepository:
         spec_path: str = "openapi.json",
         base_branch: str = "main",
         repo_id: Optional[str] = None,
+        verification_status: str = REPO_VERIFICATION_PENDING,
     ) -> dict[str, Any]:
-        """Registers a monitored repository scoped to a tenant."""
+        """Registers a monitored repository scoped to a tenant.
+
+        New registrations are 'pending' until the worker confirms the tenant's GitHub App
+        installation can access them; only 'verified' repositories accept jobs and webhooks.
+        """
+        if verification_status not in REPO_VERIFICATION_STATUSES:
+            raise ValueError(f"Unknown verification_status {verification_status!r}")
         norm_full = validate_repo_slug(full_name.strip())
         norm_target = validate_repo_slug((target_repo or norm_full).strip())
         rid = repo_id or str(uuid.uuid4())
@@ -1391,9 +1405,10 @@ class JobRepository:
                 row = tx.fetchone(
                     """
                     INSERT INTO tenant_repositories (
-                        id, tenant_id, full_name, target_repo, spec_path, base_branch, created_at
+                        id, tenant_id, full_name, target_repo, spec_path, base_branch, created_at,
+                        verification_status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING *
                     """,
                     (
@@ -1404,6 +1419,7 @@ class JobRepository:
                         spec_path.strip() or "openapi.json",
                         base_branch.strip() or "main",
                         now_ts,
+                        verification_status,
                     ),
                 )
                 assert row is not None
@@ -1435,15 +1451,67 @@ class JobRepository:
         repo_slug: str,
         *,
         include_target_repo: bool = False,
+        verified_only: bool = True,
     ) -> Optional[dict[str, Any]]:
-        """Finds a registered repository for tenant_id matching full_name (and optionally target_repo)."""
+        """Finds a registered repository for tenant_id matching full_name (and optionally target_repo).
+
+        By default only repositories whose ownership the worker has verified are returned.
+        """
         needle = repo_slug.strip().lower()
         for row in self.list_tenant_repositories(tenant_id):
+            if verified_only and row.get("verification_status") != REPO_VERIFICATION_VERIFIED:
+                continue
             if str(row["full_name"]).lower() == needle:
                 return row
             if include_target_repo and str(row["target_repo"]).lower() == needle:
                 return row
         return None
+
+    def list_repositories_needing_verification(
+        self, *, limit: int = 20, retry_after_seconds: int = 60, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Pending registrations never checked, or last checked (transient failure) long enough ago,
+        joined with the tenant's installation id."""
+        cutoff = _to_ts((now or _utc_now()) - timedelta(seconds=retry_after_seconds))
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT r.*, t.github_installation_id AS installation_id
+                FROM tenant_repositories r
+                JOIN tenants t ON t.id = r.tenant_id
+                WHERE r.verification_status = ?
+                  AND (r.verification_checked_at IS NULL OR r.verification_checked_at < ?)
+                ORDER BY r.created_at ASC, r.id ASC
+                LIMIT ?
+                """,
+                (REPO_VERIFICATION_PENDING, cutoff, int(limit)),
+            )
+            return [dict(r) for r in rows]
+
+    def record_repository_verification(
+        self,
+        repo_id: str,
+        status: str,
+        *,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Records a verification attempt. Only pending rows change; a row deleted or decided
+        concurrently is left alone. status 'pending' records a transient failure for retry."""
+        if status not in REPO_VERIFICATION_STATUSES:
+            raise ValueError(f"Unknown verification_status {status!r}")
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                UPDATE tenant_repositories
+                SET verification_status = ?, verification_error = ?, verification_checked_at = ?
+                WHERE id = ? AND verification_status = ?
+                RETURNING id
+                """,
+                (status, sanitize_text(error) if error else None, _to_ts(now or _utc_now()),
+                 repo_id, REPO_VERIFICATION_PENDING),
+            )
+            return row is not None
 
     def delete_tenant_repository(self, tenant_id: str, repo_id: str) -> bool:
         """Deletes a tenant repository registration."""

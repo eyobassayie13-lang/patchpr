@@ -200,27 +200,6 @@ def require_tenant_installation(tenant: dict[str, Any]) -> str:
     return installation_id
 
 
-def _verify_repo_access(request: Request, installation_id: str, full_names: list[str]) -> None:
-    """Fails closed unless every repo is accessible to the tenant's own GitHub App installation."""
-    verifier = getattr(request.app.state, "repo_access_verifier", None)
-    if verifier is None:
-        from patchpr.integrations.github.client import installation_repository_access
-
-        verifier = installation_repository_access
-    try:
-        allowed = bool(verifier(installation_id, full_names))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="repository_access_check_unavailable",
-        ) from exc
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="repository_not_in_installation",
-        )
-
-
 def _require_admin(auth: AuthContext = Depends(require_rate_limit)) -> AuthContext:
     """Dependency, so non-admins get 403 before the request body is validated."""
     if not auth.is_admin:
@@ -356,19 +335,23 @@ def delete_tenant_key(
     return {"deleted": True, "provider": provider}
 
 
-@router.post("/{tenant_id}/repositories", status_code=status.HTTP_201_CREATED)
+@router.post("/{tenant_id}/repositories", status_code=status.HTTP_202_ACCEPTED)
 def register_tenant_repository(
     request: Request,
     tenant_id: str,
     body: CreateTenantRepositoryRequest,
     auth: AuthContext = Depends(require_rate_limit),
 ) -> dict[str, Any]:
-    """Registers a monitored repository scoped strictly to tenant_id."""
+    """Registers a monitored repository scoped strictly to tenant_id, as 'pending'.
+
+    The API holds no GitHub App key and does not contact GitHub. The worker verifies that the
+    tenant's own installation can access full_name and target_repo and marks the registration
+    'verified' or 'rejected' (see GET .../repositories). Jobs and webhooks are accepted only for
+    verified repositories.
+    """
     require_tenant_access(tenant_id, auth)
     tenant = _require_tenant_exists(request, tenant_id)
-    installation_id = require_tenant_installation(tenant)
-    repos_to_check = list(dict.fromkeys([body.full_name, body.target_repo or body.full_name]))
-    _verify_repo_access(request, installation_id, repos_to_check)
+    require_tenant_installation(tenant)
     repo = resolve_job_manager(request).repository
     try:
         return repo.create_tenant_repository(

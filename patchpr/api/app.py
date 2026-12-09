@@ -147,7 +147,6 @@ def create_app(
     allowed_repos: Optional[Iterable[str]] = None,
     key_validator: Optional[Callable[[str, str], bool]] = None,
     key_vault: Optional[Any] = None,
-    repo_access_verifier: Optional[Callable[[str, list[str]], bool]] = None,
 ) -> FastAPI:
     """Creates a configured FastAPI instance with isolated DB and secret injection."""
     owns_db = db is None
@@ -181,7 +180,6 @@ def create_app(
     fastapi_app.state.webhook_rate_limit_per_min = webhook_rate_limit_per_min
     fastapi_app.state.key_validator = key_validator
     fastapi_app.state.key_vault = key_vault
-    fastapi_app.state.repo_access_verifier = repo_access_verifier
     fastapi_app.state.rate_limiter = (
         SlidingWindowRateLimiter(limit_per_minute=rate_limit_per_min)
         if rate_limit_per_min is not None

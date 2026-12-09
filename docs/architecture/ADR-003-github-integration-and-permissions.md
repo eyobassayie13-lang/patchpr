@@ -36,12 +36,9 @@ Do not request administration, workflow, secrets, checks, issues, organization-m
 
 ### Processes that hold the GitHub App private key
 
-Two processes hold the App private key (`GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH`) and can therefore mint an installation token for **any** installation of the App:
+Only the **worker** (`patchpr-worker`) holds the App private key (`GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH`). It uses it for clone, push and pull-request creation, always with a token minted for the job's own installation, and to verify tenant repository registrations.
 
-- **Worker** (`patchpr-worker`): clone, push and pull-request creation for each job, with a token for that job's installation only.
-- **API server** (`patchpr.api.app:app`): when a tenant registers a repository (`POST /tenants/{id}/repositories`), `installation_repository_access()` mints a strict installation token for the tenant's own installation and lists that installation's repositories to verify ownership of `full_name` and `target_repo`. The check fails closed: 403 if a repository is outside the installation, 503 if GitHub cannot be reached. The token is used for that request only and never stored.
-
-Consequence: the internet-facing API is as sensitive as the worker. A compromise of the API process exposes the App key, and through it every installation's repositories within the App's permissions (contents and pull requests read/write). Deploy the API with the same secret-storage requirements as the worker, give it no other credentials it does not need, and rotate the App key if either process is compromised. Moving the ownership check behind a separate, narrowly scoped service would remove the key from the API; that is not implemented.
+The internet-facing **API server** holds no App key. Repository registration (`POST /tenants/{id}/repositories`) stores the repository as `pending`; the worker's `RepositoryOwnershipVerifier` lists the tenant's installation repositories and marks the registration `verified` or `rejected`, and only verified repositories accept jobs or webhooks. A compromise of the API therefore does not expose the key. Deploy the API without `GITHUB_APP_*` variables; the worker should not be reachable from the internet.
 
 ### Repository and branch workflow
 

@@ -1,6 +1,6 @@
 # PatchPR — Private Staging Readiness Assessment
 
-Date: 2026-12-10 · Branch: `fix/post-remediation-audit` at `ded0ee0` (unpushed, unmerged, untagged;
+Date: 2026-12-10 · Assessed commit: `ded0ee0` on `fix/post-remediation-audit` (at assessment time unpushed, unmerged, untagged;
 `v0.8.0` → `5c4c198` unchanged) · Scope: assessment and preparation only. Nothing was deployed,
 pushed, tagged or exposed beyond `127.0.0.1`.
 
@@ -101,14 +101,19 @@ worker (read-only, no caps, docker group, work dir bind-mounted at same path)┘
    └─> Docker daemon ─> sandbox (UID 10001, --network=none, read-only, limits)
 ```
 
-- `deploy/staging/up.sh`: generates fresh random secrets and a fake (unregistered) App key into
-  `$PATCHPR_STAGING_DIR` (default `~/.cache/patchpr-staging`, mode 0600), writes the git-ignored
-  `deploy/*.env`, builds and starts the stack with `GITHUB_APP_ID` **empty**, so the worker makes
+- `deploy/staging/up.sh`: generates fresh random secrets, staging env files and a fake (unregistered)
+  App key into `$PATCHPR_STAGING_DIR` (default `~/.cache/patchpr-staging`, created with umask 077),
+  and starts Compose project `patchpr-staging` with `deploy/staging/compose.staging.yaml`, which
+  points the services at those env files. The real `deploy/*.env` files are never read, written or
+  deleted. It refuses to start without the sandbox image, and the stack runs with `GITHUB_APP_ID` **empty**, so the worker makes
   no GitHub calls.
 - `deploy/staging/checks.py`: stdlib-only driver for the verification plan below; prints
   PASS/FAIL/BLOCKED/RISK with evidence and writes `results.json`. A crashed phase is reported as
   FAIL, never skipped.
-- `deploy/staging/down.sh`: removes only the stack it created (containers, network, volume, env files).
+- `deploy/staging/down.sh`: removes only Compose project `patchpr-staging` (containers, network, its
+  volume), the two fixed-name helper containers and the generated state; it exits with an error
+  instead of guessing when no staging state exists. `checks.py` likewise refuses to run against any
+  other Compose project.
 
 Isolation guarantees of the test run: no real credentials; API on loopback; webhook jobs that would
 fetch specs from GitHub are deleted while the worker is stopped; job spec URLs use the reserved

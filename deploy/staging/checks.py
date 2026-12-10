@@ -27,7 +27,9 @@ BASE = f"http://127.0.0.1:{PORT}"
 ADMIN = os.environ["ADMIN_KEY"]
 WHSEC = os.environ["WEBHOOK_SECRET"]
 MT = os.environ["METRICS_TOKEN"]
-PROJECT = os.environ["COMPOSE_PROJECT_NAME"]
+PROJECT = "patchpr-staging"  # fixed: this driver kills, restarts and deletes containers of this project only
+if os.environ.get("COMPOSE_PROJECT_NAME", PROJECT) != PROJECT:
+    sys.exit(f"checks.py: COMPOSE_PROJECT_NAME must be {PROJECT!r} (source $PATCHPR_STAGING_DIR/secrets.env)")
 API, WORKER, PG = f"{PROJECT}-api-1", f"{PROJECT}-worker-1", f"{PROJECT}-postgres-1"
 NET = f"{PROJECT}_backend"
 DB_URL = f"postgresql://patchpr:{os.environ['POSTGRES_PASSWORD']}@postgres:5432/patchpr"
@@ -57,7 +59,7 @@ def sh(*args, input=None, check=False, timeout=180):
 
 
 def compose(*args, timeout=300, extra=()):
-    files = ["-f", str(REPO / "deploy/compose.yaml")]
+    files = ["-p", PROJECT, "-f", str(REPO / "deploy/compose.yaml"), "-f", str(REPO / "deploy/staging/compose.staging.yaml")]
     for f in extra:
         files += ["-f", str(f)]
     return sh("docker", "compose", *files, *args, timeout=timeout)
@@ -460,7 +462,7 @@ def phase_restarts():
 
 def phase_rate_limit():
     area = "Distributed rate limiting"
-    env_file = REPO / "deploy/api.env"
+    env_file = HERE / "api.env"
     sh("docker", "rm", "-f", "patchpr-staging-api2")
     r = sh("docker", "run", "-d", "--name", "patchpr-staging-api2", "--network", NET, "--env-file", str(env_file),
            "-e", f"DATABASE_URL={DB_URL}", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",

@@ -1,0 +1,8 @@
+# Staging-only override used by deploy/staging/*.sh and checks.py. It points the services at env
+# files inside $PATCHPR_STAGING_DIR, so staging never reads, writes or deletes the real
+# deploy/api.env and deploy/worker.env of a deployment made from the same checkout.
+services:
+  api:
+    env_file: !override ["${PATCHPR_STAGING_DIR:?run deploy/staging/up.sh}/api.env"]
+  worker:
+    env_file: !override ["${PATCHPR_STAGING_DIR:?run deploy/staging/up.sh}/worker.env"]

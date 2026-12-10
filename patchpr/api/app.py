@@ -29,7 +29,7 @@ from patchpr.observability import (
     metrics_authorized,
     render_metrics,
 )
-from patchpr.storage.database import Database
+from patchpr.storage.database import Database, DatabaseBusyError
 from patchpr.storage.migrations import check_database_readiness
 from patchpr.storage.repositories import JobRepository
 
@@ -297,6 +297,13 @@ def create_app(
     fastapi_app.add_middleware(BodySizeLimitMiddleware)
     fastapi_app.add_middleware(MetricsMiddleware)
     disable_uvicorn_access_log()  # requests are logged by MetricsMiddleware, never with query strings (F-2)
+
+    @fastapi_app.exception_handler(DatabaseBusyError)
+    async def _database_busy(_request: Request, _exc: DatabaseBusyError) -> JSONResponse:
+        # Every pooled connection stayed busy for PATCHPR_DB_POOL_TIMEOUT: a retryable overload,
+        # not a server bug (N-1).
+        METRICS.db_busy.inc()
+        return JSONResponse(status_code=503, content={"error": "database_busy"}, headers={"Retry-After": "5"})
 
     @fastapi_app.get("/metrics", include_in_schema=False)
     def metrics(request: Request) -> Response:

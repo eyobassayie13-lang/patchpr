@@ -115,6 +115,8 @@ class Registry:
             "patchpr_http_request_duration_seconds", "HTTP request latency by route template.", ("route",))
         self.rate_limited = Counter(
             "patchpr_rate_limited_total", "Requests rejected by rate limiting.", ("scope",))
+        self.db_busy = Counter(
+            "patchpr_db_busy_total", "API requests answered 503 because no database connection became free.", ())
         self.jobs_finished = Counter(
             "patchpr_jobs_finished_total", "Migration jobs finished by final status and tenant.",
             ("status", "tenant"))

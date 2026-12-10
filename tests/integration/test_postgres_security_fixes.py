@@ -219,3 +219,42 @@ def test_f4_migration_backfills_attempts_on_postgres(pg_db, monkeypatch):
     with pg_db.transaction() as tx:
         row = tx.fetchone("SELECT attempts, tokens_used FROM migration_jobs")
     assert int(row["attempts"]) == 3 and int(row["tokens_used"]) == 0
+
+
+def test_n1_pool_saturation_waits_instead_of_failing_on_postgres(pg_db, monkeypatch):
+    """8 concurrent transactions on a 2-connection pool: all succeed (they wait); a caller that
+    cannot get a connection within PATCHPR_DB_POOL_TIMEOUT gets DatabaseBusyError, not PoolError."""
+    from patchpr.storage.database import DatabaseBusyError
+
+    small = _SchemaScopedDatabase(pg_db.database_url, pg_db.schema_name)
+    small.max_pool_size = 2
+    small._pg_slots = threading.BoundedSemaphore(2)
+    try:
+        def hold():
+            with small.transaction() as tx:
+                tx.fetchone("SELECT pg_sleep(0.1) AS slept")
+
+        _run_concurrently([hold] * _THREADS)
+
+        monkeypatch.setenv("PATCHPR_DB_POOL_TIMEOUT", "0.3")
+        release = threading.Event()
+
+        def occupy():
+            with small.transaction() as tx:
+                tx.fetchone("SELECT 1 AS one")
+                release.wait(5)
+
+        holders = [threading.Thread(target=occupy) for _ in range(2)]
+        [t.start() for t in holders]
+        import time as _time
+        _time.sleep(0.2)
+        try:
+            with pytest.raises(DatabaseBusyError), small.transaction():
+                pass
+        finally:
+            release.set()
+            [t.join() for t in holders]
+        with small.transaction() as tx:  # usable again once connections come back
+            assert tx.fetchone("SELECT 1 AS one")["one"] == 1
+    finally:
+        small.close()

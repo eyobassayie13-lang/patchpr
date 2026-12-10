@@ -10,6 +10,25 @@ from typing import Any, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 DEFAULT_PG_POOL_MAX = 10
+DEFAULT_PG_POOL_TIMEOUT_SECONDS = 30.0
+
+
+class DatabaseBusyError(RuntimeError):
+    """No pooled PostgreSQL connection became free within PATCHPR_DB_POOL_TIMEOUT (N-1)."""
+
+
+def resolve_pool_timeout() -> float:
+    """Seconds a caller waits for a free pooled connection (PATCHPR_DB_POOL_TIMEOUT, default 30)."""
+    raw = os.environ.get("PATCHPR_DB_POOL_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_PG_POOL_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"PATCHPR_DB_POOL_TIMEOUT must be a number of seconds, got {raw!r}") from exc
+    if not 0 < value <= 600:
+        raise ValueError(f"PATCHPR_DB_POOL_TIMEOUT must be between 0 and 600 seconds, got {raw!r}")
+    return value
 
 
 def _resolve_pg_pool_max(max_pool_size: Optional[int] = None) -> int:
@@ -96,6 +115,10 @@ class Database:
         self._pg_pool: Any = None
         self._pg_dict_cursor_factory: Any = None
         self.max_pool_size = _resolve_pg_pool_max(max_pool_size)
+        # One slot per pooled connection: callers beyond the pool size wait here instead of
+        # psycopg2 raising PoolError at once (N-1). Slots are tracked per checked-out connection.
+        self._pg_slots = threading.BoundedSemaphore(self.max_pool_size)
+        self._pg_slot_holders: dict[int, threading.BoundedSemaphore] = {}
 
         if db_path is not None:
             self.backend = "sqlite"
@@ -178,19 +201,42 @@ class Database:
 
     def _checkout_pg_conn(self) -> Any:
         pool = self._ensure_pg_pool()
-        for _ in range(self.max_pool_size + 2):
-            conn = pool.getconn()
-            if self._is_postgres_closed(conn):
-                self._release_pg_conn(conn, close=True)
-                continue
-            conn.autocommit = False
-            return conn
-        raise RuntimeError("Unable to obtain an open PostgreSQL connection from pool")
+        slots = self._pg_slots
+        timeout = resolve_pool_timeout()
+        if not slots.acquire(timeout=timeout):
+            raise DatabaseBusyError(
+                f"No database connection became free within {timeout:g}s: all {self.max_pool_size} "
+                "pooled connections are in use (raise PATCHPR_DB_POOL_MAX or reduce concurrency)."
+            )
+        try:
+            for _ in range(self.max_pool_size + 2):
+                conn = pool.getconn()
+                if self._is_postgres_closed(conn):
+                    self._putconn(pool, conn, close=True)
+                    continue
+                conn.autocommit = False
+                with self._lock:
+                    self._pg_slot_holders[id(conn)] = slots
+                return conn
+            raise RuntimeError("Unable to obtain an open PostgreSQL connection from pool")
+        except BaseException:
+            slots.release()  # a failed checkout must never keep the slot
+            raise
 
     def _release_pg_conn(self, conn: Any, *, close: bool = False) -> None:
-        pool = self._pg_pool
-        if pool is None or conn is None:
+        if conn is None:
             return
+        with self._lock:
+            slots = self._pg_slot_holders.pop(id(conn), None)
+        try:
+            pool = self._pg_pool
+            if pool is not None:
+                self._putconn(pool, conn, close=close)
+        finally:
+            if slots is not None:
+                slots.release()
+
+    def _putconn(self, pool: Any, conn: Any, *, close: bool = False) -> None:
         discard = close or self._is_postgres_closed(conn)
         try:
             pool.putconn(conn, close=discard)

@@ -66,6 +66,10 @@ every verification would fail. The worker checks this at startup and exits with 
 
 - **API:** stateless; run as many replicas as needed. Rate limits are counted in the database
   (`PATCHPR_RATE_LIMIT_BACKEND=database`, the default), so they hold across replicas.
+- **Database connections:** each process holds at most `PATCHPR_DB_POOL_MAX` (default 10)
+  connections; extra concurrent requests wait up to `PATCHPR_DB_POOL_TIMEOUT` (default 30 s) and then
+  get 503 `database_busy`. Keep replicas × pool size below PostgreSQL's `max_connections`; alert on
+  `patchpr_db_busy_total`.
 - **Workers:** run several; jobs are claimed with leases and `SKIP LOCKED`.
   `PATCHPR_WORKER_CONCURRENCY` sets jobs per process; size it to the host's CPU and memory
   (each sandbox takes `PATCHPR_DOCKER_CPUS` and `PATCHPR_DOCKER_MEMORY_MB`).

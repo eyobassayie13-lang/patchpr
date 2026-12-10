@@ -25,11 +25,11 @@ Staging verification after all fixes (fresh stack, same harness plus live R-05/R
 nothing left running afterwards. Per-commit runs: before fixes 50/5; after F-1 51/4; after F-2
 53/2; after F-3 54/1.
 
-New finding while testing (not fixed; outside F-1 to F-4):
+New finding while testing:
 
 | ID | Sev. | Finding | Recommendation |
 |---|---|---|---|
-| N-1 | Medium | The PostgreSQL pool (`PATCHPR_DB_POOL_MAX`, default 10 per process) raises `PoolError` at once when exhausted instead of waiting. The API runs synchronous endpoints on up to 40 threads, so more than 10 concurrent database requests on one replica can fail with 500. Found when a concurrency test exceeded the pool. | Make connection checkout wait with a timeout (bounded semaphore), or size the pool to the API thread limit; load-test before any real traffic. |
+| N-1 | Medium | **Fixed** (see the commit after `4b1ebac`): the PostgreSQL pool raised `PoolError` at once when exhausted while the API runs up to 40 threads. Checkout now waits up to `PATCHPR_DB_POOL_TIMEOUT` and then answers 503. | Load-test before real traffic. |
 
 Residual limits of the fixes:
 - F-1: jobs queued **before** the upgrade by an untenanted installation are not re-checked by the
@@ -256,7 +256,7 @@ scan missed logs discarded by `compose down`, so they are now saved first.
 | ~~B-3~~ | F-1 untenanted installations run as platform jobs | — | Resolved in `4db2d91` |
 | ~~B-4~~ | F-4 no retry limit; budget resets per claim | — | Resolved in `4ba15c6` |
 | ~~B-5~~ | F-2 / F-3 secrets in access logs and in `test_cmd` at rest | Old backups only (see section 0) | Resolved in `c7c18f3`, `09deb3a` |
-| B-9 | N-1 connection pool fails fast under concurrency | Any load beyond a handful of concurrent requests | Code change (section 0) and a load test |
+| ~~B-9~~ | N-1 connection pool fails fast under concurrency | — | Fixed; a load test is still outstanding |
 | B-6 | No image vulnerability scan | Image sign-off | Install a scanner (e.g. Trivy); a change outside the repo, so not done |
 | B-7 | Webhook delivery path undecided | Live GitHub-originated webhooks | Decision: replay, relay or tunnel |
 | B-8 | Dedicated staging host not provisioned | Any non-laptop staging | Infrastructure (owner action) |

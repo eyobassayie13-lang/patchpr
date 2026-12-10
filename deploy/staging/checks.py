@@ -362,13 +362,15 @@ def phase_webhooks_and_recovery():
 
     # Crash recovery: a worker claims a job then dies (os._exit) without finishing.
     a = TA["api_key"]
-    c, b = http("POST", "/jobs", a, {"repo_slug": "staging-a/api", "old_spec_source": "https://spec.invalid/v1.yaml",
-                                    "new_spec_source": "https://spec.invalid/v2.yaml",
-                                    "test_cmd": f"pytest --token {FAKE_GH_TOKEN}"})
+    spec = {"repo_slug": "staging-a/api", "old_spec_source": "https://spec.invalid/v1.yaml",
+            "new_spec_source": "https://spec.invalid/v2.yaml"}
+    c, b = http("POST", "/jobs", a, {**spec, "test_cmd": f"pytest --token {FAKE_GH_TOKEN}"})
+    stored = psql("SELECT count(*) FROM migration_jobs WHERE test_cmd LIKE '%" + FAKE_GH_TOKEN + "%'")
+    expect("X-01", "Secret redaction", "Job with a credential in test_cmd is refused, not echoed, not stored (F-3)",
+           c == 422 and FAKE_GH_TOKEN not in json.dumps(b) and stored == "0", {"status": c, "rows_with_token": stored})
+    c, b = http("POST", "/jobs", a, {**spec, "test_cmd": "pytest -q"})
     expect("R-01", area_r, "Tenant job accepted on verified repo", c == 202, (c, {k: b.get(k) for k in ("id", "status", "test_cmd")} if isinstance(b, dict) else b))
     crash_job = b["id"]
-    expect("X-01", "Secret redaction", "Secret in a job field is redacted in the API response",
-           FAKE_GH_TOKEN not in json.dumps(b), (b or {}).get("test_cmd"))
     for jid in created:  # platform/webhook jobs would fetch specs from GitHub: remove before worker restarts
         http("DELETE", f"/jobs/{jid}", ADMIN)
     crash = f"""

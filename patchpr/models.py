@@ -469,6 +469,8 @@ class MigrationJob(BaseModel):
     claimed_by: Optional[str] = None
     claim_token: Optional[str] = None
     lease_expires_at: Optional[datetime] = None
+    attempts: int = 0  # claims so far, crash recoveries included (F-4)
+    tokens_used: int = 0  # AI tokens charged to this job across all attempts (F-4)
     created_at: datetime
     updated_at: datetime
 

@@ -24,9 +24,11 @@ from patchpr.integrations.github import pull_requests as _gh_pull_requests
 from patchpr.integrations.github.runner import run_github_pr_migration
 from patchpr.jobs.manager import JobManager
 from patchpr.jobs.queue import JobQueue
-from patchpr.budget import TokenBudget
+from patchpr.budget import MIN_OUTPUT_TOKENS, TokenBudget
 from patchpr.observability import METRICS, configure_logging
 from patchpr.observability.server import start_metrics_server
+from patchpr.jobs.queue import resolve_max_job_attempts
+from patchpr.jobs.token_ledger import JobTokenLedger
 from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.models import (
     BreakingChange,
@@ -67,6 +69,10 @@ TENANT_DOCKER_SANDBOX_REQUIRED_MSG = (
 )
 TENANT_INSTALLATION_REQUIRED_MSG = (
     "Tenant job has no GitHub App installation; platform credentials are never used for tenant jobs."
+)
+TOKEN_BUDGET_SPENT_MSG = (
+    "AI token budget already spent by earlier attempts of this job ({used} of {limit} tokens, "
+    "tenant max_tokens_per_job); the job was not run again."
 )
 TENANT_OWNERSHIP_LOST_MSG = (
     "Tenant no longer owns this job's repository through this GitHub App installation "
@@ -117,6 +123,7 @@ class MigrationWorker:
         concurrency: Optional[int] = None,
         vault: Optional[KeyVault] = None,
         repository_verifier: RepositoryOwnershipVerifier | None = None,
+        max_attempts: int | None = None,
     ) -> None:
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
@@ -135,6 +142,7 @@ class MigrationWorker:
         self.concurrency = resolve_worker_concurrency(concurrency)
         self.vault = vault
         self.repository_verifier = repository_verifier
+        self.max_attempts = resolve_max_job_attempts(max_attempts)
         self._job_metrics = threading.local()
 
     def _resolve_spec_replay(
@@ -301,13 +309,21 @@ class MigrationWorker:
             str(tenant["id"]), job.repo_slug, include_target_repo=True, verified_only=True
         ) is not None
 
-    def _with_token_budget(self, job: MigrationJob, creds: ProviderCredentials) -> ProviderCredentials:
-        """Attaches the tenant's max_tokens_per_job budget, shared by every AI call of this job."""
+    def _tenant_token_limit(self, job: MigrationJob) -> int:
         tenant = self.manager.repository.get_tenant(job.tenant_id) if job.tenant_id else None
-        limit = int(tenant["max_tokens_per_job"]) if tenant and tenant.get("max_tokens_per_job") else 0
+        return int(tenant["max_tokens_per_job"]) if tenant and tenant.get("max_tokens_per_job") else 0
+
+    def _with_token_budget(self, job: MigrationJob, creds: ProviderCredentials) -> ProviderCredentials:
+        """Attaches the tenant's max_tokens_per_job budget, shared by every AI call of this job.
+
+        The budget continues from the job's persisted usage (earlier attempts included) and
+        reserves every call in the database, fenced by this claim, so retries and crash recoveries
+        cannot reset or exceed it (F-4)."""
+        limit = self._tenant_token_limit(job)
         if limit <= 0:
             return creds
-        budget = TokenBudget(limit)
+        ledger = JobTokenLedger(self.manager.repository, job.id, job.claim_token) if job.claim_token else None
+        budget = TokenBudget(limit, used=job.tokens_used, ledger=ledger)
         self._job_metrics.budget = budget  # read back by _process_claimed_job for metrics
         return dataclasses.replace(creds, token_budget=budget)
 
@@ -588,6 +604,7 @@ class MigrationWorker:
             self.worker_id,
             lease_seconds=self.lease_seconds,
             now=now,
+            max_attempts=self.max_attempts,
         )
         if job is None:
             return None
@@ -613,8 +630,9 @@ class MigrationWorker:
             METRICS.jobs_finished.inc(status=final_status, tenant=tenant)
             METRICS.job_duration.observe(time.monotonic() - started, status=final_status)
             budget = getattr(self._job_metrics, "budget", None)
-            if budget is not None and budget.used:
-                METRICS.ai_tokens.inc(budget.used, tenant=tenant)
+            if budget is not None and budget.used > budget.initial_used:
+                # Only what this claim spent; earlier attempts were counted when they ran.
+                METRICS.ai_tokens.inc(budget.used - budget.initial_used, tenant=tenant)
 
     def _process_claimed_job_inner(
         self,
@@ -641,6 +659,11 @@ class MigrationWorker:
                 return None
             if not owned:
                 refusal = ("ownership", TENANT_OWNERSHIP_LOST_MSG)
+            else:
+                limit = self._tenant_token_limit(job)
+                if limit and job.tokens_used + MIN_OUTPUT_TOKENS > limit:
+                    # Spent by earlier attempts: nothing useful can run; end it now (F-4).
+                    refusal = ("token_budget", TOKEN_BUDGET_SPENT_MSG.format(used=job.tokens_used, limit=limit))
         if refusal is not None:
             stage, message = refusal
             logger.warning("Worker %s refused tenant job %s at %s: %s", self.worker_id, job.id, stage, message)
@@ -938,6 +961,7 @@ class MigrationWorker:
                         job = self.queue.claim_next_job(
                             self.worker_id,
                             lease_seconds=self.lease_seconds,
+                            max_attempts=self.max_attempts,
                         )
                     except Exception as exc:
                         safe_err = sanitize_text(str(exc)) or type(exc).__name__

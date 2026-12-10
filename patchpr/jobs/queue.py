@@ -1,11 +1,30 @@
 """Database-backed job queue for PatchPR (Milestone 2C)."""
 
+import os
 from datetime import datetime
 from typing import Any, Optional
 
 from patchpr.models import MigrationJob
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import JobRepository, resolve_repository
+
+DEFAULT_MAX_JOB_ATTEMPTS = 3
+
+
+def resolve_max_job_attempts(max_attempts: int | None = None) -> int:
+    """Claims a job may use before it is failed with stage retry_limit (PATCHPR_JOB_MAX_ATTEMPTS,
+    default 3). Shared by the worker and the API's retry endpoint (F-4)."""
+    if max_attempts is not None:
+        value = int(max_attempts)
+    else:
+        raw = os.environ.get("PATCHPR_JOB_MAX_ATTEMPTS", "").strip()
+        try:
+            value = int(raw) if raw else DEFAULT_MAX_JOB_ATTEMPTS
+        except ValueError as exc:
+            raise ValueError(f"Invalid PATCHPR_JOB_MAX_ATTEMPTS value: {raw!r}") from exc
+    if value < 1 or value > 20:
+        raise ValueError(f"max job attempts must be between 1 and 20, got {value}")
+    return value
 
 
 class JobQueue:
@@ -60,10 +79,12 @@ class JobQueue:
         worker_id: str,
         lease_seconds: int = 300,
         now: Optional[datetime] = None,
+        max_attempts: int | None = None,
     ) -> Optional[MigrationJob]:
-        """Atomically claims the oldest queued job or recovers an expired lease."""
+        """Atomically claims the oldest queued job or recovers an expired lease (retry-bounded)."""
         return self.repository.claim_next_job(
             worker_id=worker_id,
             lease_seconds=lease_seconds,
             now=now,
+            max_attempts=max_attempts,
         )

@@ -10,6 +10,7 @@ from patchpr.api.routes import resolve_job_manager
 from patchpr.api.routes.tenants import require_tenant_installation
 from patchpr.api.security.auth import AuthContext
 from patchpr.api.security.rate_limit import require_rate_limit
+from patchpr.jobs.queue import resolve_max_job_attempts
 from patchpr.models import (
     JobEvent,
     JobStatus,
@@ -301,7 +302,7 @@ def retry_job(
                 detail=f"Migration job '{job_id}' not found",
             )
     try:
-        job = manager.requeue_job(job_id)
+        job = manager.requeue_job(job_id, max_attempts=resolve_max_job_attempts())
     except JobNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

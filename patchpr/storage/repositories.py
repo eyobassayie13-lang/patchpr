@@ -33,6 +33,9 @@ from patchpr.storage.migrations import run_migrations
 
 MAX_SPEC_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
+# Jobs failed for the retry limit in one claim call before giving up for this poll (F-4).
+_MAX_RETRY_LIMIT_SWEEP = 25
+
 REPO_VERIFICATION_PENDING = "pending"
 REPO_VERIFICATION_VERIFIED = "verified"
 REPO_VERIFICATION_REJECTED = "rejected"
@@ -265,6 +268,8 @@ class JobRepository:
             claimed_by=row["claimed_by"],
             claim_token=row.get("claim_token"),
             lease_expires_at=_from_ts(row["lease_expires_at"]),
+            attempts=int(row.get("attempts") or 0),
+            tokens_used=int(row.get("tokens_used") or 0),
             created_at=_from_ts(row["created_at"]),  # type: ignore[arg-type]
             updated_at=_from_ts(row["updated_at"]),  # type: ignore[arg-type]
         )
@@ -487,96 +492,188 @@ class JobRepository:
         worker_id: str,
         lease_seconds: int = 300,
         now: Optional[datetime] = None,
+        max_attempts: int | None = None,
     ) -> Optional[MigrationJob]:
-        """Atomically claims the oldest queued job or recovers an expired running lease."""
+        """Atomically claims the oldest queued job or recovers an expired running lease.
+
+        Each claim increments `attempts`. With max_attempts set, a candidate that has already been
+        claimed that many times (for example a job that keeps crashing its worker) is failed with
+        stage `retry_limit` in the same transaction instead of being claimed again, and the next
+        candidate is considered (F-4).
+        """
         if not worker_id or not worker_id.strip():
             raise ValueError("worker_id must be a non-empty string")
         if lease_seconds < 0:
             raise ValueError("lease_seconds must be non-negative")
+        if max_attempts is not None and max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
 
         with self.db.transaction() as tx:
             claim_time = now or _utc_now()
             now_ts = _to_ts(claim_time)
             lease_expires_at = claim_time + timedelta(seconds=lease_seconds)
             lease_ts = _to_ts(lease_expires_at)
-
-            if self.db.backend == "postgres":
-                candidate = tx.fetchone(
-                    """
-                    SELECT * FROM migration_jobs
-                    WHERE status = ?
-                       OR (status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-                    ORDER BY created_at ASC, id ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    (JobStatus.QUEUED.value, JobStatus.RUNNING.value, now_ts),
+            for _ in range(_MAX_RETRY_LIMIT_SWEEP):
+                candidate = self._next_claim_candidate_tx(tx, now_ts)
+                if candidate is None:
+                    return None
+                attempts = int(candidate.get("attempts") or 0)
+                if max_attempts is not None and attempts >= max_attempts:
+                    self._fail_retry_limit_tx(tx, candidate, attempts, max_attempts, claim_time)
+                    continue
+                return self._claim_candidate_tx(
+                    tx, candidate, worker_id, lease_seconds, lease_ts, now_ts, claim_time
                 )
-            else:
-                candidate = tx.fetchone(
-                    """
-                    SELECT * FROM migration_jobs
-                    WHERE status = ?
-                       OR (
-                           status = ?
-                           AND lease_expires_at IS NOT NULL
-                           AND (
-                               julianday(lease_expires_at) < julianday(?)
-                               OR (
-                                   julianday(lease_expires_at) = julianday(?)
-                                   AND lease_expires_at < ?
-                               )
+            return None
+
+    def _next_claim_candidate_tx(self, tx: Transaction, now_ts: Any) -> dict[str, Any] | None:
+        if self.db.backend == "postgres":
+            candidate = tx.fetchone(
+                """
+                SELECT * FROM migration_jobs
+                WHERE status = ?
+                   OR (status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+                """,
+                (JobStatus.QUEUED.value, JobStatus.RUNNING.value, now_ts),
+            )
+        else:
+            candidate = tx.fetchone(
+                """
+                SELECT * FROM migration_jobs
+                WHERE status = ?
+                   OR (
+                       status = ?
+                       AND lease_expires_at IS NOT NULL
+                       AND (
+                           julianday(lease_expires_at) < julianday(?)
+                           OR (
+                               julianday(lease_expires_at) = julianday(?)
+                               AND lease_expires_at < ?
                            )
                        )
-                    ORDER BY created_at ASC, id ASC
-                    LIMIT 1
-                    """,
-                    (
-                        JobStatus.QUEUED.value,
-                        JobStatus.RUNNING.value,
-                        now_ts,
-                        now_ts,
-                        now_ts,
-                    ),
-                )
+                   )
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                """,
+                (
+                    JobStatus.QUEUED.value,
+                    JobStatus.RUNNING.value,
+                    now_ts,
+                    now_ts,
+                    now_ts,
+                ),
+            )
 
-            if candidate is None:
-                return None
+        return candidate
 
-            prev_status = str(candidate["status"])
-            prev_claimed_by = candidate["claimed_by"]
-            claim_token = str(uuid.uuid4())
+    def _fail_retry_limit_tx(
+        self, tx: Transaction, candidate: dict[str, Any], attempts: int, max_attempts: int, now: datetime
+    ) -> None:
+        message = (
+            f"Job was claimed {attempts} times without finishing (retry limit {max_attempts}); "
+            "it is not run again. Repeated crashes or lost leases usually mean the job itself "
+            "breaks the worker."
+        )
+        tx.execute(
+            """
+            UPDATE migration_jobs
+            SET status = ?, error_stage = ?, error_message = ?, claimed_by = NULL,
+                claim_token = NULL, lease_expires_at = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (JobStatus.FAILED.value, "retry_limit", message, _to_ts(now), candidate["id"]),
+        )
+        self._append_event_tx(
+            tx,
+            str(candidate["id"]),
+            "job_failed",
+            details={"status": JobStatus.FAILED.value, "error_stage": "retry_limit",
+                     "error_message": message, "attempts": attempts, "max_attempts": max_attempts},
+            created_at=now,
+        )
 
-            updated = tx.fetchone(
+    def _claim_candidate_tx(
+        self,
+        tx: Transaction,
+        candidate: dict[str, Any],
+        worker_id: str,
+        lease_seconds: int,
+        lease_ts: Any,
+        now_ts: Any,
+        claim_time: datetime,
+    ) -> MigrationJob:
+        prev_status = str(candidate["status"])
+        prev_claimed_by = candidate["claimed_by"]
+        claim_token = str(uuid.uuid4())
+
+        updated = tx.fetchone(
+            """
+            UPDATE migration_jobs
+            SET status = ?, claimed_by = ?, claim_token = ?, lease_expires_at = ?, updated_at = ?,
+                attempts = attempts + 1
+            WHERE id = ?
+            RETURNING *
+            """,
+            (JobStatus.RUNNING.value, worker_id, claim_token, lease_ts, now_ts, candidate["id"]),
+        )
+        assert updated is not None
+
+        details: dict[str, Any] = {
+            "status": JobStatus.RUNNING.value,
+            "worker_id": worker_id,
+            "claim_token": claim_token,
+            "lease_seconds": lease_seconds,
+            "lease_expires_at": lease_ts,
+            "attempt": int(updated.get("attempts") or 0),
+        }
+        if prev_status == JobStatus.RUNNING.value:
+            details["recovered"] = True
+            details["previous_claimed_by"] = prev_claimed_by
+
+        self._append_event_tx(
+            tx,
+            str(candidate["id"]),
+            "job_claimed",
+            details=details,
+            created_at=claim_time,
+        )
+        return self._row_to_job(updated)
+
+    def reserve_job_tokens(self, job_id: str, claim_token: str, amount: int, limit: int) -> int | None:
+        """Atomically adds `amount` to the job's persisted token usage if the result stays within
+        `limit` and the caller still holds the job's claim (F-4). Returns the new total, or None
+        when the budget cannot cover it or the claim was lost (a reclaimed, zombie worker)."""
+        amount = max(0, int(amount))
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
                 """
                 UPDATE migration_jobs
-                SET status = ?, claimed_by = ?, claim_token = ?, lease_expires_at = ?, updated_at = ?
-                WHERE id = ?
-                RETURNING *
+                SET tokens_used = tokens_used + ?
+                WHERE id = ? AND claim_token = ? AND status = ? AND tokens_used + ? <= ?
+                RETURNING tokens_used
                 """,
-                (JobStatus.RUNNING.value, worker_id, claim_token, lease_ts, now_ts, candidate["id"]),
+                (amount, job_id, claim_token, JobStatus.RUNNING.value, amount, int(limit)),
             )
-            assert updated is not None
+            return int(row["tokens_used"]) if row is not None else None
 
-            details: dict[str, Any] = {
-                "status": JobStatus.RUNNING.value,
-                "worker_id": worker_id,
-                "claim_token": claim_token,
-                "lease_seconds": lease_seconds,
-                "lease_expires_at": lease_ts,
-            }
-            if prev_status == JobStatus.RUNNING.value:
-                details["recovered"] = True
-                details["previous_claimed_by"] = prev_claimed_by
-
-            self._append_event_tx(
-                tx,
-                str(candidate["id"]),
-                "job_claimed",
-                details=details,
-                created_at=claim_time,
+    def adjust_job_tokens(self, job_id: str, delta: int) -> int | None:
+        """Settles a reservation to actual usage (delta may be negative; never below zero). Not
+        fenced by the claim: tokens a worker really spent are recorded even after it lost the lease."""
+        delta = int(delta)
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                """
+                UPDATE migration_jobs
+                SET tokens_used = CASE WHEN tokens_used + ? < 0 THEN 0 ELSE tokens_used + ? END
+                WHERE id = ?
+                RETURNING tokens_used
+                """,
+                (delta, delta, job_id),
             )
-            return self._row_to_job(updated)
+            return int(row["tokens_used"]) if row is not None else None
 
     def renew_job_lease(
         self,
@@ -684,8 +781,11 @@ class JobRepository:
                 return False
             return True
 
-    def requeue_job(self, job_id: str) -> MigrationJob:
-        """Requeues a failed or needs_review job back to queued without erasing prior audit history."""
+    def requeue_job(self, job_id: str, max_attempts: int | None = None) -> MigrationJob:
+        """Requeues a failed or needs_review job back to queued without erasing prior audit history.
+
+        With max_attempts set, a job that has already been claimed that many times is not requeued
+        (F-4). Token usage is never reset: the job's budget continues across retries."""
         with self.db.transaction() as tx:
             if self.db.backend == "postgres":
                 current_row = tx.fetchone(
@@ -705,6 +805,12 @@ class JobRepository:
             if current_status not in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW, JobStatus.NO_IMPACT):
                 raise InvalidJobTransitionError(
                     f"Job '{job_id}' in state '{current_status.value}' cannot be retried"
+                )
+            attempts = int(current_row.get("attempts") or 0)
+            if max_attempts is not None and attempts >= max_attempts:
+                raise InvalidJobTransitionError(
+                    f"Job '{job_id}' reached the retry limit ({attempts} of {max_attempts} attempts); "
+                    "submit a new job instead"
                 )
 
             now = _utc_now()

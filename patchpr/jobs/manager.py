@@ -186,9 +186,9 @@ class JobManager:
             now=now,
         )
 
-    def requeue_job(self, job_id: str) -> MigrationJob:
-        """Requeues a failed or needs_review job back to queued."""
-        return self.repository.requeue_job(job_id)
+    def requeue_job(self, job_id: str, max_attempts: int | None = None) -> MigrationJob:
+        """Requeues a failed or needs_review job back to queued (bounded by max_attempts)."""
+        return self.repository.requeue_job(job_id, max_attempts=max_attempts)
 
     def mark_verified(
         self,

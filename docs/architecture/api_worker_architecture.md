@@ -83,7 +83,11 @@ reads a `.env` file. Programs embedding PatchPR load their own environment.
 | `no_changes` | The specs did not differ; nothing to migrate | - |
 | `no_impact` | The API changed, but no affected code was located | yes |
 | `needs_review` | A person must decide (inferred changes, failed or skipped checks, no effective edit, dependency checks that could not run, ...) | yes |
-| `failed` | Infrastructure failure: `auth`, `spec_fetch`, `clone`, `sandbox` preflight, push/PR errors, lease loss | yes |
+| `failed` | Infrastructure failure: `auth`, `spec_fetch`, `clone`, `sandbox` preflight, push/PR errors, lease loss; `ownership` (tenant no longer owns the repository); `retry_limit` (claimed `PATCHPR_JOB_MAX_ATTEMPTS` times); `token_budget` (spent before the job started) | yes, until the retry limit |
+
+Every claim increments `attempts`, including the recovery of an expired lease, so a job that
+keeps crashing its worker stops after `PATCHPR_JOB_MAX_ATTEMPTS` claims (default 3).
+`tokens_used` persists the job's AI usage across attempts; retries never reset it.
 
 The runner reports the same outcomes as `GitHubRunStatus` (`NO_CHANGES`, `NO_IMPACT`,
 `FAILED`, `NEEDS_REVIEW`, `VERIFIED_DRY_RUN`, `PR_CREATED`, ...). Migration

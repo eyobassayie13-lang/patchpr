@@ -75,8 +75,15 @@ every verification would fail. The worker checks this at startup and exits with 
 ## Tenant limits
 
 - `daily_job_limit` per tenant (enforced at `POST /jobs`).
-- `max_tokens_per_job` per tenant: every AI call of a job is checked against it and capped to the
-  remaining budget; an exhausted budget ends the job `needs_review` (stage `token_budget`).
+- `max_tokens_per_job` per tenant: a job's AI usage is persisted (`migration_jobs.tokens_used`) and
+  counts across all its attempts and retries. Before each AI call its worst case (prompt + output
+  cap) is reserved atomically in the database and the call's output is capped to what remains;
+  afterwards the reservation is settled to actual use (refunded if the provider refused the
+  request). A crash between the two leaves the reservation charged. An exhausted budget ends the
+  job `needs_review` (stage `token_budget`), or `failed` if it was spent before the job started.
+- Retries: every claim (crash recoveries included) counts as an attempt. After
+  `PATCHPR_JOB_MAX_ATTEMPTS` (default 3; set the same value for API and worker) a job is failed
+  with stage `retry_limit` instead of being claimed again, and `POST /jobs/{id}/retry` returns 409.
 - Request rate per tenant: `PATCHPR_RATE_LIMIT_PER_MIN`.
 - Repository registrations are `pending` until the worker verifies that the tenant's own GitHub
   App installation can access them; only verified repositories accept jobs and webhooks.

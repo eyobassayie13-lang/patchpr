@@ -354,6 +354,32 @@ def _apply_0010_redact_stored_test_cmd_credentials(tx: Transaction, backend: str
             tx.execute("UPDATE migration_jobs SET test_cmd = ? WHERE id = ?", (redacted, row["id"]))
 
 
+def _apply_0011_job_attempts_and_token_usage(tx: Transaction, backend: str) -> None:
+    """Adds per-job claim attempts and persisted AI token usage (F-4). Additive.
+
+    attempts is backfilled from the job's recorded `job_claimed` events, so a job already caught
+    in a crash loop is stopped by the retry limit at its next claim.
+    """
+    if backend == "postgres":
+        tx.execute("ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")
+        tx.execute("ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS tokens_used BIGINT NOT NULL DEFAULT 0")
+    else:
+        existing = {str(row["name"]) for row in tx.fetchall("PRAGMA table_info(migration_jobs)")}
+        if "attempts" not in existing:
+            tx.execute("ALTER TABLE migration_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "tokens_used" not in existing:
+            tx.execute("ALTER TABLE migration_jobs ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0")
+    tx.execute(
+        """
+        UPDATE migration_jobs
+        SET attempts = (
+            SELECT COUNT(*) FROM job_events
+            WHERE job_events.job_id = migration_jobs.id AND job_events.event_type = 'job_claimed'
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -404,6 +430,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0010_redact_stored_test_cmd_credentials",
         description="Redact credentials from test_cmd values stored before they were refused (F-3)",
         apply=_apply_0010_redact_stored_test_cmd_credentials,
+    ),
+    SchemaMigration(
+        version="0011_job_attempts_and_token_usage",
+        description="Add migration_jobs.attempts and tokens_used for bounded retries and persistent token budgets (F-4)",
+        apply=_apply_0011_job_attempts_and_token_usage,
     ),
 )
 

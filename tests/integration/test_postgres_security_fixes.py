@@ -30,6 +30,29 @@ from patchpr.storage.repositories import (
 
 pytestmark = pytest.mark.postgres_live
 
+# Concurrent threads stay below the default connection pool (10): every thread's exception is
+# collected and fails the test, so a thread that died can never make a check pass vacuously.
+_THREADS = 8
+
+
+def _run_concurrently(targets) -> None:
+    barrier = threading.Barrier(len(targets))
+    errors: list[BaseException] = []
+
+    def wrap(fn):
+        def run():
+            barrier.wait()
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+        return run
+
+    threads = [threading.Thread(target=wrap(fn)) for fn in targets]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == [], errors
+
 
 class _SchemaScopedDatabase(Database):
     def __init__(self, database_url: str, schema_name: str) -> None:
@@ -94,22 +117,17 @@ def test_f1_revocation_racing_enqueues_never_runs_a_job_on_postgres(pg_db):
     tenant = repo.create_tenant("A", slug="a", github_installation_id="1001")
     repo.create_tenant_repository(tenant["id"], "org-a/api", verification_status=REPO_VERIFICATION_VERIFIED)
     queue = JobQueue(repo)
-    barrier = threading.Barrier(9)
 
     def enqueue(i):
-        barrier.wait()
         if repo.find_tenant_repository(tenant["id"], "org-a/api") is not None:  # what the API checks
             queue.enqueue_job(repo_slug="org-a/api", old_spec_source="https://spec.invalid/1",
                               new_spec_source="https://spec.invalid/2", tenant_id=tenant["id"],
                               installation_id="1001", delivery_id=f"race-{i}")
 
     def revoke():
-        barrier.wait()
         repo.revoke_tenant_repositories(tenant["id"], REPO_VERIFICATION_REJECTED, "installation removed")
 
-    threads = [threading.Thread(target=enqueue, args=(i,)) for i in range(8)] + [threading.Thread(target=revoke)]
-    [t.start() for t in threads]
-    [t.join() for t in threads]
+    _run_concurrently([lambda i=i: enqueue(i) for i in range(_THREADS - 1)] + [revoke])
     calls: list[str] = []
 
     def runner(**_kw):
@@ -125,3 +143,79 @@ def test_f1_revocation_racing_enqueues_never_runs_a_job_on_postgres(pg_db):
     assert calls == []
     with pg_db.transaction() as tx:
         assert processed == int(tx.fetchone("SELECT count(*) AS n FROM migration_jobs")["n"])
+
+
+def _pg_job(repo, delivery):
+    job, _ = JobQueue(repo).enqueue_job(repo_slug="acme/r", old_spec_source="https://spec.invalid/1",
+                                        new_spec_source="https://spec.invalid/2", delivery_id=delivery,
+                                        record_delivery=False)
+    return job
+
+
+def test_f4_concurrent_claims_and_retry_limit_on_postgres(pg_db):
+    from datetime import timedelta
+
+    repo = JobRepository(pg_db)
+    repo.init_schema()
+    ids = {_pg_job(repo, f"c{i}").id for i in range(6)}
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    got: list[str] = []
+    lock = threading.Lock()
+
+    def claim(i):
+        job = JobQueue(repo).claim_next_job(f"w{i}", lease_seconds=10, now=t0, max_attempts=2)
+        if job is not None:
+            with lock:
+                got.append(job.id)
+
+    _run_concurrently([lambda i=i: claim(i) for i in range(_THREADS)])  # 8 claimers, 6 jobs
+    assert sorted(got) == sorted(ids)
+    # Every worker "crashed": leases expire twice more; the second recovery hits the limit.
+    t1 = t0 + timedelta(seconds=11)
+    while JobQueue(repo).claim_next_job("w-recover", lease_seconds=10, now=t1, max_attempts=2) is not None:
+        pass
+    t2 = t1 + timedelta(seconds=11)
+    assert JobQueue(repo).claim_next_job("w-final", lease_seconds=10, now=t2, max_attempts=2) is None
+    with pg_db.transaction() as tx:
+        rows = tx.fetchall("SELECT status, error_stage, attempts FROM migration_jobs")
+    assert {(r["status"], r["error_stage"], r["attempts"]) for r in rows} == {("failed", "retry_limit", 2)}
+
+
+def test_f4_concurrent_reservations_and_zombie_fencing_on_postgres(pg_db):
+    from patchpr.jobs.token_ledger import JobTokenLedger
+
+    repo = JobRepository(pg_db)
+    repo.init_schema()
+    job = _pg_job(repo, "r1")
+    claimed = JobQueue(repo).claim_next_job("w", lease_seconds=60, max_attempts=3)
+    ledger = JobTokenLedger(repo, job.id, claimed.claim_token)
+    results: list = []
+
+    def reserve():
+        results.append(ledger.reserve(3000, 10_000))
+
+    _run_concurrently([reserve] * _THREADS)  # 8 x 3000 against 10 000: exactly 3 fit
+    assert len(results) == _THREADS and sum(r is not None for r in results) == 3
+    zombie = JobTokenLedger(repo, job.id, "stale-claim-token")
+    assert zombie.reserve(1, 1_000_000) is None
+    assert zombie.adjust(-500) == 8_500  # real usage settles even without the claim
+    with pg_db.transaction() as tx:
+        assert int(tx.fetchone("SELECT tokens_used FROM migration_jobs")["tokens_used"]) == 8_500
+
+
+def test_f4_migration_backfills_attempts_on_postgres(pg_db, monkeypatch):
+    full = migrations.MIGRATIONS
+    index = next(i for i, m in enumerate(full) if m.version.startswith("0011"))
+    monkeypatch.setattr(migrations, "MIGRATIONS", full[:index])
+    migrations.run_migrations(pg_db)
+    repo = JobRepository(pg_db)
+    job = _pg_job(repo, "m1")
+    with pg_db.transaction() as tx:
+        for i in range(3):
+            repo._append_event_tx(tx, job.id, "job_claimed", details={"worker_id": f"old{i}"},
+                                  created_at=datetime.now(UTC))
+    monkeypatch.setattr(migrations, "MIGRATIONS", full)
+    migrations.run_migrations(pg_db)
+    with pg_db.transaction() as tx:
+        row = tx.fetchone("SELECT attempts, tokens_used FROM migration_jobs")
+    assert int(row["attempts"]) == 3 and int(row["tokens_used"]) == 0

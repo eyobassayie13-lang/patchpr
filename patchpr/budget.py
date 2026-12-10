@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import threading
+from typing import Any
 
 # Characters per token used for estimates. Real tokenizers average ~4 characters per token for
 # English and code; 3 over-estimates on purpose so estimates err towards stopping early.
@@ -33,14 +34,28 @@ def estimate_tokens(text: str) -> int:
 
 
 class TokenBudget:
-    """Thread-safe running total of tokens charged to one job."""
+    """Thread-safe token budget for one job, optionally persisted through a ledger (F-4).
 
-    def __init__(self, limit: int) -> None:
+    Each provider call first reserves its worst case (prompt + output cap) with output_cap(),
+    then charge() settles that reservation to the reported (or estimated) usage, or release()
+    refunds it when the provider refused the request (HTTP error response: nothing billed). A
+    reservation that is neither settled nor released (timeout, crash) stays charged: usage may be
+    over-counted, never under-counted.
+
+    With a ledger (JobTokenLedger) the running total lives in the database: reservations are
+    atomic and limit-checked there, so retries, crash recoveries, concurrent calls and a worker
+    that lost its lease cannot spend past `limit`. `used` starts from the persisted total.
+    """
+
+    def __init__(self, limit: int, *, used: int = 0, ledger: Any = None) -> None:
         if limit <= 0:
             raise ValueError("token budget limit must be positive")
         self.limit = int(limit)
-        self._used = 0
+        self._used = max(0, int(used))
+        self.initial_used = self._used
+        self._ledger = ledger
         self._lock = threading.Lock()
+        self._pending = threading.local()
 
     @property
     def used(self) -> int:
@@ -53,14 +68,42 @@ class TokenBudget:
             return max(0, self.limit - self._used)
 
     def output_cap(self, prompt_tokens: int, requested_output: int) -> int:
-        """Returns the max output tokens for a request with this prompt, or raises if the prompt
-        plus a minimal useful answer no longer fits."""
+        """Reserves a request with this prompt and returns its max output tokens, or raises if the
+        prompt plus a minimal useful answer no longer fits."""
+        self._pending.amount = None  # an unsettled earlier reservation stays charged
         with self._lock:
             available = self.limit - self._used - prompt_tokens
             if available < MIN_OUTPUT_TOKENS:
                 raise TokenBudgetExceededError(self.limit, self._used, prompt_tokens + MIN_OUTPUT_TOKENS)
-            return min(requested_output, available)
+            cap = min(requested_output, available)
+            amount = max(0, int(prompt_tokens)) + cap
+            if self._ledger is None:
+                self._used += amount
+        if self._ledger is not None:
+            total = self._ledger.reserve(amount, self.limit)
+            if total is None:  # spent elsewhere meanwhile, or this worker lost the job's claim
+                raise TokenBudgetExceededError(self.limit, self.used, amount)
+            with self._lock:
+                self._used = total
+        self._pending.amount = amount
+        return cap
 
     def charge(self, tokens: int) -> None:
+        """Settles the pending reservation to actual usage (or adds usage directly if none)."""
+        reserved = getattr(self._pending, "amount", None) or 0
+        self._pending.amount = None
+        self._apply(max(0, int(tokens)) - reserved)
+
+    def release(self) -> None:
+        """Refunds the pending reservation: the provider refused the request."""
+        reserved = getattr(self._pending, "amount", None) or 0
+        self._pending.amount = None
+        if reserved:
+            self._apply(-reserved)
+
+    def _apply(self, delta: int) -> None:
+        if delta == 0:
+            return
+        total = self._ledger.adjust(delta) if self._ledger is not None else None
         with self._lock:
-            self._used += max(0, int(tokens))
+            self._used = total if total is not None else max(0, self._used + delta)

@@ -207,6 +207,19 @@ def _reported_gemini_tokens(response: Any) -> int | None:
     return total if isinstance(total, int) and total > 0 else None
 
 
+def _provider_refused(exc: BaseException) -> bool:
+    """True when the provider answered the request with an error status (so it was not billed),
+    as opposed to a timeout or dropped connection, where the request may have been processed."""
+    if isinstance(exc, ProviderAuthError):
+        return True
+    status_code = (
+        getattr(exc, "code", None)
+        or getattr(exc, "status_code", None)
+        or getattr(getattr(exc, "response", None), "status_code", None)
+    )
+    return isinstance(status_code, int) and 400 <= status_code < 600
+
+
 def _estimate_response_tokens(response: Any) -> int:
     if isinstance(response, str):
         return estimate_tokens(response)
@@ -305,6 +318,8 @@ def _invoke_gemini(
                 model_succeeded = True
                 break
             except Exception as e:
+                if budget is not None and not isinstance(e, TokenBudgetExceededError) and _provider_refused(e):
+                    budget.release()  # the provider answered with an error: nothing was billed (F-4)
                 if isinstance(e, (ProviderAuthError, TokenBudgetExceededError)):
                     raise
                 err_str = str(e)
@@ -571,6 +586,8 @@ def _invoke_groq(
                     model_done = True
                     break
             except Exception as e:
+                if budget is not None and not isinstance(e, TokenBudgetExceededError) and _provider_refused(e):
+                    budget.release()  # the provider answered with an error: nothing was billed (F-4)
                 if isinstance(e, (ProviderAuthError, TokenBudgetExceededError)):
                     raise
                 resp_obj = getattr(e, "response", None)

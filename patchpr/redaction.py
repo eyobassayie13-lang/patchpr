@@ -47,6 +47,7 @@ _TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_token", re.compile(r"\b(?:gh[opsur]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("patchpr_tenant_key", re.compile(r"\bppr_tnt_[A-Za-z0-9]{16,}")),
 )
 
 # scheme://user:password@host  -> password group redacted (DATABASE_URL, REDIS_URL, AMQP, ...).

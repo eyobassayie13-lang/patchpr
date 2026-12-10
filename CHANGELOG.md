@@ -21,6 +21,11 @@ labelled as such.
 - **Repository ownership (F6):**
   - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
   - ⚠ The check runs in the worker, not the API: `POST /tenants/{id}/repositories` returns 202 with `verification_status: pending`; the worker marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. The API no longer needs or holds the GitHub App private key. Migration `0008` (additive) adds the verification columns; existing rows default to `verified`. Tests: `tests/test_repo_verification.py`.
+- **Credentials in request logs (staging F-2):**
+  - uvicorn's access log, which wrote full request targets including query strings, is disabled (by the app and with `--no-access-log` in the service image). Each request is logged once as JSON on `patchpr.access`: method, route template, status, duration, client, path without query (matched routes only; length otherwise), and the names of declared query parameters (others as `[other]`); values are never logged.
+  - uvicorn's server messages go through the JSON, redacting formatter. Every log line has query strings and fragments stripped from URLs (`?[query removed]`), and `httpx`/`httpcore` request lines (outbound URLs, e.g. signed spec URLs) are no longer logged at INFO.
+  - Redaction recognises PatchPR tenant API keys (`ppr_tnt_…`).
+  - Tests: `tests/test_f2_access_log.py` (runs the real `uvicorn` command; plain, percent-encoded, malformed and bare-name query strings, credentials in paths).
 - **Unregistered GitHub installations (staging F-1):**
   - ⚠ A push that does not come from a tenant (unknown installation, or none) is queued only if its repository is listed in `PATCHPR_WEBHOOK_ROUTES`; otherwise it is ignored (200, `unregistered_installation` / `repository_not_routed`). Previously any signed push was queued as a platform job on the operator's GitHub App and AI credentials.
   - Installation events from a tenant's installation revoke trust: `installation` `deleted` rejects all its repositories, `suspend` returns verified ones to pending (the worker re-verifies), `installation_repositories` `removed` rejects the removed ones. Events for unknown installations change nothing.

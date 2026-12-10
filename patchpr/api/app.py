@@ -1,6 +1,8 @@
 """FastAPI application factory for the PatchPR Webhook Gateway (Milestone 2C-2)."""
 
+import logging
 import time
+import urllib.parse
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Optional
@@ -23,6 +25,7 @@ from patchpr.jobs.manager import JobManager
 from patchpr.observability import (
     METRICS,
     configure_logging,
+    disable_uvicorn_access_log,
     metrics_authorized,
     render_metrics,
 )
@@ -58,9 +61,73 @@ async def _send_json_error(
     await response(scope, receive, send)
 
 
+access_logger = logging.getLogger("patchpr.access")
+_MAX_LOGGED_QUERY_PARAMS = 20
+_MAX_LOGGED_PATH = 200
+
+
+def _declared_query_params(app: Any) -> frozenset[str]:
+    """Query parameter names the API declares (from its OpenAPI schema), cached on the app."""
+    cached = getattr(getattr(app, "state", None), "declared_query_params", None)
+    if cached is not None:
+        return cached
+    names: set[str] = set()
+    try:
+        for operations in app.openapi().get("paths", {}).values():
+            for operation in operations.values():
+                for param in operation.get("parameters", []) if isinstance(operation, dict) else []:
+                    if param.get("in") == "query" and param.get("name"):
+                        names.add(str(param["name"]))
+    except Exception:  # noqa: BLE001 - logging must never break a request; fall back to "[other]"
+        names = set()
+    result = frozenset(names)
+    if getattr(app, "state", None) is not None:
+        app.state.declared_query_params = result
+    return result
+
+
+def _query_param_names(raw: bytes, declared: frozenset[str]) -> list[str]:
+    """Names of the query parameters, never their values (F-2).
+
+    Only names the API itself declares are written out; every other name becomes "[other]",
+    because a name can itself be a credential (`?<token>`) or attacker-chosen text. Malformed
+    encodings are tolerated.
+    """
+    names: list[str] = []
+    for piece in raw.split(b"&"):
+        if not piece:
+            continue
+        if len(names) >= _MAX_LOGGED_QUERY_PARAMS:
+            names.append("[more]")
+            break
+        name = urllib.parse.unquote_plus(piece.split(b"=", 1)[0].decode("latin-1"), errors="replace")
+        names.append(name if name in declared else "[other]")
+    return names
+
+
+def _log_access(scope: dict, status_code: int, duration_s: float, template: str | None) -> None:
+    """One structured line per request: method, route template, status, duration, the path
+    without any query string (matched routes only), and query parameter names (F-2)."""
+    fields: dict[str, Any] = {
+        "method": str(scope.get("method", "")),
+        "route": template or "unmatched",
+        "status": status_code,
+        "duration_ms": round(duration_s * 1000, 2),
+        "client": (scope.get("client") or ("",))[0],
+        "query_params": _query_param_names(scope.get("query_string") or b"", _declared_query_params(scope.get("app"))),
+    }
+    path = str(scope.get("path", ""))
+    if template:
+        # The path is percent-decoded here; cut at any "?" that arrived encoded as %3F.
+        fields["path"] = path.split("?", 1)[0][:_MAX_LOGGED_PATH]
+    else:
+        fields["path_length"] = len(path)  # fully caller-controlled: not logged
+    access_logger.info("%s %s %s", fields["method"], fields["route"], status_code, extra=fields)
+
+
 class MetricsMiddleware:
     """Records request count and latency per route template (never the raw path, which would
-    let callers create unbounded label values)."""
+    let callers create unbounded label values) and writes the structured access log (F-2)."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -81,11 +148,17 @@ class MetricsMiddleware:
             await self.app(scope, receive, _send)
         finally:
             route = scope.get("route")
-            template = getattr(route, "path", None) or "unmatched"
+            matched = getattr(route, "path", None)
+            template = matched or "unmatched"
+            elapsed = time.monotonic() - started
             METRICS.http_requests.inc(
                 method=str(scope.get("method", "")), route=template, status=str(status_holder["status"])
             )
-            METRICS.http_duration.observe(time.monotonic() - started, route=template)
+            METRICS.http_duration.observe(elapsed, route=template)
+            try:
+                _log_access(scope, status_holder["status"], elapsed, matched)
+            except Exception:  # noqa: BLE001, S110 - never fail a request because logging failed
+                pass
 
 
 class BodySizeLimitMiddleware:
@@ -223,6 +296,7 @@ def create_app(
 
     fastapi_app.add_middleware(BodySizeLimitMiddleware)
     fastapi_app.add_middleware(MetricsMiddleware)
+    disable_uvicorn_access_log()  # requests are logged by MetricsMiddleware, never with query strings (F-2)
 
     @fastapi_app.get("/metrics", include_in_schema=False)
     def metrics(request: Request) -> Response:

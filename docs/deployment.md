@@ -83,7 +83,12 @@ every verification would fail. The worker checks this at startup and exits with 
 
 ## Observability
 
-- Logs: JSON lines on stderr (`PATCHPR_LOG_FORMAT=json`, the image default), content-redacted.
+- Logs: JSON lines on stderr (`PATCHPR_LOG_FORMAT=json`, the image default), content-redacted, including
+  uvicorn's server messages. Requests are logged once on `patchpr.access` (method, route template,
+  status, duration, client, path without query string, and query parameter *names* the API declares;
+  other names appear as `[other]`; values are never logged). uvicorn's own access log is disabled.
+  Query strings are stripped from any URL in any log line, and `httpx` request lines are suppressed.
+  Apply the same rule to the reverse proxy's access log.
 - Metrics: set `PATCHPR_METRICS_TOKEN`, then scrape `GET /metrics` on every API replica and, with
   `--metrics-port` / `PATCHPR_WORKER_METRICS_PORT`, on every worker, with
   `Authorization: Bearer <token>`. Per-tenant counters (`patchpr_jobs_finished_total`,

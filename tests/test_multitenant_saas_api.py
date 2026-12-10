@@ -513,6 +513,7 @@ def test_worker_mints_github_token_using_job_installation_id(
 
         queue = JobQueue(repo)
         manager = JobManager(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/inst-client", verification_status="verified")  # F-1: worker re-checks ownership
         job, _ = queue.enqueue_job(
             repo_slug="acme/inst-client",
             old_spec_source="https://example.com/v1.yaml",

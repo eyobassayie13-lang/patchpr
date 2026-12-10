@@ -298,7 +298,8 @@ def test_sys_03_webhook_replay_and_duplicate_delivery_idempotency(tmp_path: Path
     """SYS-03: Webhook replay deduplicates on X-GitHub-Delivery and rejects invalid HMAC signatures."""
     db, _repo, _queue, manager = _setup_db(tmp_path)
     secret = "sys03_webhook_secret"
-    app = create_app(db=db, webhook_secret=secret, api_key="sys03_api_key")
+    app = create_app(db=db, webhook_secret=secret, api_key="sys03_api_key",
+                     webhook_routes={"acme/sys03": {}})  # F-1: untenanted pushes need an explicit route
     payload = {
         "ref": "refs/heads/main",
         "before": "1" * 40,

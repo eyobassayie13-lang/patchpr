@@ -1513,6 +1513,53 @@ class JobRepository:
             )
             return row is not None
 
+    def revoke_tenant_repositories(
+        self,
+        tenant_id: str,
+        status: str,
+        reason: str,
+        *,
+        full_names: list[str] | None = None,
+        only_verified: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        """Withdraws trust in a tenant's repositories after a GitHub installation change (F-1).
+
+        status 'rejected' is final (the tenant must register again); 'pending' makes the worker
+        re-verify against GitHub. full_names limits the change to those repositories (matched
+        case-insensitively); only_verified leaves pending and rejected rows alone. Jobs and webhooks
+        need 'verified', so this takes effect immediately, including for jobs already queued.
+        Returns the number of rows changed.
+        """
+        if status not in (REPO_VERIFICATION_PENDING, REPO_VERIFICATION_REJECTED):
+            raise ValueError(f"Revocation status must be pending or rejected, not {status!r}")
+        names = None if full_names is None else {n.strip().lower() for n in full_names if n and n.strip()}
+        if names is not None and not names:
+            return 0
+        changed = 0
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                "SELECT id, full_name, verification_status FROM tenant_repositories WHERE tenant_id = ?",
+                (tenant_id,),
+            )
+            for row in rows:
+                if names is not None and str(row["full_name"]).lower() not in names:
+                    continue
+                if only_verified and row["verification_status"] != REPO_VERIFICATION_VERIFIED:
+                    continue
+                if row["verification_status"] == REPO_VERIFICATION_REJECTED:
+                    continue  # never resurrect a rejected row into pending
+                tx.execute(
+                    """
+                    UPDATE tenant_repositories
+                    SET verification_status = ?, verification_error = ?, verification_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, sanitize_text(reason), _to_ts(now or _utc_now()), row["id"]),
+                )
+                changed += 1
+        return changed
+
     def delete_tenant_repository(self, tenant_id: str, repo_id: str) -> bool:
         """Deletes a tenant repository registration."""
         with self.db.transaction() as tx:

@@ -61,6 +61,16 @@ reads a `.env` file. Programs embedding PatchPR load their own environment.
   Jobs (`POST /jobs`) and webhooks are accepted only for `verified` repositories. Rows registered
   before migration `0008` were checked synchronously and default to `verified`.
 
+  Trust is withdrawn by signed GitHub events from the tenant's installation: `installation`
+  `deleted` → all its repositories `rejected`; `suspend` → `verified` ones back to `pending`
+  (re-verified by the worker); `installation_repositories` `removed` → those repositories
+  `rejected`. When the worker claims a tenant job it re-checks, before loading any credential, that
+  the tenant still has the job's installation and a `verified` repository for it; otherwise the job
+  fails with stage `ownership`.
+
+  Pushes that come from no tenant are queued only for repositories listed in
+  `PATCHPR_WEBHOOK_ROUTES` (they run on the platform's own credentials); all others are ignored.
+
 ## Job lifecycle
 
 `pending/queued -> running -> one terminal state`, with a per-claim fencing token

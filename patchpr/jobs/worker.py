@@ -68,6 +68,10 @@ TENANT_DOCKER_SANDBOX_REQUIRED_MSG = (
 TENANT_INSTALLATION_REQUIRED_MSG = (
     "Tenant job has no GitHub App installation; platform credentials are never used for tenant jobs."
 )
+TENANT_OWNERSHIP_LOST_MSG = (
+    "Tenant no longer owns this job's repository through this GitHub App installation "
+    "(repository not verified, removed, or installation changed); the job was not run."
+)
 
 
 def resolve_worker_concurrency(concurrency: Optional[int] = None) -> int:
@@ -277,6 +281,25 @@ class MigrationWorker:
             if mr.new_spec_sha256:
                 details["new_spec_sha256"] = mr.new_spec_sha256
         return details
+
+    def _tenant_still_owns_job(self, job: MigrationJob) -> bool:
+        """Re-checks tenant ownership when the job is claimed, before any credential is loaded (F-1).
+
+        The API checked ownership when it queued the job, but the repository can be rejected, removed
+        from the installation or the installation deleted before a worker claims it. A tenant job runs
+        only if the tenant still exists, still has the job's installation, and has a verified
+        repository matching the job's repository.
+        """
+        repository = self.manager.repository
+        tenant = repository.get_tenant(job.tenant_id)
+        if tenant is None:
+            return False
+        tenant_installation = str(tenant.get("github_installation_id") or "").strip()
+        if not tenant_installation or tenant_installation != str(job.installation_id or "").strip():
+            return False
+        return repository.find_tenant_repository(
+            str(tenant["id"]), job.repo_slug, include_target_repo=True, verified_only=True
+        ) is not None
 
     def _with_token_budget(self, job: MigrationJob, creds: ProviderCredentials) -> ProviderCredentials:
         """Attaches the tenant's max_tokens_per_job budget, shared by every AI call of this job."""
@@ -607,6 +630,17 @@ class MigrationWorker:
         elif job.tenant_id and self.sandbox_mode != "docker":
             # Customer code must never run on the worker host itself (ADR-002).
             refusal = ("sandbox", TENANT_DOCKER_SANDBOX_REQUIRED_MSG)
+        elif job.tenant_id:
+            try:
+                owned = self._tenant_still_owns_job(job)
+            except Exception as exc:  # noqa: BLE001 - cannot confirm ownership: do not run (fail closed)
+                logger.warning(
+                    "Worker %s could not confirm ownership for job %s; leaving it for lease recovery: %s",
+                    self.worker_id, job.id, sanitize_text(str(exc)) or type(exc).__name__,
+                )
+                return None
+            if not owned:
+                refusal = ("ownership", TENANT_OWNERSHIP_LOST_MSG)
         if refusal is not None:
             stage, message = refusal
             logger.warning("Worker %s refused tenant job %s at %s: %s", self.worker_id, job.id, stage, message)

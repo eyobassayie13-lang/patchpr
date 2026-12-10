@@ -136,6 +136,7 @@ def test_tenant_job_with_installation_requires_installation_in_runner(
         tenant = repo.create_tenant("T", slug="t", github_installation_id="5005")
         repo.save_tenant_provider_key(tenant["id"], "groq", "gsk_tenant_key_5005_abcd", vault=vault)
         queue = JobQueue(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/repo", verification_status="verified")  # F-1: worker re-checks ownership
         queue.enqueue_job(
             repo_slug="acme/repo",
             old_spec_source="https://example.com/v1.yaml",

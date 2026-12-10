@@ -132,6 +132,7 @@ def _pr_failed_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy_wi
     tenant = repo.create_tenant("Tenant", slug="tenant", github_installation_id=TENANT_INSTALLATION)
     repo.save_tenant_provider_key(tenant["id"], "groq", "gsk_fake_tenant_key_" + "0" * 12, vault=vault)
     queue, manager = JobQueue(repo), JobManager(repo)
+    repo.create_tenant_repository(tenant["id"], "acme/repo", verification_status="verified")  # F-1: worker re-checks ownership
     job, _ = queue.enqueue_job(repo_slug="acme/repo", old_spec_source="https://s/v1", new_spec_source="https://s/v2",
                                tenant_id=tenant["id"], installation_id=TENANT_INSTALLATION)
 

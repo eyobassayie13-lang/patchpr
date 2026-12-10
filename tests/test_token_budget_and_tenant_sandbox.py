@@ -124,6 +124,7 @@ def _tenant_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_tokens: int
     tenant = repo.create_tenant("T", slug="t", github_installation_id="5151", max_tokens_per_job=max_tokens)
     repo.save_tenant_provider_key(tenant["id"], "groq", "gsk_fake_tenant_key_" + "0" * 12, vault=vault)
     queue, manager = JobQueue(repo), JobManager(repo)
+    repo.create_tenant_repository(tenant["id"], "acme/r", verification_status="verified")  # F-1: worker re-checks ownership
     job, _ = queue.enqueue_job(repo_slug="acme/r", old_spec_source="https://s/1", new_spec_source="https://s/2",
                                tenant_id=tenant["id"], installation_id="5151")
     return db, queue, manager, vault, job

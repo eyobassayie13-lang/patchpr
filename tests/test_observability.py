@@ -102,6 +102,7 @@ def test_worker_records_job_status_and_tenant_tokens(tmp_path: Path, monkeypatch
         tenant = repo.create_tenant("T", slug="t", github_installation_id="6161", max_tokens_per_job=10_000)
         repo.save_tenant_provider_key(tenant["id"], "groq", "gsk_fake_tenant_key_" + "0" * 12, vault=vault)
         queue, manager = JobQueue(repo), JobManager(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/r", verification_status="verified")  # F-1: worker re-checks ownership
         queue.enqueue_job(repo_slug="acme/r", old_spec_source="https://s/1", new_spec_source="https://s/2",
                           tenant_id=tenant["id"], installation_id="6161")
 

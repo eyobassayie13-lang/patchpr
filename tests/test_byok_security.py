@@ -282,6 +282,7 @@ def test_failed_tenant_key_never_falls_back_to_platform_env_key_and_marks_invali
 
         queue = JobQueue(repo)
         manager = JobManager(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/client", verification_status="verified")  # F-1: worker re-checks ownership
         job, _ = queue.enqueue_job(
             repo_slug="acme/client",
             old_spec_source="https://example.com/v1.json",
@@ -412,6 +413,7 @@ def test_tenant_key_never_appears_in_repr_job_events_logs_or_api_responses(
 
         queue = JobQueue(repo)
         manager = JobManager(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/leak-test", verification_status="verified")  # F-1: worker re-checks ownership
         job, _ = queue.enqueue_job(
             repo_slug="acme/leak-test",
             old_spec_source="https://example.com/v1.json",
@@ -524,6 +526,7 @@ def test_tenant_without_active_key_fails_fast_and_model_allowlist_enforced(
 
         queue = JobQueue(repo)
         manager = JobManager(repo)
+        repo.create_tenant_repository(tenant["id"], "acme/no-key", verification_status="verified")  # F-1: worker re-checks ownership
         job, _ = queue.enqueue_job(
             repo_slug="acme/no-key",
             old_spec_source="https://example.com/v1.json",

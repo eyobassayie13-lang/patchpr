@@ -132,7 +132,8 @@ def test_relevant_push_enqueues_job_and_returns_202_fast(tmp_path: Path):
     """Signed push modifying openapi.json returns 202, queues 1 job, and never runs migration synchronously."""
     db_file = tmp_path / "webhook_push.db"
     db = Database(db_path=db_file)
-    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY,
+                     webhook_routes={"acme/payments-api": {}})  # F-1: untenanted pushes need an explicit route
     raw_body = _make_push_payload(["src/app.py", "openapi.json"])
 
     try:
@@ -190,7 +191,8 @@ def test_duplicate_delivery_id_is_idempotent(tmp_path: Path):
     """Repeated X-GitHub-Delivery returns 202 then 200 duplicate with at most 1 DB job."""
     db_file = tmp_path / "webhook_dup.db"
     db = Database(db_path=db_file)
-    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY,
+                     webhook_routes={"acme/payments-api": {}})  # F-1: untenanted pushes need an explicit route
     raw_body = _make_push_payload(["specs/openapi.yaml"])
     headers = {
         "X-Hub-Signature-256": _sign_body(raw_body),
@@ -228,7 +230,8 @@ def test_duplicate_delivery_id_is_idempotent(tmp_path: Path):
 def test_irrelevant_push_is_ignored(tmp_path: Path):
     """Signed push modifying only README.md returns 200 ignored and creates 0 jobs."""
     db = Database(db_path=tmp_path / "webhook_ignored.db")
-    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY)
+    app = create_app(db=db, webhook_secret=TEST_SECRET, api_key=TEST_API_KEY,
+                     webhook_routes={"acme/payments-api": {}})  # F-1: untenanted pushes need an explicit route
     raw_body = _make_push_payload(["README.md", "docs/changelog.md"])
 
     try:

@@ -134,7 +134,7 @@ patchpr-worker --once --sandbox docker
 
 Endpoints exposed by the gateway:
 - `GET /health` (liveness) and `GET /health/ready` (DB + schema readiness)
-- `POST /webhooks/github` (HMAC-SHA256 `X-Hub-Signature-256` + `X-GitHub-Delivery` deduplication)
+- `POST /webhooks/github` (HMAC-SHA256 `X-Hub-Signature-256` + `X-GitHub-Delivery` deduplication). Pushes are queued only for a tenant's verified repository or for a repository listed in `PATCHPR_WEBHOOK_ROUTES` (platform credentials); all others are ignored. GitHub `installation` / `installation_repositories` removals revoke the tenant's repositories.
 - `GET /jobs`, `GET /jobs/{job_id}`, `POST /jobs`, `POST /jobs/{job_id}/retry` (Bearer `PATCHPR_API_KEY` auth)
 - `POST /tenants` (admin; `github_installation_id` required) and `/tenants/{id}/repositories`, `/tenants/{id}/keys/{provider}` (tenant key). A registered repository starts `pending`; the worker verifies that it belongs to the tenant's own GitHub App installation and marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. Tenant jobs only ever use that installation's token.
 

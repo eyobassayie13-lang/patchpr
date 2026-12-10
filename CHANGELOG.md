@@ -21,6 +21,11 @@ labelled as such.
 - **Repository ownership (F6):**
   - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
   - ⚠ The check runs in the worker, not the API: `POST /tenants/{id}/repositories` returns 202 with `verification_status: pending`; the worker marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. The API no longer needs or holds the GitHub App private key. Migration `0008` (additive) adds the verification columns; existing rows default to `verified`. Tests: `tests/test_repo_verification.py`.
+- **Unregistered GitHub installations (staging F-1):**
+  - ⚠ A push that does not come from a tenant (unknown installation, or none) is queued only if its repository is listed in `PATCHPR_WEBHOOK_ROUTES`; otherwise it is ignored (200, `unregistered_installation` / `repository_not_routed`). Previously any signed push was queued as a platform job on the operator's GitHub App and AI credentials.
+  - Installation events from a tenant's installation revoke trust: `installation` `deleted` rejects all its repositories, `suspend` returns verified ones to pending (the worker re-verifies), `installation_repositories` `removed` rejects the removed ones. Events for unknown installations change nothing.
+  - The worker re-checks ownership when it claims a tenant job, before loading any credential: the tenant must still have the job's installation and a verified repository for it, otherwise the job fails with stage `ownership`.
+  - Tests: `tests/test_f1_installation_ownership.py`. Existing webhook and worker tests now register a verified repository or route first (setup only; no assertion changed).
 - **Tenant-scoped `delivery_id`:** ⚠ `POST /jobs` idempotency keys are private to the caller. Previously a tenant reusing another tenant's key received that tenant's job. No schema change; keys stored before the upgrade do not match new requests. Tests: `tests/test_delivery_id_tenant_scope.py`.
 - **Secrets and AI providers (F8, N1):**
   - Files with sensitive names (`.env*`, keys, credentials) are not used as retry context; context is capped at 8 KB per file and 32 KB in total.

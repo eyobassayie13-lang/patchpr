@@ -12,12 +12,68 @@ from patchpr.api.routes import resolve_job_manager
 from patchpr.api.security.rate_limit import enforce_webhook_rate_limit
 from patchpr.api.security.signatures import verify_github_signature
 from patchpr.models import validate_repo_slug
-from patchpr.storage.repositories import sanitize_text
+from patchpr.storage.repositories import (
+    REPO_VERIFICATION_PENDING,
+    REPO_VERIFICATION_REJECTED,
+    sanitize_text,
+)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 DEFAULT_OPENAPI_FILENAMES = frozenset({"openapi.json", "openapi.yaml", "openapi.yml"})
 _ZERO_SHA = "0" * 40
+
+INSTALLATION_DELETED_MSG = "GitHub App installation was removed; register the repository again after reinstalling."
+INSTALLATION_SUSPENDED_MSG = "GitHub App installation was suspended; ownership will be re-verified."
+REPOSITORY_REMOVED_MSG = "Repository was removed from the GitHub App installation."
+
+
+def _ignored(reason: str, **extra: Any) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ignored", "reason": reason, **extra})
+
+
+def _handle_installation_event(
+    request: Request, event_type: str, payload: dict[str, Any], installation_id: str
+) -> JSONResponse:
+    """Applies GitHub installation lifecycle events to the owning tenant's repositories (F-1).
+
+    Signed by GitHub, so authoritative. Only revocations are applied here; granting trust always
+    goes through the worker's ownership check. Events for installations with no tenant change
+    nothing.
+    """
+    manager = resolve_job_manager(request)
+    tenant = manager.repository.get_tenant_by_installation_id(installation_id) if installation_id else None
+    if tenant is None:
+        return _ignored("unregistered_installation", event=event_type)
+    action = str(payload.get("action") or "")
+    repo = manager.repository
+    tenant_id = str(tenant["id"])
+    changed: int | None = None
+    if event_type == "installation" and action == "deleted":
+        changed = repo.revoke_tenant_repositories(tenant_id, REPO_VERIFICATION_REJECTED, INSTALLATION_DELETED_MSG)
+    elif event_type == "installation" and action == "suspend":
+        changed = repo.revoke_tenant_repositories(
+            tenant_id, REPO_VERIFICATION_PENDING, INSTALLATION_SUSPENDED_MSG, only_verified=True
+        )
+    elif event_type == "installation_repositories" and action == "removed":
+        removed = payload.get("repositories_removed")
+        names = [
+            str(item.get("full_name") or "")
+            for item in (removed if isinstance(removed, list) else [])
+            if isinstance(item, dict)
+        ]
+        changed = repo.revoke_tenant_repositories(
+            tenant_id, REPO_VERIFICATION_REJECTED, REPOSITORY_REMOVED_MSG, full_names=names
+        )
+    if changed is None:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "acknowledged", "event": event_type},
+        )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"status": "revoked", "event": event_type, "action": action, "repositories": changed},
+    )
 
 
 def _resolve_webhook_secret(request: Request) -> str:
@@ -157,10 +213,7 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "pong"})
 
     if event_type in ("installation", "installation_repositories"):
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "acknowledged", "event": event_type},
-        )
+        return _handle_installation_event(request, event_type, payload, installation_id)
 
     if event_type != "push":
         return JSONResponse(
@@ -204,9 +257,15 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             "base_branch": tenant_repo.get("base_branch"),
         }
     else:
+        # No tenant owns this installation (or the push carries none). Such a job would run on the
+        # operator's own GitHub App and AI credentials, so it is accepted only for repositories the
+        # operator listed in PATCHPR_WEBHOOK_ROUTES (F-1). GitHub's signed repository name proves
+        # which account owns the repository; an unlisted repository is never queued.
         routes = _resolve_webhook_routes(request)
-        raw_cfg = routes.get(provider_repo) or {}
-        route_cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+        raw_cfg = routes.get(provider_repo)
+        if not isinstance(raw_cfg, dict):
+            return _ignored("unregistered_installation" if installation_id else "repository_not_routed")
+        route_cfg = raw_cfg
 
     changed_files = _collect_changed_files(payload)
     configured_spec_path = route_cfg.get("spec_path")

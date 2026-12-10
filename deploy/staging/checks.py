@@ -406,10 +406,79 @@ os._exit(137)
            {k: (final or {}).get(k) for k in ("status", "error_stage", "error_message")})
     expect("X-02", "Secret redaction", "Secret in job field redacted after worker processing",
            FAKE_GH_TOKEN not in json.dumps(final or {}), (final or {}).get("test_cmd"))
-    events = job(crash_job).get("events", [])
-    record("R-05", area_r, "Retry limit for jobs that repeatedly crash the worker (poison jobs)", "FAIL",
-           "No attempt counter exists on migration_jobs; an expired lease is reclaimed indefinitely. "
-           f"Events recorded for this job: {[e.get('event_type') or e.get('type') for e in events][:8]}")
+
+    # R-05 (F-4): a job that keeps crashing its worker stops at the retry limit (default 3).
+    compose("stop", "worker")
+    c, b = http("POST", "/jobs", a, {**spec, "test_cmd": "pytest -q", "delivery_id": "poison-1"})
+    poison = b["id"]
+    crash_loop = f"""
+import os, sys
+from patchpr.storage.database import Database
+from patchpr.storage.repositories import JobRepository
+from patchpr.jobs.queue import JobQueue, resolve_max_job_attempts
+db = Database(database_url={DB_URL!r}); q = JobQueue(JobRepository(db))
+j = q.claim_next_job(sys.argv[1], lease_seconds=2, max_attempts=resolve_max_job_attempts())
+print(j.id if j else "none", j.attempts if j else 0, flush=True)
+os._exit(137)
+"""
+    claims = []
+    for i in range(3):
+        out = sh("docker", "run", "--rm", "-i", "--network", NET, "--read-only", "--cap-drop=ALL", IMAGE,
+                 "python", "-", f"crash-{i}", input=crash_loop).stdout.split()
+        claims.append(out)
+        time.sleep(2.5)  # lease expires
+    compose("start", "worker")
+    t0 = time.time()
+
+    def poison_row():  # read from the database: polling the API would spend the shared admin rate limit
+        status, stage, attempts = (psql(
+            f"SELECT status || '|' || coalesce(error_stage, '') || '|' || attempts FROM migration_jobs WHERE id = '{poison}'"
+        ) + "||").split("|")[:3]
+        return {"status": status, "error_stage": stage, "attempts": int(attempts or 0)}
+
+    pj = poison_row()
+    while time.time() - t0 < 60 and pj["status"] in ("queued", "running"):
+        time.sleep(2)
+        pj = poison_row()
+    ok = (pj["status"] == "failed" and pj["error_stage"] == "retry_limit" and pj["attempts"] == 3
+          and [c[1] for c in claims] == ["1", "2", "3"])
+    expect("R-05", area_r, "Job crashing its worker 3 times is failed with retry_limit, not run again (F-4)", ok,
+           {"crash_claims": claims, "status": pj["status"], "error_stage": pj.get("error_stage"), "attempts": pj.get("attempts")})
+    rc, rb = http("POST", f"/jobs/{poison}/retry", a)
+    expect("R-05b", area_r, "Explicit retry refused at the retry limit (F-4)", rc == 409, (rc, rb))
+
+    # R-06 (F-4): reserved tokens survive a crash and reclaim; the dead worker cannot reserve more.
+    compose("stop", "worker")
+    c, b = http("POST", "/jobs", a, {**spec, "test_cmd": "pytest -q", "delivery_id": "ledger-1"})
+    ledger_job = b["id"]
+    ledger_probe = f"""
+import time
+from patchpr.storage.database import Database
+from patchpr.storage.repositories import JobRepository
+from patchpr.jobs.queue import JobQueue
+from patchpr.jobs.token_ledger import JobTokenLedger
+from patchpr.budget import TokenBudget
+db = Database(database_url={DB_URL!r}); repo = JobRepository(db); q = JobQueue(repo)
+first = q.claim_next_job("dies-mid-call", lease_seconds=1, max_attempts=3)
+assert first.id == {ledger_job!r}
+b1 = TokenBudget(32000, used=first.tokens_used, ledger=JobTokenLedger(repo, first.id, first.claim_token))
+cap = b1.output_cap(1000, 8192)            # reserved 9192, then this worker "crashes"
+time.sleep(1.5)
+second = q.claim_next_job("recovers", lease_seconds=60, max_attempts=3)
+b2 = TokenBudget(32000, used=second.tokens_used, ledger=JobTokenLedger(repo, second.id, second.claim_token))
+try:
+    b1.output_cap(100, 100); zombie = "reserved"
+except Exception as e:
+    zombie = type(e).__name__
+print("RESULT", cap, second.tokens_used, b2.remaining, zombie)
+"""
+    out = sh("docker", "run", "--rm", "-i", "--network", NET, "--read-only", "--cap-drop=ALL", IMAGE,
+             "python", "-", input=ledger_probe)
+    res = (out.stdout.strip().split("RESULT")[-1].split() if "RESULT" in out.stdout else [out.stderr[-200:]])
+    expect("R-06", area_r, "Token reservation persists across crash + reclaim; lost-lease worker cannot reserve (F-4)",
+           res == ["8192", "9192", "22808", "TokenBudgetExceededError"], res)
+    http("DELETE", f"/jobs/{ledger_job}", ADMIN)
+    compose("start", "worker")
 
 
 def phase_restarts():
@@ -469,6 +538,8 @@ def phase_rate_limit():
     r = sh("docker", "run", "-d", "--name", "patchpr-staging-api2", "--network", NET, "--env-file", str(env_file),
            "-e", f"DATABASE_URL={DB_URL}", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
            "--cap-drop=ALL", "--security-opt=no-new-privileges:true", IMAGE)
+    if r.returncode != 0:
+        raise RuntimeError(f"second API replica did not start: {r.stderr.strip()[-300:]}")
     t0 = time.time()
     while time.time() - t0 < 60 and not container_state("patchpr-staging-api2").endswith("healthy"):
         time.sleep(2)

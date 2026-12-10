@@ -4,6 +4,46 @@ Date: 2026-12-10 · Assessed commit: `ded0ee0` on `fix/post-remediation-audit` (
 `v0.8.0` → `5c4c198` unchanged) · Scope: assessment and preparation only. Nothing was deployed,
 pushed, tagged or exposed beyond `127.0.0.1`.
 
+## 0. Remediation status (update, same day)
+
+Sections 1-9 are the assessment of `ded0ee0`. F-1 to F-4 were then fixed, each in its own commit
+with regression tests written first; F-5 and the risks R-1 to R-7 are unchanged.
+
+| Finding | Status | Commit | Verified by |
+|---|---|---|---|
+| F-1 untenanted installations run platform jobs | Fixed | `4db2d91` | `tests/test_f1_installation_ownership.py` (17), PostgreSQL race test, staging W-07 |
+| F-2 query strings in access logs; plain-text server logs | Fixed | `c7c18f3` | `tests/test_f2_access_log.py` (6, real `uvicorn` command), staging M-05, X-06 |
+| F-3 raw `test_cmd` stored, in backups and PR body | Fixed for new jobs; stored rows redacted by migration `0010` | `09deb3a` | `tests/test_f3_test_cmd_secrets.py` (35), PostgreSQL migration test, staging X-01, X-04 |
+| F-4 unlimited retries; budget reset per claim | Fixed | `4ba15c6` | `tests/test_f4_retry_and_token_budget.py` (15), PostgreSQL concurrency tests, staging R-05, R-06 |
+| F-5 `/docs`, `/redoc`, `/openapi.json` unauthenticated | Open (low) | — | — |
+
+Staging harness: `34de7d0` (no longer able to touch other Compose projects or the real
+`deploy/*.env`), `230df2e` and the harness commit after `4ba15c6` (live R-05/R-06).
+
+Staging verification after all fixes (fresh stack, same harness plus live R-05/R-05b/R-06):
+**57 PASS · 0 FAIL · 2 BLOCKED (V-03, K-02: no test GitHub App / AI keys) · 1 RISK (X-05) · 1 INFO**,
+nothing left running afterwards. Per-commit runs: before fixes 50/5; after F-1 51/4; after F-2
+53/2; after F-3 54/1.
+
+New finding while testing (not fixed; outside F-1 to F-4):
+
+| ID | Sev. | Finding | Recommendation |
+|---|---|---|---|
+| N-1 | Medium | The PostgreSQL pool (`PATCHPR_DB_POOL_MAX`, default 10 per process) raises `PoolError` at once when exhausted instead of waiting. The API runs synchronous endpoints on up to 40 threads, so more than 10 concurrent database requests on one replica can fail with 500. Found when a concurrency test exceeded the pool. | Make connection checkout wait with a timeout (bounded semaphore), or size the pool to the API thread limit; load-test before any real traffic. |
+
+Residual limits of the fixes:
+- F-1: jobs queued **before** the upgrade by an untenanted installation are not re-checked by the
+  worker (it cannot see `PATCHPR_WEBHOOK_ROUTES`); drain or inspect the queue before upgrading.
+  Platform webhook jobs for routed repositories still use platform credentials by design.
+- F-2: redaction stays best-effort for free-text log messages; query strings are removed from URLs
+  in every line, and request logs never contain query values. Reverse-proxy logs are outside the app.
+- F-3: credential detection in `test_cmd` is best-effort (an opaque value passed positionally or
+  under an innocuous flag is not recognised). Older backups still contain whatever was stored;
+  rotate any credential ever placed in a test command.
+- F-4: a provider call that times out keeps its full reservation (prompt + output cap), so flaky
+  networks can exhaust a budget sooner than real usage would. `PATCHPR_JOB_MAX_ATTEMPTS` must be
+  set to the same value for API and worker.
+
 ## 1. Verdict
 
 **Ready for a private staging deployment with fake or test-only credentials, on a dedicated host,
@@ -213,9 +253,10 @@ scan missed logs discarded by `compose down`, so they are now saved first.
 |---|---|---|---|
 | B-1 | No test GitHub App / test org | V-03 live verification, clone/push/PR end-to-end, App-key file permissions | Private test App + test org + throwaway repos (owner action) |
 | B-2 | No test AI provider keys | K-02 live token-budget enforcement, full migration run | Spend-capped test keys (owner action) |
-| B-3 | F-1 untenanted installations run as platform jobs | Any App installable outside the test org; any platform AI key | Code fix (needs your approval; this task excluded changes) |
-| B-4 | F-4 no retry limit; budget resets per claim | Real AI keys on staging without spend risk | Code fix + additive migration |
-| B-5 | F-2 / F-3 secrets in access logs and in `test_cmd` at rest | Shipping logs or backups anywhere | Code/config fix |
+| ~~B-3~~ | F-1 untenanted installations run as platform jobs | — | Resolved in `4db2d91` |
+| ~~B-4~~ | F-4 no retry limit; budget resets per claim | — | Resolved in `4ba15c6` |
+| ~~B-5~~ | F-2 / F-3 secrets in access logs and in `test_cmd` at rest | Old backups only (see section 0) | Resolved in `c7c18f3`, `09deb3a` |
+| B-9 | N-1 connection pool fails fast under concurrency | Any load beyond a handful of concurrent requests | Code change (section 0) and a load test |
 | B-6 | No image vulnerability scan | Image sign-off | Install a scanner (e.g. Trivy); a change outside the repo, so not done |
 | B-7 | Webhook delivery path undecided | Live GitHub-originated webhooks | Decision: replay, relay or tunnel |
 | B-8 | Dedicated staging host not provisioned | Any non-laptop staging | Infrastructure (owner action) |

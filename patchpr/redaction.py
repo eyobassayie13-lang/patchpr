@@ -11,6 +11,7 @@ so reporting a redaction cannot itself leak the secret.
 
 import os
 import re
+import shlex
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -257,6 +258,62 @@ def redact_text(text: str, known_values: Iterable[str] = ()) -> tuple[str, Count
 def redact_for_llm(text: str, known_values: Iterable[str] = ()) -> str:
     """Convenience wrapper returning only the redacted text."""
     return redact_text(text, known_values)[0]
+
+
+# Flags whose value is a location or a reference, not the secret itself (`--token-file x`).
+_REFERENCE_FLAG_SUFFIXES = ("file", "path", "dir", "env", "var", "name")
+_AUTH_SCHEMES = frozenset({"bearer", "basic", "token"})
+
+
+def _is_literal_secret_value(value: str) -> bool:
+    cleaned = value.strip().strip("'\"")
+    return (
+        len(cleaned) >= 3
+        and cleaned != "[REDACTED]"
+        and not cleaned.startswith("$")  # an environment variable reference, not a value
+        and cleaned.lower() not in _NON_SECRET_LITERALS
+    )
+
+
+def redact_command_secrets(cmd: str) -> str:
+    """Redacts credentials from a command line (F-3): everything redact_for_llm detects, plus
+    literal values of secret-named flags (`--api-key X`, `--password=X`) and `Bearer X` / `Basic X`.
+
+    Best-effort like all content redaction: an opaque value passed positionally or under an
+    innocuous flag name is not recognisable.
+    """
+    if not cmd:
+        return cmd
+    text = redact_for_llm(cmd)
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    words = [w for token in tokens for w in token.split()]  # "Authorization: Bearer X" is one token
+    found: list[str] = []
+    for i, word in enumerate(words):
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if word.lower() in _AUTH_SCHEMES and i > 0 and words[i - 1].lower().rstrip(":") == "authorization":
+            if _is_literal_secret_value(nxt):
+                found.append(nxt)
+            continue
+        if not word.startswith("-"):
+            continue
+        name, eq, value = word.lstrip("-").partition("=")
+        segments = name.lower().replace("_", "-").split("-")
+        if not name or not is_secret_name(name) or segments[-1] in _REFERENCE_FLAG_SUFFIXES:
+            continue
+        candidate = value if eq else ("" if nxt.startswith("-") else nxt)
+        if _is_literal_secret_value(candidate):
+            found.append(candidate.strip().strip("'\""))
+    for value in sorted(set(found), key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return text
+
+
+def command_contains_secret(cmd: str | None) -> bool:
+    """True if redact_command_secrets would change cmd."""
+    return bool(cmd) and redact_command_secrets(cmd) != cmd
 
 
 def collect_secret_values(text: str) -> set[str]:

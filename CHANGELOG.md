@@ -21,6 +21,11 @@ labelled as such.
 - **Repository ownership (F6):**
   - ⚠ Registration checks that `full_name` and `target_repo` belong to the tenant's installation: 403 if not, 503 if GitHub is unreachable (fail closed).
   - ⚠ The check runs in the worker, not the API: `POST /tenants/{id}/repositories` returns 202 with `verification_status: pending`; the worker marks it `verified` or `rejected`, and only verified repositories accept jobs and webhooks. The API no longer needs or holds the GitHub App private key. Migration `0008` (additive) adds the verification columns; existing rows default to `verified`. Tests: `tests/test_repo_verification.py`.
+- **Credentials in `test_cmd` (staging F-3):**
+  - ⚠ `POST /jobs` returns 422 when `test_cmd` contains a credential (token formats, URL passwords, `--api-key X` / `--password=X` style flags, `Authorization: Bearer X`); the response does not echo the value. The storage layer refuses it too, for any caller. `test_cmd` runs in a sandbox with no network and no secrets, so it never needs one; previously it was redacted in responses only, but stored raw (and therefore in backups) and written into the pull request description.
+  - Migration `0010_redact_stored_test_cmd_credentials` redacts such values in existing rows (data only; rows stay loadable). Copies in older backups are not changed: rotate any credential that was ever put in a test command.
+  - Detection is best-effort: an opaque value passed positionally or under an innocuous flag name is not recognised.
+  - Tests: `tests/test_f3_test_cmd_secrets.py`.
 - **Credentials in request logs (staging F-2):**
   - uvicorn's access log, which wrote full request targets including query strings, is disabled (by the app and with `--no-access-log` in the service image). Each request is logged once as JSON on `patchpr.access`: method, route template, status, duration, client, path without query (matched routes only; length otherwise), and the names of declared query parameters (others as `[other]`); values are never logged.
   - uvicorn's server messages go through the JSON, redacting formatter. Every log line has query strings and fragments stripped from URLs (`?[query removed]`), and `httpx`/`httpcore` request lines (outbound URLs, e.g. signed spec URLs) are no longer logged at INFO.

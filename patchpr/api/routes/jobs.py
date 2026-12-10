@@ -19,6 +19,7 @@ from patchpr.models import (
     validate_repo_slug,
     validate_verification_command,
 )
+from patchpr.redaction import command_contains_secret
 from patchpr.storage.repositories import (
     InvalidJobTransitionError,
     JobNotFoundError,
@@ -30,6 +31,12 @@ router = APIRouter(
     prefix="/jobs",
     tags=["jobs"],
     dependencies=[Depends(require_rate_limit)],
+)
+
+TEST_CMD_CREDENTIAL_MSG = (
+    "test_cmd must not contain credentials (tokens, passwords, keys, Authorization headers or URL "
+    "passwords). It runs in a sandbox with no network and no secrets, so it never needs one; it is "
+    "stored and shown in the pull request description."
 )
 
 
@@ -197,6 +204,9 @@ def create_job(
     auth: AuthContext = Depends(require_rate_limit),
 ) -> MigrationJob:
     """Explicitly enqueues a migration job without executing it in the HTTP request."""
+    if body.test_cmd is not None and command_contains_secret(body.test_cmd):
+        # Checked here, not in a field validator, so the 422 never echoes the value back (F-3).
+        raise HTTPException(status_code=422, detail=TEST_CMD_CREDENTIAL_MSG)
     manager = resolve_job_manager(request)
     tenant_id: Optional[str] = None
     installation_id: Optional[str] = None

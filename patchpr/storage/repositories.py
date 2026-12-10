@@ -371,6 +371,14 @@ class JobRepository:
         validated_test_cmd = (
             validate_verification_command(test_cmd) if test_cmd is not None else None
         )
+        if validated_test_cmd is not None:
+            from patchpr.redaction import (
+                command_contains_secret,  # lazy: avoids an import cycle
+            )
+
+            if command_contains_secret(validated_test_cmd):
+                # Never persisted: it would sit in every backup and the PR description (F-3).
+                raise ValueError("test_cmd must not contain credentials")
 
         safe_old_spec = sanitize_text(old_spec_source) or ""
         safe_new_spec = sanitize_text(new_spec_source) or ""

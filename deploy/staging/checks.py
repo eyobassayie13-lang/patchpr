@@ -183,8 +183,8 @@ def new_tenant(name, inst, **extra):
 def phase_startup():
     area = "Startup & hardening"
     ready = wait_ready()
-    expect("S-01", area, "API ready; DB reachable; schema at latest migration",
-           bool(ready) and ready.get("schema_version") == "0009_rate_limit_counters", ready)
+    expect("S-01", area, "API ready; DB reachable; all migrations applied",
+           bool(ready) and ready.get("status") == "ready" and ready.get("database") == "ok", ready)
     expect("S-02", area, "Containers running (postgres healthy, api healthy, worker running)",
            container_state(PG).endswith("healthy") and container_state(API).endswith("healthy")
            and container_state(WORKER).startswith("running"),

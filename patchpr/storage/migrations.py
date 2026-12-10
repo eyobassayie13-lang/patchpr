@@ -337,6 +337,23 @@ def _apply_0009_rate_limit_counters(tx: Transaction, backend: str) -> None:
     )
 
 
+def _apply_0010_redact_stored_test_cmd_credentials(tx: Transaction, backend: str) -> None:
+    """Redacts credentials from test_cmd values stored before they were refused at job creation (F-3).
+
+    Data-only and idempotent: matched values become "[REDACTED]", which keeps every row loadable
+    (the command allowlist still accepts it). Copies already in older database backups are not
+    affected; rotate any credential that was ever placed in a test command.
+    """
+    from patchpr.redaction import redact_command_secrets  # lazy: avoids an import cycle
+
+    rows = tx.fetchall("SELECT id, test_cmd FROM migration_jobs WHERE test_cmd IS NOT NULL")
+    for row in rows:
+        original = str(row["test_cmd"])
+        redacted = redact_command_secrets(original)
+        if redacted != original:
+            tx.execute("UPDATE migration_jobs SET test_cmd = ? WHERE id = ?", (redacted, row["id"]))
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -382,6 +399,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0009_rate_limit_counters",
         description="Add shared rate_limit_counters table for multi-replica API rate limiting",
         apply=_apply_0009_rate_limit_counters,
+    ),
+    SchemaMigration(
+        version="0010_redact_stored_test_cmd_credentials",
+        description="Redact credentials from test_cmd values stored before they were refused (F-3)",
+        apply=_apply_0010_redact_stored_test_cmd_credentials,
     ),
 )
 

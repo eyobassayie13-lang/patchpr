@@ -84,19 +84,51 @@ def test_inferred_field_rename_requires_review_and_plain_removal_does_not():
     assert removed and not any(c.requires_review for c in removed)
 
 
-def test_live_demo_is_needs_review_under_strict_policy(tmp_path: Path):
-    """live_demo moves createCharge -> createPayment (no operationId match): human review."""
+LIVE_DEMO = Path(__file__).resolve().parent.parent / "examples" / "live_demo"
+
+
+def test_inferred_move_is_needs_review_under_strict_policy(tmp_path: Path):
+    """The live_demo move with a different operationId (createCharge -> createPayment) has no
+    deterministic match: every change derived from it needs human review and no AI call is made."""
+    import json
     import shutil
 
     from patchpr.pipeline import run_pipeline
 
-    demo = Path(__file__).resolve().parent.parent / "examples" / "live_demo"
     repo = tmp_path / "repo"
-    shutil.copytree(demo / "client_repo", repo, ignore=shutil.ignore_patterns("__pycache__"))
-    result = run_pipeline(demo / "openapi_v1.json", demo / "openapi_v2.json", repo, sandbox_mode="local",
+    shutil.copytree(LIVE_DEMO / "client_repo", repo, ignore=shutil.ignore_patterns("__pycache__"))
+    inferred = json.loads((LIVE_DEMO / "openapi_v2.json").read_text(encoding="utf-8"))
+    inferred["paths"]["/v2/payments"]["post"]["operationId"] = "createPayment"
+    new_spec = tmp_path / "openapi_v2_inferred.json"
+    new_spec.write_text(json.dumps(inferred), encoding="utf-8")
+    result = run_pipeline(LIVE_DEMO / "openapi_v1.json", new_spec, repo, sandbox_mode="local",
                           client=lambda prompt: pytest.fail("no AI call when every change needs review"))
     assert result.outcome == MigrationOutcome.NEEDS_REVIEW
-    assert all(c.requires_review for c in result.changes)
+    assert result.changes and all(c.requires_review for c in result.changes)
+
+
+def test_live_demo_is_an_unattended_breaking_change(tmp_path: Path):
+    """E-1: live_demo is a deterministic breaking change (same operationId, no inferred renames),
+    so it can reach a PR unattended, and its client test fails until the client is migrated."""
+    import shutil
+    import subprocess
+    import sys
+
+    from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
+
+    old, _ = load_spec_with_sha256(LIVE_DEMO / "openapi_v1.json")
+    new, _ = load_spec_with_sha256(LIVE_DEMO / "openapi_v2.json")
+    changes = diff_openapi_specs(old, new)
+    assert changes and not any(c.requires_review for c in changes)
+    assert {c.change_type for c in changes} == {
+        ChangeType.ENDPOINT_REMOVED, ChangeType.REQUEST_FIELD_REMOVED, ChangeType.REQUIRED_REQUEST_FIELD_ADDED,
+    }
+
+    repo = tmp_path / "client"
+    shutil.copytree(LIVE_DEMO / "client_repo", repo, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    v1 = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=repo,
+                        capture_output=True, text=True, timeout=120, check=False)
+    assert v1.returncode == 1, v1.stdout[-500:]  # the v1 client fails the v2 contract test
 
 
 # --- locator --------------------------------------------------------------------------------------

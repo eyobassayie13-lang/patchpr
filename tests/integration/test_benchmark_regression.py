@@ -56,25 +56,25 @@ def test_benchmark_time_multiplier_resolution(monkeypatch: pytest.MonkeyPatch):
     ),
     # Phase 4 changed expectations (strict differ + JavaScript support):
     # - expected_review is new: changes inferred without an operationId match or by field-name
-    #   similarity are requires_review. live_demo's v1 createCharge -> v2 createPayment move has no
-    #   matching operationId, so the move and all 5 changes derived from it need review (6/6);
-    #   ts_demo's 2 field renames are inferred (2/3); stripe_demo has no inferred changes (0/8).
+    #   similarity are requires_review. ts_demo's 2 field renames are inferred (2/3); stripe_demo
+    #   has no inferred changes (0/8).
+    # - E-1 (Staging Milestone 2): live_demo's v2 keeps operationId createCharge and renames no
+    #   fields, so its move is deterministic and none of its 4 changes needs review (0/4). The
+    #   inferred-move case is covered by test_inferred_move_is_needs_review_under_strict_policy.
     # - ts_demo targets 5 -> 6: tests/client.test.mjs is now parsed (.mjs support) and is found as
     #   a caller of the affected client, exactly as Python test files already were.
     [
         (
             "live_demo",
-            6,
+            4,
             3,
             {"checkout.py", "client.py", "test_checkout.py"},
             {
                 ChangeType.ENDPOINT_REMOVED,
                 ChangeType.REQUEST_FIELD_REMOVED,
-                ChangeType.REQUEST_FIELD_RENAMED,
                 ChangeType.REQUIRED_REQUEST_FIELD_ADDED,
-                ChangeType.RESPONSE_FIELD_RENAMED,
             },
-            6,
+            0,
         ),
         (
             "ts_demo",

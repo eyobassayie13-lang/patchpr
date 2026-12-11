@@ -452,6 +452,26 @@ def _collect_module_aliases(root: Any, source_bytes: bytes, lang: str) -> set[st
     return aliases
 
 
+def _collect_import_renames(root: Any, source_bytes: bytes, lang: str) -> dict[str, str]:
+    """Local names bound by renaming imports, mapped to the imported name (L-1):
+    `from mod import func as f` (Python) and `import { func as f } from "./mod"` (TS/JS)."""
+    renames: dict[str, str] = {}
+    for n in _walk_tree(root):
+        if lang == "python":
+            if n.type != "import_from_statement":
+                continue
+            for c in n.children[3:]:
+                if c.type == "aliased_import":
+                    name, alias = c.child_by_field_name("name"), c.child_by_field_name("alias")
+                    if name is not None and alias is not None:
+                        renames[_node_text(alias, source_bytes)] = _node_text(name, source_bytes).split(".")[-1]
+        elif n.type == "import_specifier":
+            name, alias = n.child_by_field_name("name"), n.child_by_field_name("alias")
+            if name is not None and alias is not None:
+                renames[_node_text(alias, source_bytes)] = _node_text(name, source_bytes)
+    return renames
+
+
 def _call_target(node: Any, source_bytes: bytes, lang: str) -> tuple[Optional[str], Optional[str]]:
     """Returns (called_name, receiver_text) for a call; receiver is None for bare calls."""
     fn = node.child_by_field_name("function")
@@ -570,6 +590,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
     parsed_files: list[tuple[str, Lang, bytes, Any, str]] = []
     file_consts: dict[str, dict[str, str]] = {}
     file_aliases: dict[str, set[str]] = {}
+    file_renames: dict[str, dict[str, str]] = {}
     symbol_kinds: dict[str, set[str]] = defaultdict(set)
 
     for root, dirs, files in os.walk(repo_dir):
@@ -594,6 +615,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             parsed_files.append((rel_path, lang, source_bytes, tree, imports_header))
             file_consts[rel_path] = _collect_string_constants(tree.root_node, source_bytes, lang)
             file_aliases[rel_path] = _collect_module_aliases(tree.root_node, source_bytes, lang)
+            file_renames[rel_path] = _collect_import_renames(tree.root_node, source_bytes, lang)
             for name, kinds in _collect_symbol_kinds(tree.root_node, source_bytes, lang).items():
                 symbol_kinds[name].update(kinds)
 
@@ -819,11 +841,14 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
 
         for rel_path, lang, source_bytes, tree, imports_header in parsed_files:
             aliases = file_aliases[rel_path]
+            renames = file_renames[rel_path]
             call_type = "call" if lang == "python" else "call_expression"
             for node in _walk_tree(tree.root_node):
                 referenced: Optional[str] = None
                 if node.type == call_type:
                     called, receiver = _call_target(node, source_bytes, lang)
+                    if called and receiver is None and called not in symbols_to_search:
+                        called = renames.get(called, called)  # `from m import f as g; g()` (L-1)
                     if (
                         called
                         and called in symbols_to_search

@@ -8,23 +8,23 @@
   "paths": {
     "/v2/payments": {
       "post": {
-        "operationId": "createPayment",
-        "summary": "Create a payment",
+        "operationId": "createCharge",
+        "summary": "Create a charge",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["payer_id", "amount_cents", "currency", "idempotency_key"],
+                "required": ["payer", "amount_cents", "currency", "idempotency_key"],
                 "properties": {
-                  "payer_id": {
+                  "payer": {
                     "type": "string",
-                    "description": "Unique customer or payer ID"
+                    "description": "Payer identifier"
                   },
                   "amount_cents": {
                     "type": "integer",
-                    "description": "Payment amount in cents"
+                    "description": "Charge amount in cents"
                   },
                   "currency": {
                     "type": "string",
@@ -32,7 +32,7 @@
                   },
                   "idempotency_key": {
                     "type": "string",
-                    "description": "Unique UUID for idempotency"
+                    "description": "Unique key that makes retries safe"
                   }
                 }
               }
@@ -41,20 +41,20 @@
         },
         "responses": {
           "200": {
-            "description": "Payment processed successfully",
+            "description": "Charge created successfully",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["payment_id", "status"],
+                  "required": ["charge_id", "status"],
                   "properties": {
-                    "payment_id": {
+                    "charge_id": {
                       "type": "string",
-                      "description": "Unique identifier for the payment"
+                      "description": "Unique identifier for the charge"
                     },
                     "status": {
                       "type": "string",
-                      "description": "Status of the payment"
+                      "description": "Status of the charge"
                     }
                   }
                 }

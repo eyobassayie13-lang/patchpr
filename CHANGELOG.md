@@ -63,6 +63,10 @@ labelled as such.
 - **Tenant cost and sandbox limits:** ⚠ `max_tokens_per_job` is enforced on every AI call of a tenant job (retries and fallbacks included; exhausted budget ends `needs_review`, stage `token_budget`). ⚠ Workers refuse tenant jobs unless running in the Docker sandbox. Tests: `tests/test_token_budget_and_tenant_sandbox.py`.
 
 ### Fixed
+- **Token budget with reasoning models (Staging Milestone 2, Finding B):** ⚠ calls to reasoning models (`openai/gpt-oss-*`, `qwen/qwen3*`) are sent only when the job budget leaves prompt + 2048 output tokens (other models: 256); otherwise the job stops at stage `token_budget` with no provider call. A budget-clamped Groq request rejected with "max completion tokens reached" also ends as `token_budget` instead of `migration` (the reservation is refunded, as for other provider errors). Tests: `tests/test_m2_finding_b_reasoning_budget.py`.
+- **Locator: renamed imports (L-1):** calls through `from mod import func as f` (Python) and `import { func as f }` (TS/JS) are located. Tests: `tests/test_differ_locator_accuracy.py`.
+- **`examples/live_demo` (E-1):** v2 is now a deterministic breaking change (same `operationId`, no inferred renames), so the demo can be migrated unattended; the inferred-move review case remains as a unit test.
+- **Staging teardown (H-1):** `deploy/staging/down.sh` and `checks.py` remove the restore helper with its anonymous volume (`docker rm -fv`).
 - **Atomic apply (F7, N3):** `--apply` is all-or-nothing, and failed writes are rolled back. Tests: `tests/test_atomic_apply.py`.
 - **Verification correctness (F1):**
   - ⚠ Zero-edit and comment- or whitespace-only patches are `needs_review` (`no_effective_change`), not `verified`.

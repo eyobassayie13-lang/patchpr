@@ -91,13 +91,14 @@ def test_spent_budget_blocks_the_call_before_anything_is_sent(provider: Provider
 def test_budget_applies_across_retries_and_fallback_models(provider: Provider):
     """Failing calls with fallbacks must not escape the budget either."""
     provider.status = 503
-    creds = _creds(2000)
+    # The default Groq chain is reasoning models: the budget must fit prompt + 2048 (Finding B).
+    creds = _creds(4000)
     prompt = "p" * 3000  # ~1000 tokens estimated per attempt
     with pytest.raises(httpx.HTTPStatusError):
         _invoke_groq(prompt, creds=creds)
     assert len(provider.bodies) >= 1
     for body in provider.bodies:
-        assert body["max_tokens"] <= 2000
+        assert body["max_tokens"] <= 4000
 
 
 def test_estimate_is_charged_when_provider_reports_no_usage(provider: Provider):

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -650,8 +651,9 @@ def test_automation_defaults_to_docker_and_fails_closed(
 
     # 1. Verify Dockerfile.sandbox pins base images and all runtime packages
     dockerfile = Path("docker/Dockerfile.sandbox").read_text(encoding="utf-8")
-    assert "FROM node:22.12.0-bookworm-slim AS node_runtime" in dockerfile
-    assert "FROM python:3.12.8-slim-bookworm" in dockerfile
+    # Pinned by tag and digest since 0b6283e (base-image bump, PR #1).
+    assert re.search(r"^FROM node:22\.24\.0-bookworm-slim@sha256:[0-9a-f]{64} AS node_runtime$", dockerfile, re.MULTILINE)
+    assert re.search(r"^FROM python:3\.12\.16-slim-bookworm@sha256:[0-9a-f]{64}$", dockerfile, re.MULTILINE)
     assert "typescript@5.9.3" in dockerfile
     assert "pytest==8.3.4" in dockerfile
     assert "httpx==0.28.1" in dockerfile

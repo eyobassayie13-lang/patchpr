@@ -16,6 +16,11 @@ from typing import Any
 # English and code; 3 over-estimates on purpose so estimates err towards stopping early.
 _CHARS_PER_TOKEN = 3
 MIN_OUTPUT_TOKENS = 256
+# Reasoning models spend hidden reasoning tokens out of the same max_tokens as the answer: with a
+# small cap they run out mid-reasoning and the provider rejects the request (Groq: HTTP 400
+# "max completion tokens reached"). Below this floor such a call is refused before it is sent.
+REASONING_MIN_OUTPUT_TOKENS = 2048
+_REASONING_MODEL_PREFIXES = ("openai/gpt-oss-", "qwen/qwen3")
 
 
 class TokenBudgetExceededError(RuntimeError):
@@ -31,6 +36,12 @@ class TokenBudgetExceededError(RuntimeError):
 
 def estimate_tokens(text: str) -> int:
     return math.ceil(len(text or "") / _CHARS_PER_TOKEN)
+
+
+def min_output_tokens(model: str | None) -> int:
+    """Smallest output cap worth sending to this model (larger for reasoning models)."""
+    name = (model or "").strip().lower()
+    return REASONING_MIN_OUTPUT_TOKENS if name.startswith(_REASONING_MODEL_PREFIXES) else MIN_OUTPUT_TOKENS
 
 
 class TokenBudget:
@@ -67,14 +78,15 @@ class TokenBudget:
         with self._lock:
             return max(0, self.limit - self._used)
 
-    def output_cap(self, prompt_tokens: int, requested_output: int) -> int:
+    def output_cap(self, prompt_tokens: int, requested_output: int, *, min_output: int = MIN_OUTPUT_TOKENS) -> int:
         """Reserves a request with this prompt and returns its max output tokens, or raises if the
-        prompt plus a minimal useful answer no longer fits."""
+        prompt plus a minimal useful answer (`min_output`, see min_output_tokens()) no longer fits."""
         self._pending.amount = None  # an unsettled earlier reservation stays charged
+        floor = max(MIN_OUTPUT_TOKENS, int(min_output))
         with self._lock:
             available = self.limit - self._used - prompt_tokens
-            if available < MIN_OUTPUT_TOKENS:
-                raise TokenBudgetExceededError(self.limit, self._used, prompt_tokens + MIN_OUTPUT_TOKENS)
+            if available < floor:
+                raise TokenBudgetExceededError(self.limit, self._used, prompt_tokens + floor)
             cap = min(requested_output, available)
             amount = max(0, int(prompt_tokens)) + cap
             if self._ledger is None:

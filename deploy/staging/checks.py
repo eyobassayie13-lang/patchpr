@@ -633,7 +633,7 @@ print("stored"); db.close()
     plain_in_dump = FAKE_PROVIDER_KEY.encode() in dump.read_bytes()
     expect("B-01", area, "pg_dump succeeds; BYOK key is not in plaintext in the backup",
            r.returncode == 0 and dump.stat().st_size > 0 and not plain_in_dump, {"bytes": dump.stat().st_size, "plaintext_key_in_dump": plain_in_dump})
-    sh("docker", "rm", "-f", "patchpr-staging-restore")
+    sh("docker", "rm", "-fv", "patchpr-staging-restore")
     pw = os.environ["POSTGRES_PASSWORD"]
     sh("docker", "run", "-d", "--name", "patchpr-staging-restore", "--network", NET, "-e", f"POSTGRES_PASSWORD={pw}",
        "-e", "POSTGRES_USER=patchpr", "-e", "POSTGRES_DB=patchpr", "postgres:16-alpine", check=True)
@@ -682,7 +682,7 @@ db.close()
            [l for l in out.splitlines() if l.startswith(("DECRYPT", "READY"))])
     expect("B-04", area, "Restored keys are useless with a different master key (key loss = data loss)",
            "WRONG_KEY_FAILS" in out, [l for l in out.splitlines() if l.startswith("WRONG")])
-    sh("docker", "rm", "-f", "patchpr-staging-restore")
+    sh("docker", "rm", "-fv", "patchpr-staging-restore")
     dump.unlink()
 
 

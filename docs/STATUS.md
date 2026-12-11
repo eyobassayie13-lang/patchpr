@@ -1,7 +1,12 @@
 # PatchPR — Project Status
 
-**As of:** 2026-12-10 · **Branch:** `master` (fast-forwarded from `fix/post-remediation-audit`) ·
-**Version:** `0.9.0.dev0`, unreleased (last release tag `v0.8.0` → `5c4c198`, unchanged)
+**As of:** 2026-12-12 · **Branch:** `chore/bump-base-images` (`0b6283e`, base-image bump on top of
+`master` `9e14ad1`; not merged yet) · **Version:** `0.9.0.dev0`, unreleased (last release tag
+`v0.8.0` → `5c4c198`, unchanged)
+
+**Staging Milestone 2 (live test GitHub App + Groq key, dedicated VM) is done:** V-03, a real PR,
+K-02 (pre-call scope) and revocation pass; one new medium finding (B) must be fixed before beta.
+Details: `docs/staging-readiness.md` section 0a.
 
 ## Bottom line: are we ready for SaaS?
 
@@ -12,8 +17,8 @@
 | Stage | Ready? | What stands in the way |
 |---|---|---|
 | Private staging, fake credentials, local or dedicated host | **Yes** | Nothing. Verified: 57 PASS, 0 FAIL on a live stack |
-| Private staging with a real **test** GitHub App + test AI keys | **Yes, once you create them** | B-1, B-2, B-7 below (owner actions, not code) |
-| Closed beta (a few trusted tenants, no SLA) | **Not yet** | The live end-to-end run above, image scan, dedicated worker host, backups, basic alerting |
+| Private staging with a real **test** GitHub App + test AI keys | **Yes, verified 2026-12-11/12** | Webhooks from GitHub still untested (B-7) |
+| Closed beta (a few trusted tenants, no SLA) | **Not yet** | Finding B, merge `0b6283e`, webhook path (B-7), backups, basic alerting |
 | Public / paying SaaS | **No** | Everything in "Not code" below, plus a load test and an external penetration test |
 
 All security findings from the staging assessment that could be fixed in code are fixed (F-1 to
@@ -25,12 +30,14 @@ cannot be done from this repository.
 | Control | Status | Evidence |
 |---|---|---|
 | Tenant isolation (API, keys, repos, jobs) | Done | Unit + staging T-01/T-02 |
-| Repository ownership verified by the worker; API holds no GitHub App key | Done | Staging V-01..V-03a, S-06/S-07 |
+| Repository ownership verified by the worker; API holds no GitHub App key | Done | Staging V-01..V-03a, S-06/S-07; live V-03 (Milestone 2) |
+| End-to-end migration opens a real PR (App bot, client code only, sandbox tests pass) | Done | Milestone 2 PR.1–PR.6, PR.8 |
+| Removing a repo from the installation stops jobs before any AI call | Done | Milestone 2 RV.2/RV.3 |
 | Only tenants or explicitly routed repos can trigger work (F-1) | Done | 17 tests + staging W-07 |
 | Installation removal/suspension revokes repositories; worker re-checks ownership before using credentials | Done | F-1 tests incl. races (SQLite + PostgreSQL) |
 | Webhook HMAC auth and redelivery dedupe | Done | Staging W-01..W-06 |
 | Docker sandbox: non-root, no network, read-only, no secrets | Done | Staging D-01..D-04, docker-live tests |
-| Per-tenant token budget, persisted across retries and crashes (F-4) | Done | 15 tests + PostgreSQL + staging R-06 |
+| Per-tenant token budget, persisted across retries and crashes (F-4) | Done (pre-call refusal verified live; mid-run stop with reasoning models: Finding B) | 15 tests + PostgreSQL + staging R-06 + live K-02 |
 | Bounded retries; crash-looping jobs stop (F-4) | Done | Staging R-05/R-05b |
 | Shared rate limits across API replicas | Done | Staging L-01..L-03 |
 | No credentials in request logs; JSON logs everywhere (F-2) | Done | Real-`uvicorn` tests + staging M-05/X-06 |
@@ -50,11 +57,10 @@ findings (823, baseline 825).
 
 | # | Item | Why it matters |
 |---|---|---|
-| B-1 | Create a **private test GitHub App** and a test organization with throwaway repos | Ownership checks, clone, push and PR creation have never run against real GitHub |
-| B-2 | Get **spend-capped test AI keys** (Groq/Gemini) | Token budgets are proven with mocks only, not with a real provider |
 | B-7 | Decide how GitHub webhooks reach a private staging API (replay / relay / tunnel) | Live GitHub-originated webhooks are untested |
-| B-6 | Run an **image vulnerability scan** (e.g. Trivy) on both images | Base images are pinned by tag from 2024–2025; CVEs unknown |
-| B-8 | Provision a **dedicated worker host/VM** | The worker's Docker access is root-equivalent on its host |
+
+Done in Milestone 2: B-1 (test App + org), B-2 (Groq key; Gemini untested), B-6 (Trivy: see RA-1,
+RA-2 below), B-8 (dedicated VM).
 
 ### Remaining code / config risks (known, accepted for staging)
 
@@ -68,6 +74,11 @@ findings (823, baseline 825).
 | — | Medium | Sandboxes are ordinary containers, not VMs; consider gVisor/Kata for untrusted tenant code |
 | — | Low | F-4 over-counts tokens when a provider call times out (budget may run out early on flaky networks) |
 | — | Low | Untenanted jobs queued before this upgrade are not re-checked; drain the queue before upgrading |
+| B | Medium | With reasoning models a tight token budget ends in provider `400` (`error_stage` `migration`) instead of `token_budget`; fix before beta |
+| RA-1 | Medium | Sandbox: npm-bundled `tar` 7.5.22 (22 HIGH, no npm release fixes it); risk-accepted until 2027-01-10 / before beta |
+| RA-2 | Low | `postgres:16-alpine` `gosu` Go stdlib CVEs (not reachable); risk-accepted until 2027-01-10 / before beta |
+| L-1 | Low | Locator misses calls through aliased imports; test files become AI edit targets |
+| E-1 / H-1 | Low | `examples/live_demo` cannot reach `pr_created` unattended; `down.sh` leaves the restore helper's volume |
 
 ### Not code (required before any public SaaS)
 
@@ -82,11 +93,9 @@ findings (823, baseline 825).
 
 ## Recommended next steps, in order
 
-1. B-8 + B-6: provision the worker VM and scan the images.
-2. B-1 + B-2 + B-7: create the test GitHub App, test org and capped AI keys; pick the webhook path.
-3. Run `deploy/staging/` on that host with the test credentials and complete the two blocked
-   checks (V-03 live ownership verification, K-02 live token budget), plus one real
-   end-to-end migration that opens a PR in a test repo.
+1. Done (Milestone 2): VM, image scan, test App and keys, V-03, K-02 (pre-call), live PR, revocation.
+2. Merge `chore/bump-base-images`; fix Finding B and re-run K-02 for a mid-run stop; fix H-1 and E-1.
+3. B-7: pick the webhook path and test GitHub-originated webhooks; review RA-1/RA-2 by 2027-01-10.
 4. Fix F-5, move secrets to a secret manager, add alerting; run a load test.
 5. Closed beta with 2–3 trusted tenants. In parallel: pentest, legal documents, billing.
 6. Only then: public launch and a `v0.9.0` release tag.
@@ -112,4 +121,6 @@ findings (823, baseline 825).
 | `4ba15c6` | F-4: bounded retries; token budget persisted across retries |
 | `4b1ebac` | Live staging checks for F-4; assessment status update |
 | `cbe53a2` | N-1: wait for a free DB connection instead of failing |
-| (this file) | Status summary |
+| `9e14ad1` | Status summary |
+| `0b6283e` | Base images bumped and pinned by digest (Trivy: service 0 fixable HIGH/CRITICAL) |
+| (this change) | Staging Milestone 2 results |

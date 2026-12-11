@@ -172,6 +172,46 @@ def test_wrapper_named_get_is_not_traced_into_unrelated_method_calls(tmp_path: P
     assert {("api.py", "get"), ("billing.py", "charge"), ("billing.py", "charge_direct")} <= found
 
 
+def test_calls_through_aliased_imports_are_traced(tmp_path: Path):
+    """L-1 (Staging Milestone 2): call sites reached through renamed imports are located."""
+    repo = _write(tmp_path, {
+        "api.py": """
+            import requests
+            def create_charge(payload):
+                return requests.post("https://api.example.com/v1/charges", json=payload)
+        """,
+        "via_module_alias.py": """
+            import api as gateway
+            def pay(p):
+                return gateway.create_charge(p)
+        """,
+        "via_name_alias.py": """
+            from api import create_charge as charge
+            def pay(p):
+                return charge(p)
+        """,
+        "unrelated_alias.py": """
+            from json import loads as charge
+            def parse(text):
+                return charge(text)
+        """,
+        "src/client.ts": """
+            export function createCharge(p: unknown) {
+              return fetch("https://api.example.com/v1/charges", { method: "POST", body: JSON.stringify(p) });
+            }
+        """,
+        "src/use.ts": """
+            import { createCharge as charge } from "./client";
+            export function pay(p: unknown) { return charge(p); }
+        """,
+    })
+    found = _targets(repo)
+    assert {
+        ("via_module_alias.py", "pay"), ("via_name_alias.py", "pay"), ("src/use.ts", "pay"),
+    } <= found
+    assert ("unrelated_alias.py", "parse") not in found  # alias of a name that is not traced
+
+
 def test_method_calls_still_traced(tmp_path: Path):
     repo = _write(tmp_path, {
         "client.py": """

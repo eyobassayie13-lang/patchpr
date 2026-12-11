@@ -13,7 +13,7 @@ from typing import Any, Optional
 import httpx
 
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
-from patchpr.budget import TokenBudgetExceededError, estimate_tokens
+from patchpr.budget import TokenBudgetExceededError, estimate_tokens, min_output_tokens
 from patchpr.models import (
     BreakingChange,
     CodeTarget,
@@ -220,6 +220,22 @@ def _provider_refused(exc: BaseException) -> bool:
     return isinstance(status_code, int) and 400 <= status_code < 600
 
 
+_COMPLETION_TRUNCATION_RE = re.compile(r"max(?:imum)?[ _]completion[ _]tokens", re.IGNORECASE)
+
+
+def _is_completion_truncation(exc: BaseException) -> bool:
+    """True for a provider 400 saying the model ran out of completion tokens (Groq reasoning
+    models: "max completion tokens reached before generating a valid document")."""
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 400:
+        return False
+    try:
+        text = f"{getattr(response, 'text', '') or ''} {exc}"
+    except Exception:  # noqa: BLE001 - an unreadable body is simply not a match
+        text = str(exc)
+    return bool(_COMPLETION_TRUNCATION_RE.search(text))
+
+
 def _estimate_response_tokens(response: Any) -> int:
     if isinstance(response, str):
         return estimate_tokens(response)
@@ -269,7 +285,10 @@ def _invoke_gemini(
         model_succeeded = False
         for model_attempt in range(2):
             # Checked before every attempt, retries and fallbacks included (raises when spent).
-            output_cap = budget.output_cap(prompt_tokens, _MAX_OUTPUT_TOKENS) if budget is not None else None
+            output_cap = (
+                budget.output_cap(prompt_tokens, _MAX_OUTPUT_TOKENS, min_output=min_output_tokens(current_model))
+                if budget is not None else None
+            )
             try:
                 # 1. GenAI Client instance or mock object with .models.generate_content
                 if hasattr(client, "models") and hasattr(client.models, "generate_content"):
@@ -550,7 +569,9 @@ def _invoke_groq(
             prompt_tokens = estimate_tokens(body["messages"][0]["content"] + prompt)
             if budget is not None:
                 # Checked before every attempt, retries and fallbacks included (raises when spent).
-                body["max_tokens"] = budget.output_cap(prompt_tokens, _MAX_OUTPUT_TOKENS)
+                body["max_tokens"] = budget.output_cap(
+                    prompt_tokens, _MAX_OUTPUT_TOKENS, min_output=min_output_tokens(groq_model)
+                )
 
             print(f"   🤖 Calling Groq ({groq_model}) for patch generation...", flush=True)
             try:
@@ -588,6 +609,16 @@ def _invoke_groq(
             except Exception as e:
                 if budget is not None and not isinstance(e, TokenBudgetExceededError) and _provider_refused(e):
                     budget.release()  # the provider answered with an error: nothing was billed (F-4)
+                if (
+                    budget is not None
+                    and body["max_tokens"] < _MAX_OUTPUT_TOKENS
+                    and _is_completion_truncation(e)
+                ):
+                    # The budget clamped max_tokens and the model ran out of them: retrying or
+                    # falling back cannot fit a full answer either. Stop as a budget stop.
+                    raise TokenBudgetExceededError(
+                        budget.limit, budget.used, prompt_tokens + _MAX_OUTPUT_TOKENS
+                    ) from e
                 if isinstance(e, (ProviderAuthError, TokenBudgetExceededError)):
                     raise
                 resp_obj = getattr(e, "response", None)

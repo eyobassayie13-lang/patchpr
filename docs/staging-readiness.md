@@ -44,6 +44,37 @@ Residual limits of the fixes:
   networks can exhaust a budget sooner than real usage would. `PATCHPR_JOB_MAX_ATTEMPTS` must be
   set to the same value for API and worker.
 
+## 0a. Staging Milestone 2: live GitHub App and AI provider (2026-12-11/12)
+
+Run on a dedicated Ubuntu 24.04 KVM VM (Docker 29.10.2, Compose v5.8.1), images built from
+`0b6283e` on `chore/bump-base-images` (base-image bump, not yet merged to `master`), with a private
+test GitHub App in a test organization and a Groq key (tenant BYOK, `openai/gpt-oss-20b`).
+The stack was torn down afterwards and all secrets on the VM were shredded.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Fake-credential harness on `0b6283e` | 57 PASS · 0 FAIL · 2 BLOCKED · 1 RISK (X-05) | `deploy/staging/checks.py` |
+| V-03 live ownership verification | **PASS** | org repo → `verified`; repo outside the installation and `octocat/Hello-World` → `rejected` |
+| Live PR (Phase 2) | **PASS** (PR.1–PR.6, PR.8) | job `pr_created` on attempt 1, 3,784 tokens; PR from `patchpr/…` by the App's bot, `client.py` only; sandbox `pytest -q` passed; no secrets in PR body or logs |
+| K-02 live token budget | **PASS, pre-call scope** (K-02.1–K-02.6) | `max_tokens_per_job` 1400: job ends `token_budget` before any provider call, stays so across retries with 0 tokens and 0 provider calls, 4th retry → 409; Groq usage unchanged |
+| K-02 mid-run stop | **Not demonstrated** (Finding B) | — |
+| Revocation (Phase 4) | **PASS** | repo removed from installation → job `failed` at `clone`, 0 tokens; re-added → job passes clone again |
+| Trivy 0.77.0 (HIGH/CRITICAL, fixable) | service **0**; sandbox 22 (RA-1); `postgres:16-alpine` 26 (RA-2) | before the bump: 85 / 128 / 26 |
+
+New findings:
+
+| ID | Sev. | Finding | Status |
+|---|---|---|---|
+| B (K-02) | Medium | The budget gives each provider call `max_tokens` = remaining − estimated prompt and refuses only below 256. Groq's allowed tenant models all reason first, so a tight budget ends in Groq `400 json_validate_failed` ("max completion tokens reached…"), reported as `error_stage` `migration`, not `token_budget`; the reservation is refunded as "not billed" (`patcher.py:589-590`). Groq did not bill those calls in this run, so no under-count occurred. | Open, fix before beta: per-model minimum output headroom, refuse with `token_budget` otherwise; reconsider refunding truncation 400s |
+| RA-1 | Medium | Sandbox: npm-bundled `tar` 7.5.22 (22 HIGH); every npm line (10/11/12) bundles it. Reachable via `npm ci` on tenant repos, contained by the sandbox. | Risk-accepted until 2027-01-10 or before beta |
+| RA-2 | Low | `postgres:16-alpine`: `gosu` built with Go 1.24.6 (1 CRITICAL + 25 HIGH). Runs once at container start to drop privileges; not reachable. Upstream has no rebuild yet. | Risk-accepted until 2027-01-10 or before beta |
+| L-1 | Low | Locator: calls through aliased imports (`from m import f as g`) are not traced, so such call sites are missed. Test files reached via callers become AI edit targets (one provider call each). | Open |
+| E-1 | Low | `examples/live_demo` cannot reach `pr_created` unattended: its v2 renames `payer`→`payer_id` and `charge_id`→`payment_id`, which the differ can only infer (`requires_review`), and its test is a caller target. The test org used a v2 without renames. | Open (fixture) |
+| H-1 | Low | `deploy/staging/down.sh` leaves the anonymous volume of the `patchpr-staging-restore` helper (`checks.py` starts it with `docker run -d`, `down.sh` removes it without `-v`). | Open (harness) |
+
+Still untested: GitHub-originated webhooks (B-7), a K-02 stop between two successful provider calls,
+the Gemini provider, load, and any multi-host topology.
+
 ## 1. Verdict
 
 **Ready for a private staging deployment with fake or test-only credentials, on a dedicated host,

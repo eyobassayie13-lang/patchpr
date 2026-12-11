@@ -10,7 +10,7 @@ S="${PATCHPR_STAGING_DIR:-$HOME/.cache/patchpr-staging}"
 cd "$REPO"
 . "$S/secrets.env"
 for c in patchpr-staging-api2 patchpr-staging-restore; do
-  docker rm -f "$c" >/dev/null 2>&1 || true   # absent is fine
+  docker rm -fv "$c" >/dev/null 2>&1 || true   # -v: also its anonymous volumes (H-1); absent is fine
 done
 docker compose -p "$PROJECT" -f deploy/compose.yaml -f deploy/staging/compose.staging.yaml down -v --remove-orphans
 rm -f "$S/api.env" "$S/worker.env" "$S/secrets.env" "$S/fake-app.pem" "$S/backup.dump" \

@@ -1,11 +1,12 @@
 # PatchPR — Project Status
 
-**As of:** 2026-12-12 · **Branch:** `chore/bump-base-images` (`0b6283e`, base-image bump on top of
-`master` `9e14ad1`; not merged yet) · **Version:** `0.9.0.dev0`, unreleased (last release tag
+**As of:** 2026-12-12 · **Branch:** `fix/staging-milestone2-findings` (on `master` `61db320`,
+which includes the base-image bump, PR #1) · **Version:** `0.9.0.dev0`, unreleased (last release tag
 `v0.8.0` → `5c4c198`, unchanged)
 
 **Staging Milestone 2 (live test GitHub App + Groq key, dedicated VM) is done:** V-03, a real PR,
-K-02 (pre-call scope) and revocation pass; one new medium finding (B) must be fixed before beta.
+K-02 (pre-call scope) and revocation pass. The new medium finding (B) is fixed in code and
+unit-tested; a live re-run of the K-02 mid-run stop against Groq is still pending.
 Details: `docs/staging-readiness.md` section 0a.
 
 ## Bottom line: are we ready for SaaS?
@@ -18,7 +19,7 @@ Details: `docs/staging-readiness.md` section 0a.
 |---|---|---|
 | Private staging, fake credentials, local or dedicated host | **Yes** | Nothing. Verified: 57 PASS, 0 FAIL on a live stack |
 | Private staging with a real **test** GitHub App + test AI keys | **Yes, verified 2026-12-11/12** | Webhooks from GitHub still untested (B-7) |
-| Closed beta (a few trusted tenants, no SLA) | **Not yet** | Finding B, merge `0b6283e`, webhook path (B-7), backups, basic alerting |
+| Closed beta (a few trusted tenants, no SLA) | **Not yet** | Live re-check of Finding B (K-02 mid-run), webhook path (B-7), backups, basic alerting |
 | Public / paying SaaS | **No** | Everything in "Not code" below, plus a load test and an external penetration test |
 
 All security findings from the staging assessment that could be fixed in code are fixed (F-1 to
@@ -37,7 +38,7 @@ cannot be done from this repository.
 | Installation removal/suspension revokes repositories; worker re-checks ownership before using credentials | Done | F-1 tests incl. races (SQLite + PostgreSQL) |
 | Webhook HMAC auth and redelivery dedupe | Done | Staging W-01..W-06 |
 | Docker sandbox: non-root, no network, read-only, no secrets | Done | Staging D-01..D-04, docker-live tests |
-| Per-tenant token budget, persisted across retries and crashes (F-4) | Done (pre-call refusal verified live; mid-run stop with reasoning models: Finding B) | 15 tests + PostgreSQL + staging R-06 + live K-02 |
+| Per-tenant token budget, persisted across retries and crashes (F-4) | Done (pre-call refusal verified live; Finding B fixed and unit-tested, mid-run stop not yet re-verified live) | 15 tests + PostgreSQL + staging R-06 + live K-02 |
 | Bounded retries; crash-looping jobs stop (F-4) | Done | Staging R-05/R-05b |
 | Shared rate limits across API replicas | Done | Staging L-01..L-03 |
 | No credentials in request logs; JSON logs everywhere (F-2) | Done | Real-`uvicorn` tests + staging M-05/X-06 |
@@ -74,11 +75,11 @@ RA-2 below), B-8 (dedicated VM).
 | — | Medium | Sandboxes are ordinary containers, not VMs; consider gVisor/Kata for untrusted tenant code |
 | — | Low | F-4 over-counts tokens when a provider call times out (budget may run out early on flaky networks) |
 | — | Low | Untenanted jobs queued before this upgrade are not re-checked; drain the queue before upgrading |
-| B | Medium | With reasoning models a tight token budget ends in provider `400` (`error_stage` `migration`) instead of `token_budget`; fix before beta |
+| B | Medium | Reasoning models and a tight token budget: **fixed in code** (2048-token floor for `openai/gpt-oss-*` / `qwen/qwen3*`, truncation 400 → `token_budget`); live K-02 mid-run re-run pending |
 | RA-1 | Medium | Sandbox: npm-bundled `tar` 7.5.22 (22 HIGH, no npm release fixes it); risk-accepted until 2027-01-10 / before beta |
 | RA-2 | Low | `postgres:16-alpine` `gosu` Go stdlib CVEs (not reachable); risk-accepted until 2027-01-10 / before beta |
-| L-1 | Low | Locator misses calls through aliased imports; test files become AI edit targets |
-| E-1 / H-1 | Low | `examples/live_demo` cannot reach `pr_created` unattended; `down.sh` leaves the restore helper's volume |
+| L-1 | Low | Calls through renamed imports are now traced (fixed); test files still become AI edit targets |
+| E-1 / H-1 | Low | Fixed: `live_demo` is now an unattended breaking change; `down.sh` removes the restore helper's volume (neither re-run live) |
 
 ### Not code (required before any public SaaS)
 
@@ -94,7 +95,8 @@ RA-2 below), B-8 (dedicated VM).
 ## Recommended next steps, in order
 
 1. Done (Milestone 2): VM, image scan, test App and keys, V-03, K-02 (pre-call), live PR, revocation.
-2. Merge `chore/bump-base-images`; fix Finding B and re-run K-02 for a mid-run stop; fix H-1 and E-1.
+2. Done: base images merged (PR #1); Finding B, H-1, E-1, L-1 fixed in code. Next live run: re-run
+   K-02 for a mid-run stop against Groq and the `live_demo` path to `pr_created`.
 3. B-7: pick the webhook path and test GitHub-originated webhooks; review RA-1/RA-2 by 2027-01-10.
 4. Fix F-5, move secrets to a secret manager, add alerting; run a load test.
 5. Closed beta with 2–3 trusted tenants. In parallel: pentest, legal documents, billing.
@@ -123,4 +125,5 @@ RA-2 below), B-8 (dedicated VM).
 | `cbe53a2` | N-1: wait for a free DB connection instead of failing |
 | `9e14ad1` | Status summary |
 | `0b6283e` | Base images bumped and pinned by digest (Trivy: service 0 fixable HIGH/CRITICAL) |
-| (this change) | Staging Milestone 2 results |
+| `7e950c3` | Staging Milestone 2 results |
+| (this change) | Fixes for Milestone 2 findings B, H-1, E-1, L-1 |

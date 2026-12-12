@@ -1,0 +1,132 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  describeApiError,
+  pickPullRequest,
+  sanitizeArray,
+  sanitizeJob,
+  sanitizeJobDetail,
+  sanitizeJobList,
+  sanitizeKey,
+  sanitizeRepository,
+} from "./sanitize";
+
+const JOB = {
+  id: "job-1",
+  repo_slug: "acme/client",
+  status: "pr_created",
+  attempts: 1,
+  tokens_used: 3784,
+  claim_token: "secret-fencing-token",
+  claimed_by: "worker-host-1234",
+  lease_expires_at: "2026-12-12T10:05:00Z",
+  created_at: "2026-12-12T10:00:00Z",
+};
+
+describe("job sanitizer", () => {
+  it("strips claim_token and claimed_by and keeps everything else", () => {
+    const clean = sanitizeJob(JOB);
+    expect(clean).not.toHaveProperty("claim_token");
+    expect(clean).not.toHaveProperty("claimed_by");
+    expect(clean).not.toHaveProperty("lease_expires_at");
+    expect(clean).toMatchObject({ id: "job-1", status: "pr_created", tokens_used: 3784 });
+    expect(JOB).toHaveProperty("claim_token"); // input is not mutated
+  });
+
+  it("sanitizes every job in a list", () => {
+    const list = sanitizeJobList({ jobs: [JOB, { ...JOB, id: "job-2" }], count: 2, next_cursor: "abc" });
+    expect(list.count).toBe(2);
+    expect(list.next_cursor).toBe("abc");
+    for (const job of list.jobs) {
+      expect(job).not.toHaveProperty("claim_token");
+      expect(job).not.toHaveProperty("claimed_by");
+    }
+    expect(JSON.stringify(list)).not.toContain("secret-fencing-token");
+  });
+
+  it("sanitizes job detail and keeps only PR display fields", () => {
+    const detail = sanitizeJobDetail({
+      job: JOB,
+      events: [
+        // Real shape of a job_claimed event: the API's redactor deliberately keeps claim_token.
+        {
+          id: "e1",
+          job_id: "job-1",
+          event_type: "job_claimed",
+          details: {
+            worker_id: "worker-host-1234",
+            claim_token: "secret-fencing-token",
+            attempt: 2,
+            recovered: true,
+            previous_claimed_by: "worker-old-99",
+            nested: { list: [{ claim_token: "deeper-secret", ok: 1 }], claimed_by: "w" },
+          },
+          created_at: "2026-12-12T10:00:01Z",
+        },
+        "garbage",
+      ],
+      pull_request: { id: "pr1", job_id: "job-1", branch_name: "patchpr/x", github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, status: "open" },
+    });
+    expect(detail.job).not.toHaveProperty("claim_token");
+    expect(detail.job).not.toHaveProperty("claimed_by");
+    expect(detail.events).toHaveLength(1);
+    expect(detail.events[0]).toEqual({
+      id: "e1",
+      event_type: "job_claimed",
+      details: { attempt: 2, recovered: true, nested: { list: [{ ok: 1 }] } },
+      created_at: "2026-12-12T10:00:01Z",
+    });
+    const text = JSON.stringify(detail);
+    for (const secret of ["secret-fencing-token", "deeper-secret", "worker-host-1234", "worker-old-99"]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(detail.pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, branch_name: "patchpr/x" });
+  });
+
+  it("handles malformed payloads without throwing", () => {
+    expect(sanitizeJob(null)).toEqual({});
+    expect(sanitizeJobList("nope")).toEqual({ jobs: [], count: 0, next_cursor: null });
+    expect(sanitizeJobDetail(undefined)).toEqual({ job: {}, events: [], pull_request: null });
+    expect(pickPullRequest({ github_pr_url: "" })).toBeNull();
+  });
+});
+
+describe("repository and key whitelists", () => {
+  it("keeps only API-contract fields", () => {
+    const repo = sanitizeRepository({
+      id: "r1", tenant_id: "t1", full_name: "acme/api", target_repo: "acme/client", spec_path: "openapi.json",
+      base_branch: "main", created_at: "x", verification_status: "pending", verification_error: null,
+      verification_checked_at: null, installation_id: "123",
+    });
+    expect(repo).not.toHaveProperty("tenant_id");
+    expect(repo).not.toHaveProperty("installation_id");
+    expect(repo).toMatchObject({ full_name: "acme/api", verification_status: "pending" });
+    const key = sanitizeKey({ provider: "groq", last4: "abcd", status: "active", model: null, kek_version: "1",
+      created_at: "x", last_verified_at: null, ciphertext: "zzz", dek: "yyy" });
+    expect(Object.keys(key ?? {})).toEqual(["provider", "last4", "status", "model", "kek_version", "created_at", "last_verified_at"]);
+    expect(sanitizeArray({ not: "an array" }, sanitizeKey)).toBeNull();
+    expect(sanitizeArray([null, 1, { provider: "gemini" }], sanitizeKey)).toHaveLength(1);
+  });
+});
+
+describe("API error messages", () => {
+  it("joins FastAPI 422 validation errors into readable text", () => {
+    const message = describeApiError(422, {
+      detail: [
+        { loc: ["body", "full_name"], msg: "Value error, invalid repository slug", type: "value_error" },
+        { loc: ["body", "spec_path"], msg: "Field required", type: "missing" },
+      ],
+    });
+    expect(message).toBe("full_name: invalid repository slug; spec_path: Field required");
+  });
+
+  it("explains database_busy, rate limits and known codes", () => {
+    expect(describeApiError(503, { error: "database_busy" })).toMatch(/busy/);
+    expect(describeApiError(429, { detail: "Tenant daily job limit exceeded" })).toMatch(/Rate limit/);
+    expect(describeApiError(400, { detail: "provider_key_invalid" })).toMatch(/rejected this API key/);
+    expect(describeApiError(409, { detail: "Repository already registered" })).toBe("Repository already registered");
+    expect(describeApiError(500, null)).toMatch(/unavailable/);
+    expect(describeApiError(500, { detail: "psycopg.OperationalError at /app/db.py line 3" })).not.toMatch(/psycopg|app/);
+    expect(describeApiError(400, { detail: "x".repeat(5000) }).length).toBeLessThanOrEqual(301);
+  });
+});

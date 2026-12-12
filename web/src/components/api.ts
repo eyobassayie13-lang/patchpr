@@ -1,0 +1,120 @@
+// Browser-side client for this app's own /api/* routes (never the PatchPR API directly).
+
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string | null;
+  github_installation_id: string | null;
+  daily_job_limit: number;
+  max_tokens_per_job: number;
+  created_at: string;
+}
+
+export interface ProviderKey {
+  provider: "groq" | "gemini";
+  last4: string;
+  status: string;
+  model: string | null;
+  kek_version: string;
+  created_at: string;
+  last_verified_at: string | null;
+}
+
+export interface Repository {
+  id: string;
+  full_name: string;
+  target_repo: string;
+  spec_path: string;
+  base_branch: string;
+  created_at: string;
+  verification_status: "pending" | "verified" | "rejected" | string;
+  verification_error: string | null;
+  verification_checked_at: string | null;
+}
+
+export interface PullRequest {
+  github_pr_url: string;
+  pr_number: number | null;
+  branch_name: string;
+}
+
+export interface Job {
+  id: string;
+  repo_slug: string;
+  status: string;
+  error_stage: string | null;
+  error_message: string | null;
+  attempts: number;
+  tokens_used: number;
+  base_branch: string | null;
+  created_at: string;
+  updated_at: string;
+  pull_request?: PullRequest | null;
+  pull_request_error?: boolean; // PR link lookup failed for this job only
+}
+
+export interface JobEvent {
+  id: string;
+  event_type: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface JobDetail {
+  job: Job;
+  events: JobEvent[];
+  pull_request: PullRequest | null;
+}
+
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; status: number; error: string };
+
+export class SignedOutError extends Error {}
+
+/** Calls /api/*. Throws SignedOutError on 401 so the app can return to the sign-in view. */
+export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<ApiResult<T>> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: init.method ?? "GET",
+      headers: init.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } catch {
+    return { ok: false, status: 0, error: "Network error. Check your connection and try again." };
+  }
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (response.status === 401) throw new SignedOutError();
+  if (response.ok && (typeof data !== "object" || data === null)) {
+    return { ok: false, status: response.status, error: "Unexpected response. Please try again." };
+  }
+  if (!response.ok) {
+    const error =
+      typeof data === "object" && data !== null && typeof (data as { error?: unknown }).error === "string"
+        ? (data as { error: string }).error
+        : `Request failed (${response.status}).`;
+    return { ok: false, status: response.status, error };
+  }
+  return { ok: true, data: data as T };
+}
+
+export const RETRYABLE_JOB_STATUSES = new Set(["failed", "needs_review", "no_impact"]);
+export const MAX_ATTEMPTS = 3;
+
+export const MODELS: Record<"groq" | "gemini", string[]> = {
+  groq: ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+  gemini: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+};
+
+export function formatTime(value: string | null | undefined): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}

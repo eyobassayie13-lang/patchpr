@@ -1,0 +1,140 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+
+import type { Repository } from "./api";
+import { reposPollDelay } from "./polling";
+import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, repoTone, SuccessText } from "./ui";
+import { mutate, useFlash, useResource } from "./use-resource";
+
+const EMPTY_FORM = { full_name: "", target_repo: "", spec_path: "openapi.json", base_branch: "main" };
+
+export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onSignedOut: () => void }) {
+  const { data, error, loading, loadedAt, reload } = useResource<{ repositories: Repository[] }>(
+    "/api/repositories",
+    refreshKey,
+    onSignedOut,
+    reposPollDelay, // only while the worker still has to verify a repository
+  );
+  const [success, flash] = useFlash();
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [formError, setFormError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function add(event: FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setFormError("");
+    const body: Record<string, string> = { full_name: form.full_name.trim() };
+    if (form.target_repo.trim()) body.target_repo = form.target_repo.trim();
+    if (form.spec_path.trim()) body.spec_path = form.spec_path.trim();
+    if (form.base_branch.trim()) body.base_branch = form.base_branch.trim();
+    const result = await mutate(onSignedOut, "/api/repositories", { method: "POST", body });
+    setBusy(false);
+    setFormError(result.error);
+    if (!result.error) {
+      flash(`${body.full_name} added. Verifying access…`);
+      setForm(EMPTY_FORM);
+      reload();
+    }
+  }
+
+  async function remove(repo: Repository) {
+    if (deleting) return;
+    if (!window.confirm(`Stop monitoring ${repo.full_name}?`)) return;
+    setDeleting(repo.id);
+    const result = await mutate(onSignedOut, `/api/repositories/${encodeURIComponent(repo.id)}`, { method: "DELETE" });
+    setDeleting(null);
+    setFormError(result.error);
+    if (!result.error) {
+      flash(`${repo.full_name} removed.`);
+      reload();
+    }
+  }
+
+  const repos = data?.repositories ?? [];
+  const pending = repos.some((r) => r.verification_status === "pending");
+  return (
+    <Card
+      title="Monitored repositories"
+      description="Spec repo → client repo. The worker verifies your GitHub App can access both."
+      actions={pending ? <Badge tone="amber">verifying…</Badge> : undefined}
+      updatedAt={loadedAt}
+    >
+      {loading && <Loading label="Loading repositories" />}
+      <ErrorText>{error}</ErrorText>
+      {data && repos.length === 0 && <Empty>No repositories yet.</Empty>}
+      <ul className="divide-y divide-line">
+        {repos.map((r) => (
+          <li key={r.id} className="flex items-start gap-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="truncate font-mono text-xs text-fg">{r.full_name}</span>
+                {r.target_repo && r.target_repo !== r.full_name && (
+                  <>
+                    <span className="text-faint">→</span>
+                    <span className="truncate font-mono text-xs text-fg">{r.target_repo}</span>
+                  </>
+                )}
+                <Badge tone={repoTone(r.verification_status)} title={r.verification_error ?? undefined}>
+                  {r.verification_status}
+                </Badge>
+              </div>
+              <p className="mt-0.5 text-[11px] text-faint">
+                {r.spec_path} · {r.base_branch}
+              </p>
+              {r.verification_status === "rejected" && r.verification_error && (
+                <p className="mt-1 text-[11px] text-danger">{r.verification_error}</p>
+              )}
+            </div>
+            <Button
+              variant="danger"
+              onClick={() => remove(r)}
+              disabled={deleting !== null}
+              aria-label={`Remove ${r.full_name}`}
+            >
+              {deleting === r.id ? "Removing…" : "Remove"}
+            </Button>
+          </li>
+        ))}
+      </ul>
+
+      <form onSubmit={add} className="mt-3 grid grid-cols-2 gap-2 border-t border-line pt-4">
+        <Field label="Spec repository" className="col-span-2 sm:col-span-1">
+          <Input
+            required
+            placeholder="owner/api"
+            value={form.full_name}
+            onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+            className="font-mono"
+          />
+        </Field>
+        <Field label="Client repository (optional)" className="col-span-2 sm:col-span-1">
+          <Input
+            placeholder="owner/client"
+            value={form.target_repo}
+            onChange={(e) => setForm({ ...form, target_repo: e.target.value })}
+            className="font-mono"
+          />
+        </Field>
+        <Field label="Spec path">
+          <Input value={form.spec_path} onChange={(e) => setForm({ ...form, spec_path: e.target.value })} className="font-mono" />
+        </Field>
+        <Field label="Base branch">
+          <Input value={form.base_branch} onChange={(e) => setForm({ ...form, base_branch: e.target.value })} className="font-mono" />
+        </Field>
+        <div className="col-span-2 flex items-center justify-between gap-2">
+          <div>
+            <ErrorText>{formError}</ErrorText>
+            <SuccessText>{success}</SuccessText>
+          </div>
+          <Button type="submit" variant="primary" disabled={busy || !form.full_name.trim()} className="ml-auto">
+            {busy ? "Adding…" : "Add repository"}
+          </Button>
+        </div>
+      </form>
+    </Card>
+  );
+}

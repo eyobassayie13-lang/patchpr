@@ -1,13 +1,17 @@
 # PatchPR — Project Status
 
-**As of:** 2026-12-12 · **Branch:** `fix/staging-milestone2-findings` (on `master` `61db320`,
-which includes the base-image bump, PR #1) · **Version:** `0.9.0.dev0`, unreleased (last release tag
+**As of:** 2026-12-13 · **Branch:** `docs/close-b7-live-webhooks` (on `master` `19dfa8d`, which
+includes PR #1 and PR #2) · **Version:** `0.9.0.dev0`, unreleased (last release tag
 `v0.8.0` → `5c4c198`, unchanged)
 
 **Staging Milestone 2 (live test GitHub App + Groq key, dedicated VM) is done:** V-03, a real PR,
 K-02 (pre-call scope) and revocation pass. The new medium finding (B) is fixed in code and
 unit-tested; a live re-run of the K-02 mid-run stop against Groq is still pending.
 Details: `docs/staging-readiness.md` section 0a.
+
+**B-7 (live GitHub webhooks) passed on 2026-12-12** against a public Render Free API with Neon Free
+PostgreSQL (schema `0011`): signature checks, pending/verified routing, redelivery dedupe, non-spec
+pushes and live repository removal all behave as designed. Details: section 0b.
 
 ## Bottom line: are we ready for SaaS?
 
@@ -18,8 +22,8 @@ Details: `docs/staging-readiness.md` section 0a.
 | Stage | Ready? | What stands in the way |
 |---|---|---|
 | Private staging, fake credentials, local or dedicated host | **Yes** | Nothing. Verified: 57 PASS, 0 FAIL on a live stack |
-| Private staging with a real **test** GitHub App + test AI keys | **Yes, verified 2026-12-11/12** | Webhooks from GitHub still untested (B-7) |
-| Closed beta (a few trusted tenants, no SLA) | **Not yet** | Live re-check of Finding B (K-02 mid-run), webhook path (B-7), backups, basic alerting |
+| Private staging with a real **test** GitHub App + test AI keys | **Yes, verified 2026-12-11/12** | Nothing; live GitHub webhooks verified 2026-12-12 (B-7) |
+| Closed beta (a few trusted tenants, no SLA) | **Not yet** | Live re-check of Finding B (K-02 mid-run), backups, basic alerting |
 | Public / paying SaaS | **No** | Everything in "Not code" below, plus a load test and an external penetration test |
 
 All security findings from the staging assessment that could be fixed in code are fixed (F-1 to
@@ -36,7 +40,7 @@ cannot be done from this repository.
 | Removing a repo from the installation stops jobs before any AI call | Done | Milestone 2 RV.2/RV.3 |
 | Only tenants or explicitly routed repos can trigger work (F-1) | Done | 17 tests + staging W-07 |
 | Installation removal/suspension revokes repositories; worker re-checks ownership before using credentials | Done | F-1 tests incl. races (SQLite + PostgreSQL) |
-| Webhook HMAC auth and redelivery dedupe | Done | Staging W-01..W-06 |
+| Webhook HMAC auth and redelivery dedupe | Done | Staging W-01..W-06; live GitHub deliveries (B-7, 2026-12-12) |
 | Docker sandbox: non-root, no network, read-only, no secrets | Done | Staging D-01..D-04, docker-live tests |
 | Per-tenant token budget, persisted across retries and crashes (F-4) | Done (pre-call refusal verified live; Finding B fixed and unit-tested, mid-run stop not yet re-verified live) | 15 tests + PostgreSQL + staging R-06 + live K-02 |
 | Bounded retries; crash-looping jobs stop (F-4) | Done | Staging R-05/R-05b |
@@ -56,12 +60,9 @@ findings (823, baseline 825).
 
 ### Blockers you must resolve (owner actions, not code)
 
-| # | Item | Why it matters |
-|---|---|---|
-| B-7 | Decide how GitHub webhooks reach a private staging API (replay / relay / tunnel) | Live GitHub-originated webhooks are untested |
-
-Done in Milestone 2: B-1 (test App + org), B-2 (Groq key; Gemini untested), B-6 (Trivy: see RA-1,
-RA-2 below), B-8 (dedicated VM).
+None open. Done in Milestone 2: B-1 (test App + org), B-2 (Groq key; Gemini untested), B-6 (Trivy:
+see RA-1, RA-2 below), B-8 (dedicated VM). Done 2026-12-12: B-7 (live GitHub webhooks to a public
+Render Free API + Neon Free PostgreSQL; `docs/staging-readiness.md` section 0b).
 
 ### Remaining code / config risks (known, accepted for staging)
 
@@ -97,7 +98,7 @@ RA-2 below), B-8 (dedicated VM).
 1. Done (Milestone 2): VM, image scan, test App and keys, V-03, K-02 (pre-call), live PR, revocation.
 2. Done: base images merged (PR #1); Finding B, H-1, E-1, L-1 fixed in code. Next live run: re-run
    K-02 for a mid-run stop against Groq and the `live_demo` path to `pr_created`.
-3. B-7: pick the webhook path and test GitHub-originated webhooks; review RA-1/RA-2 by 2027-01-10.
+3. Done 2026-12-12: B-7 live GitHub webhooks. Still: review RA-1/RA-2 by 2027-01-10.
 4. Fix F-5, move secrets to a secret manager, add alerting; run a load test.
 5. Closed beta with 2–3 trusted tenants. In parallel: pentest, legal documents, billing.
 6. Only then: public launch and a `v0.9.0` release tag.
@@ -126,4 +127,5 @@ RA-2 below), B-8 (dedicated VM).
 | `9e14ad1` | Status summary |
 | `0b6283e` | Base images bumped and pinned by digest (Trivy: service 0 fixable HIGH/CRITICAL) |
 | `7e950c3` | Staging Milestone 2 results |
-| (this change) | Fixes for Milestone 2 findings B, H-1, E-1, L-1 |
+| `6d486c5`…`9a38e4e` | Fixes for Milestone 2 findings B, H-1, E-1, L-1; master CI fix (PR #2) |
+| (this change) | B-7 live GitHub webhooks: PASS |

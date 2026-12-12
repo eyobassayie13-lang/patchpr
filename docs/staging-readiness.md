@@ -15,7 +15,7 @@ with regression tests written first; F-5 and the risks R-1 to R-7 are unchanged.
 | F-2 query strings in access logs; plain-text server logs | Fixed | `c7c18f3` | `tests/test_f2_access_log.py` (6, real `uvicorn` command), staging M-05, X-06 |
 | F-3 raw `test_cmd` stored, in backups and PR body | Fixed for new jobs; stored rows redacted by migration `0010` | `09deb3a` | `tests/test_f3_test_cmd_secrets.py` (35), PostgreSQL migration test, staging X-01, X-04 |
 | F-4 unlimited retries; budget reset per claim | Fixed | `4ba15c6` | `tests/test_f4_retry_and_token_budget.py` (15), PostgreSQL concurrency tests, staging R-05, R-06 |
-| F-5 `/docs`, `/redoc`, `/openapi.json` unauthenticated | Open (low) | — | — |
+| F-5 `/docs`, `/redoc`, `/openapi.json` unauthenticated | Fixed: off unless `PATCHPR_ENABLE_DOCS` is `1`/`true`/`yes` | (this change) | `tests/test_tenant_me_and_docs_gate.py` |
 
 Staging harness: `34de7d0` (no longer able to touch other Compose projects or the real
 `deploy/*.env`), `230df2e` and the harness commit after `4ba15c6` (live R-05/R-06).
@@ -91,8 +91,9 @@ GitHub App. **Result: PASS.**
 | Push changing only `README.md` | **PASS** | `200` `ignored` / `no_openapi_spec_changed` |
 | `installation_repositories` / `removed` | **PASS** | `200` `revoked`; repository immediately `rejected` |
 
-Notes: Render Free and Neon Free are a test setup, not a production tier. On a public host `/docs`
-and `/openapi.json` are unauthenticated (F-5, still open).
+Notes: Render Free and Neon Free are a test setup, not a production tier. At the time of this run
+`/docs` and `/openapi.json` were unauthenticated on the public host (F-5); they are now disabled by
+default (section 0).
 
 ## 1. Verdict
 
@@ -172,7 +173,7 @@ Severity is for a staging deployment that later receives real test credentials.
 | **F-2** | Medium | uvicorn access log writes request paths **with query strings** verbatim, bypassing redaction. Server and access logs are plain text, not JSON. | X-06: `?access_token=ghp_…` found verbatim. M-05: 12–13 plain-text lines per run. | Run uvicorn with `--no-access-log` and log requests in middleware without query strings, or route uvicorn loggers through `JsonFormatter`. Same review for the reverse proxy's access log. |
 | **F-3** | Medium | `test_cmd` is redacted **on output** only. The raw value is stored in `migration_jobs` and therefore in every backup. | X-01/X-02 pass (API shows `[REDACTED]`). X-04: raw token present in `migration_jobs.test_cmd`. | Reject or redact secrets in `test_cmd` before persistence (the worker needs the command, not a secret). Interim: document that `test_cmd` must not contain secrets. |
 | **F-4** | Medium | No attempt counter or retry limit. A job that crashes or hangs its worker is reclaimed after every lease expiry, forever. Each claim builds a **new** `TokenBudget`, so `max_tokens_per_job` does not bound total spend across reclaims. | R-05: events `job_claimed ×2` and no counter column. Code: `claim_next_job` recovers any expired lease; `_with_token_budget` creates `TokenBudget(limit)` per claim. | Add `attempts` (additive migration) plus `max_attempts` → `failed` with stage `poison`; carry budget usage across attempts. |
-| **F-5** | Low | `/docs`, `/redoc` and `/openapi.json` are served without authentication. | Route listing. | Disable docs in service mode or require auth. |
+| **F-5** | Low | `/docs`, `/redoc` and `/openapi.json` are served without authentication. | Route listing. | Disable docs in service mode or require auth. **Fixed (section 0): disabled unless `PATCHPR_ENABLE_DOCS`.** |
 | R-1 | Risk | Worker controls the Docker daemon (root-equivalent on its host). | By design (S-08). | Dedicated VM; rootless Docker or gVisor. |
 | R-2 | Risk | Secrets in environment variables are visible via `docker inspect`; `DATABASE_URL` contains the DB password. | X-05. | File-mounted secrets or a secret manager for anything beyond staging. |
 | R-3 | Risk | Worker has no container healthcheck: a hung (not crashed) worker stays "running". | `healthcheck: {disable: true}`. | Alert on `patchpr_worker_jobs_in_progress` and job age; or a heartbeat file healthcheck. |

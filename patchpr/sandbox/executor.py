@@ -379,7 +379,7 @@ class _BoundedStreamBuffer:
                 was_exceeded = self.limit_exceeded
                 self.limit_exceeded = True
                 self.truncated = True
-                return not was_exceed
+                return not was_exceeded
 
             remaining_head = self._head_budget - len(self._head)
             if remaining_head > 0:

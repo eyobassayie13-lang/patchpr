@@ -1,7 +1,7 @@
 # PatchPR — Project Status
 
-**As of:** 2026-12-13 · **Branch:** `docs/close-b7-live-webhooks` (on `master` `19dfa8d`, which
-includes PR #1 and PR #2) · **Version:** `0.9.0.dev0`, unreleased (last release tag
+**As of:** 2026-12-13 · **Branch:** `feat/tenant-me-and-disable-public-docs` (on `master`
+`d0b2447`, which includes PRs #1–#3) · **Version:** `0.9.0.dev0`, unreleased (last release tag
 `v0.8.0` → `5c4c198`, unchanged)
 
 **Staging Milestone 2 (live test GitHub App + Groq key, dedicated VM) is done:** V-03, a real PR,
@@ -40,6 +40,7 @@ cannot be done from this repository.
 | Removing a repo from the installation stops jobs before any AI call | Done | Milestone 2 RV.2/RV.3 |
 | Only tenants or explicitly routed repos can trigger work (F-1) | Done | 17 tests + staging W-07 |
 | Installation removal/suspension revokes repositories; worker re-checks ownership before using credentials | Done | F-1 tests incl. races (SQLite + PostgreSQL) |
+| API docs (`/docs`, `/redoc`, `/openapi.json`) off by default; `PATCHPR_ENABLE_DOCS` opts in (F-5) | Done | `tests/test_tenant_me_and_docs_gate.py` |
 | Webhook HMAC auth and redelivery dedupe | Done | Staging W-01..W-06; live GitHub deliveries (B-7, 2026-12-12) |
 | Docker sandbox: non-root, no network, read-only, no secrets | Done | Staging D-01..D-04, docker-live tests |
 | Per-tenant token budget, persisted across retries and crashes (F-4) | Done (pre-call refusal verified live; Finding B fixed and unit-tested, mid-run stop not yet re-verified live) | 15 tests + PostgreSQL + staging R-06 + live K-02 |
@@ -68,7 +69,6 @@ Render Free API + Neon Free PostgreSQL; `docs/staging-readiness.md` section 0b).
 
 | ID | Sev. | Item |
 |---|---|---|
-| F-5 | Low | `/docs`, `/redoc`, `/openapi.json` are unauthenticated |
 | R-2 | Medium | Secrets are env vars, readable via `docker inspect` by anyone with Docker access; use a secret manager in production |
 | R-3 | Low | No container healthcheck for the worker; rely on metrics alerts |
 | R-5 | Low | PostgreSQL's network has outbound internet in the reference compose file |
@@ -99,7 +99,8 @@ Render Free API + Neon Free PostgreSQL; `docs/staging-readiness.md` section 0b).
 2. Done: base images merged (PR #1); Finding B, H-1, E-1, L-1 fixed in code. Next live run: re-run
    K-02 for a mid-run stop against Groq and the `live_demo` path to `pr_created`.
 3. Done 2026-12-12: B-7 live GitHub webhooks. Still: review RA-1/RA-2 by 2027-01-10.
-4. Fix F-5, move secrets to a secret manager, add alerting; run a load test.
+4. Done: F-5 (docs off by default). Still: move secrets to a secret manager, add alerting; run a
+   load test.
 5. Closed beta with 2–3 trusted tenants. In parallel: pentest, legal documents, billing.
 6. Only then: public launch and a `v0.9.0` release tag.
 
@@ -128,4 +129,5 @@ Render Free API + Neon Free PostgreSQL; `docs/staging-readiness.md` section 0b).
 | `0b6283e` | Base images bumped and pinned by digest (Trivy: service 0 fixable HIGH/CRITICAL) |
 | `7e950c3` | Staging Milestone 2 results |
 | `6d486c5`…`9a38e4e` | Fixes for Milestone 2 findings B, H-1, E-1, L-1; master CI fix (PR #2) |
-| (this change) | B-7 live GitHub webhooks: PASS |
+| `c2fdb42` | B-7 live GitHub webhooks: PASS (PR #3) |
+| (this change) | `GET /tenants/me`; F-5 fixed (API docs off unless `PATCHPR_ENABLE_DOCS`) |

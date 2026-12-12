@@ -100,6 +100,8 @@ every verification would fail. The worker checks this at startup and exits with 
   other names appear as `[other]`; values are never logged). uvicorn's own access log is disabled.
   Query strings are stripped from any URL in any log line, and `httpx` request lines are suppressed.
   Apply the same rule to the reverse proxy's access log.
+- API docs: `/docs`, `/redoc` and `/openapi.json` are off by default (404). Set
+  `PATCHPR_ENABLE_DOCS=true` only on private or local instances (F-5).
 - Metrics: set `PATCHPR_METRICS_TOKEN`, then scrape `GET /metrics` on every API replica and, with
   `--metrics-port` / `PATCHPR_WORKER_METRICS_PORT`, on every worker, with
   `Authorization: Bearer <token>`. Per-tenant counters (`patchpr_jobs_finished_total`,

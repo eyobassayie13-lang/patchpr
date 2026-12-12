@@ -85,8 +85,8 @@ class CreateTenantRequest(BaseModel):
         return cleaned or None
 
 
-class CreateTenantResponse(BaseModel):
-    """Response returned once upon tenant creation, including the raw tenant API key."""
+class TenantResponse(BaseModel):
+    """Tenant metadata safe to show to the tenant itself (no API key or key hash)."""
 
     id: str
     name: str
@@ -95,6 +95,11 @@ class CreateTenantResponse(BaseModel):
     daily_job_limit: int
     max_tokens_per_job: int
     created_at: Any
+
+
+class CreateTenantResponse(TenantResponse):
+    """Response returned once upon tenant creation, including the raw tenant API key."""
+
     api_key: str
 
 
@@ -245,6 +250,38 @@ def create_tenant(
         max_tokens_per_job=int(tenant["max_tokens_per_job"]),
         created_at=tenant["created_at"],
         api_key=raw_api_key,
+    )
+
+
+TENANT_KEY_REQUIRED = "tenant_api_key_required"
+
+
+@router.get("/me", response_model=TenantResponse)
+def get_current_tenant(
+    request: Request,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> TenantResponse:
+    """Returns the calling tenant's own metadata (tenant `ppr_tnt_` key only).
+
+    The admin key has no tenant of its own, so it gets 403, with or without X-Tenant-Id.
+    """
+    if auth.is_admin or auth.tenant_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_KEY_REQUIRED)
+    tenant = resolve_job_manager(request).repository.get_tenant(auth.tenant_id)
+    if tenant is None:  # deleted between authentication and this lookup
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return TenantResponse(
+        id=str(tenant["id"]),
+        name=str(tenant["name"]),
+        slug=tenant.get("slug"),
+        github_installation_id=tenant.get("github_installation_id"),
+        daily_job_limit=int(tenant["daily_job_limit"]),
+        max_tokens_per_job=int(tenant["max_tokens_per_job"]),
+        created_at=tenant["created_at"],
     )
 
 

@@ -13,6 +13,7 @@ on the code before the fix; tests that only add coverage for behaviour that was 
 labelled as such.
 
 ### Security
+- **API docs off by default (F-5):** ⚠ `/docs`, `/redoc` and `/openapi.json` return 404 unless `PATCHPR_ENABLE_DOCS` is `1`, `true` or `yes`. Tests: `tests/test_tenant_me_and_docs_gate.py`.
 - **Tenant credential isolation (F5):**
   - Tenant jobs only ever use their own GitHub App installation's token. `GITHUB_TOKEN` and the platform installation are never substituted.
   - An explicit installation with missing App credentials raises an error instead of falling back to a personal token.
@@ -87,6 +88,7 @@ labelled as such.
   - The README Action example pins a commit SHA: the documented exit codes and inputs are not in any published tag yet.
 
 ### Added
+- **`GET /tenants/me`:** a tenant `ppr_tnt_` key reads its own tenant metadata (id, name, slug, installation, limits, created_at; never the key or its hash), for a UI backend. Invalid, missing or deleted keys get 401; the admin key gets 403. Tests: `tests/test_tenant_me_and_docs_gate.py`.
 - **JavaScript support:** `.js`, `.jsx`, `.mjs` and `.cjs` are parsed, with endpoint detection, caller tracing, ESM, CommonJS and JSX.
 - **URL detection:** URL constants and `+`/f-string/template URL building are resolved.
 - **Configurable limits (F12):** `PATCHPR_VERIFY_COMMAND_TIMEOUT_SECONDS`, `PATCHPR_DOCKER_MEMORY_MB`, `PATCHPR_DOCKER_CPUS`, `PATCHPR_DOCKER_PIDS_LIMIT`. All are range-checked and fail closed.

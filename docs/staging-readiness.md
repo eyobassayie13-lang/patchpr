@@ -72,8 +72,27 @@ New findings:
 | E-1 | Low | `examples/live_demo` cannot reach `pr_created` unattended: its v2 renames `payer`→`payer_id` and `charge_id`→`payment_id`, which the differ can only infer (`requires_review`), and its test is a caller target. The test org used a v2 without renames. | **Fixed**: `live_demo` v2 now keeps `operationId` `createCharge`, `payer` and `charge_id` (4 changes, none `requires_review`); its test fails on v1. The inferred-move review case is kept as a unit test. Not re-run live |
 | H-1 | Low | `deploy/staging/down.sh` leaves the anonymous volume of the `patchpr-staging-restore` helper (`checks.py` starts it with `docker run -d`, `down.sh` removes it without `-v`). | **Fixed**: `down.sh` and `checks.py` remove it with `docker rm -fv`. Not re-run live |
 
-Still untested: GitHub-originated webhooks (B-7), a K-02 stop between two successful provider calls,
-the Gemini provider, load, and any multi-host topology.
+Still untested: a K-02 stop between two successful provider calls (Finding B fix, not yet re-run
+live), the Gemini provider, load, and any multi-host topology.
+
+## 0b. B-7: live GitHub webhooks (2026-12-12)
+
+Verified against a live, publicly reachable PatchPR API on Render Free (Docker image) with Neon Free
+PostgreSQL (`sslmode=require`, schema at migration `0011`), receiving deliveries from the test
+GitHub App. **Result: PASS.**
+
+| Check | Result | Evidence |
+|---|---|---|
+| Unsigned webhook | **PASS** | rejected `401` |
+| Real GitHub HMAC (`X-Hub-Signature-256`) | **PASS** | GitHub-signed deliveries accepted |
+| Push to a `pending` repository | **PASS** | `200` `ignored` / `repo_not_registered_for_tenant` |
+| `openapi.json` push to a `verified` repository | **PASS** | `202` `queued` |
+| Redelivery (same `X-GitHub-Delivery`) | **PASS** | `200` `duplicate`, same `job_id` |
+| Push changing only `README.md` | **PASS** | `200` `ignored` / `no_openapi_spec_changed` |
+| `installation_repositories` / `removed` | **PASS** | `200` `revoked`; repository immediately `rejected` |
+
+Notes: Render Free and Neon Free are a test setup, not a production tier. On a public host `/docs`
+and `/openapi.json` are unauthenticated (F-5, still open).
 
 ## 1. Verdict
 
@@ -289,7 +308,7 @@ scan missed logs discarded by `compose down`, so they are now saved first.
 | ~~B-5~~ | F-2 / F-3 secrets in access logs and in `test_cmd` at rest | Old backups only (see section 0) | Resolved in `c7c18f3`, `09deb3a` |
 | ~~B-9~~ | N-1 connection pool fails fast under concurrency | — | Fixed; a load test is still outstanding |
 | B-6 | No image vulnerability scan | Image sign-off | Install a scanner (e.g. Trivy); a change outside the repo, so not done |
-| B-7 | Webhook delivery path undecided | Live GitHub-originated webhooks | Decision: replay, relay or tunnel |
+| ~~B-7~~ | Webhook delivery path undecided | — | Resolved 2026-12-12: live GitHub webhooks to a public Render Free API + Neon Free PostgreSQL, all checks PASS (section 0b) |
 | B-8 | Dedicated staging host not provisioned | Any non-laptop staging | Infrastructure (owner action) |
 | — | Not attempted | Load/soak test, external pentest, DR drill on real infra, alert rules | Out of scope here |
 

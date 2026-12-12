@@ -4,6 +4,7 @@ import os
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
@@ -141,6 +142,36 @@ def _sanitize_event(event: JobEvent) -> JobEvent:
     return event.model_copy(update={"details": sanitize_details(event.details)})
 
 
+# Worker lease/claim bookkeeping (fencing token, worker identity, lease deadline). Tenants never
+# see it; the platform admin keeps the full record for operations and debugging.
+TENANT_HIDDEN_JOB_FIELDS = frozenset({"claim_token", "claimed_by", "lease_expires_at"})
+# Keys a worker writes into event details (job_claimed: worker_id, claim_token and, on crash
+# recovery, previous_claimed_by).
+TENANT_HIDDEN_EVENT_DETAIL_KEYS = frozenset({"claim_token", "worker_id", "previous_claimed_by"})
+
+
+def _tenant_job_payload(job: MigrationJob) -> dict[str, Any]:
+    """JSON for a tenant caller: the sanitized job without worker-internal claim fields."""
+    return job.model_dump(mode="json", exclude=set(TENANT_HIDDEN_JOB_FIELDS))
+
+
+def _tenant_event_payload(event: JobEvent) -> dict[str, Any]:
+    payload = event.model_dump(mode="json")
+    payload["details"] = {
+        key: value
+        for key, value in (payload.get("details") or {}).items()
+        if key not in TENANT_HIDDEN_EVENT_DETAIL_KEYS
+    }
+    return payload
+
+
+def _job_response(job: MigrationJob, auth: AuthContext, status_code: int) -> Any:
+    """Admin callers get the full MigrationJob; tenant callers get it without claim fields."""
+    if auth.is_admin:
+        return job
+    return JSONResponse(content=_tenant_job_payload(job), status_code=status_code)
+
+
 def _sanitize_pr(pr: Optional[PullRequestRecord]) -> Optional[PullRequestRecord]:
     if pr is None:
         return None
@@ -159,7 +190,7 @@ def list_jobs(
     limit: int = Query(default=50, ge=1, le=100),
     cursor: Optional[str] = Query(default=None),
     auth: AuthContext = Depends(require_rate_limit),
-) -> JobListResponse:
+) -> JobListResponse | JSONResponse:
     """Lists migration jobs with keyset cursor pagination, scoped to tenant when applicable."""
     manager = resolve_job_manager(request)
     try:
@@ -175,6 +206,14 @@ def list_jobs(
             detail=sanitize_text(str(exc)) or "Invalid pagination cursor",
         ) from exc
     jobs = [_sanitize_job(j) for j in raw_jobs]
+    if not auth.is_admin:
+        return JSONResponse(
+            content={
+                "jobs": [_tenant_job_payload(j) for j in jobs],
+                "count": len(jobs),
+                "next_cursor": next_cursor,
+            }
+        )
     return JobListResponse(jobs=jobs, count=len(jobs), next_cursor=next_cursor)
 
 
@@ -183,7 +222,7 @@ def get_job_detail(
     request: Request,
     job_id: str,
     auth: AuthContext = Depends(require_rate_limit),
-) -> JobDetailResponse:
+) -> JobDetailResponse | JSONResponse:
     """Returns a migration job, its append-only events, and any pull request record."""
     manager = resolve_job_manager(request)
     job = manager.get_job(job_id)
@@ -194,6 +233,14 @@ def get_job_detail(
         )
     events = [_sanitize_event(e) for e in manager.get_job_events(job_id)]
     pr = _sanitize_pr(manager.get_pull_request(job_id))
+    if not auth.is_admin:
+        return JSONResponse(
+            content={
+                "job": _tenant_job_payload(_sanitize_job(job)),
+                "events": [_tenant_event_payload(e) for e in events],
+                "pull_request": pr.model_dump(mode="json") if pr is not None else None,
+            }
+        )
     return JobDetailResponse(job=_sanitize_job(job), events=events, pull_request=pr)
 
 
@@ -203,7 +250,7 @@ def create_job(
     body: CreateJobRequest,
     response: Response,
     auth: AuthContext = Depends(require_rate_limit),
-) -> MigrationJob:
+) -> MigrationJob | JSONResponse:
     """Explicitly enqueues a migration job without executing it in the HTTP request."""
     if body.test_cmd is not None and command_contains_secret(body.test_cmd):
         # Checked here, not in a field validator, so the 422 never echoes the value back (F-3).
@@ -279,7 +326,11 @@ def create_job(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="delivery_id already in use")
     if is_duplicate:
         response.status_code = status.HTTP_200_OK
-    return _sanitize_job(job)
+    return _job_response(
+        _sanitize_job(job),
+        auth,
+        status.HTTP_200_OK if is_duplicate else status.HTTP_202_ACCEPTED,
+    )
 
 
 def _scoped_api_delivery_id(tenant_id: str | None, delivery_id: str) -> str:
@@ -291,7 +342,7 @@ def retry_job(
     request: Request,
     job_id: str,
     auth: AuthContext = Depends(require_rate_limit),
-) -> MigrationJob:
+) -> MigrationJob | JSONResponse:
     """Requeues a failed or needs_review migration job for worker execution."""
     manager = resolve_job_manager(request)
     if auth.tenant_id is not None:
@@ -313,7 +364,7 @@ def retry_job(
             status_code=status.HTTP_409_CONFLICT,
             detail=sanitize_text(str(exc)) or "Job cannot be retried in its current state",
         ) from exc
-    return _sanitize_job(job)
+    return _job_response(_sanitize_job(job), auth, status.HTTP_202_ACCEPTED)
 
 
 @router.delete("/{job_id}")

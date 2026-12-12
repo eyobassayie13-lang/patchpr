@@ -1,4 +1,9 @@
-"""GET /tenants/me (tenant self-lookup for the UI backend)."""
+"""GET /tenants/me (tenant self-lookup for the UI backend) and F-5 (API docs off by default).
+
+F-5 (docs/staging-readiness.md): /docs, /redoc and /openapi.json were served without
+authentication on every deployment, including the public one. They are now disabled unless
+PATCHPR_ENABLE_DOCS is explicitly 1/true/yes.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +12,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from patchpr.api.app import create_app
+from patchpr.api.app import _declared_query_params, create_app
 from patchpr.storage.database import Database
 
 ADMIN_KEY = "admin_tenant_me_test_key_" + "0" * 8
+DOC_PATHS = ("/docs", "/redoc", "/openapi.json")
 SAFE_FIELDS = {"id", "name", "slug", "github_installation_id", "daily_job_limit", "max_tokens_per_job", "created_at"}
 
 
@@ -85,3 +91,37 @@ def test_admin_key_is_403_with_or_without_tenant_scope(client: TestClient, scope
     resp = client.get("/tenants/me", headers=headers)
     assert resp.status_code == 403
     assert resp.json()["detail"] == "tenant_api_key_required"
+
+
+# --- F-5: docs gated by PATCHPR_ENABLE_DOCS -----------------------------------------------------
+
+def _app_client(tmp_path: Path) -> TestClient:
+    return TestClient(create_app(db=Database(db_path=tmp_path / "docs.db"), api_key=ADMIN_KEY))
+
+
+@pytest.mark.parametrize("value", [None, "", "false", "0", "no", "off", "on", "enabled"])
+def test_docs_are_404_unless_explicitly_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value):
+    if value is None:
+        monkeypatch.delenv("PATCHPR_ENABLE_DOCS", raising=False)
+    else:
+        monkeypatch.setenv("PATCHPR_ENABLE_DOCS", value)
+    with _app_client(tmp_path) as c:
+        for path in DOC_PATHS:
+            assert c.get(path).status_code == 404, path
+        assert c.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", " Yes "])
+def test_docs_are_served_when_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str):
+    monkeypatch.setenv("PATCHPR_ENABLE_DOCS", value)
+    with _app_client(tmp_path) as c:
+        for path in DOC_PATHS:
+            assert c.get(path).status_code == 200, path
+        assert "/tenants/me" in c.get("/openapi.json").json()["paths"]
+
+
+def test_access_log_still_knows_declared_query_params_with_docs_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F-2 builds its query-name allowlist from app.openapi(), which must not depend on F-5."""
+    monkeypatch.delenv("PATCHPR_ENABLE_DOCS", raising=False)
+    app = create_app(db=Database(db_path=tmp_path / "f2.db"), api_key=ADMIN_KEY)
+    assert {"status", "limit", "cursor"} <= _declared_query_params(app)

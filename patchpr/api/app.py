@@ -1,6 +1,7 @@
 """FastAPI application factory for the PatchPR Webhook Gateway (Milestone 2C-2)."""
 
 import logging
+import os
 import time
 import urllib.parse
 from collections.abc import Iterable
@@ -59,6 +60,11 @@ async def _send_json_error(
 ) -> None:
     response = JSONResponse(status_code=status_code, content={"detail": detail})
     await response(scope, receive, send)
+
+
+def docs_enabled_from_env() -> bool:
+    """True only when PATCHPR_ENABLE_DOCS is explicitly 1/true/yes (F-5: off by default)."""
+    return os.environ.get("PATCHPR_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
 
 
 access_logger = logging.getLogger("patchpr.access")
@@ -274,10 +280,15 @@ def create_app(
             if owns_db:
                 active_db.close()
 
+    docs_enabled = docs_enabled_from_env()
     fastapi_app = FastAPI(
         title="PatchPR Webhook Gateway",
         version=__version__,
         lifespan=lifespan,
+        # Interactive docs and the schema are off unless PATCHPR_ENABLE_DOCS is set (F-5).
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
     fastapi_app.state.db = db
     fastapi_app.state.webhook_secret = webhook_secret

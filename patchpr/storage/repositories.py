@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import threading
 from typing import Any, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
@@ -48,7 +49,8 @@ _EXTRA_SECRET_PATTERNS = [
     re.compile(r"gsk_[A-Za-z0-9_\-]{16,}"),
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"gh[opsu]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"gh[opsur]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"ppr_(?:tnt|ses)_[A-Za-z0-9]{16,}"),
     re.compile(r"x-access-token:[^\s@\"']+"),
     re.compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
@@ -1345,6 +1347,8 @@ class JobRepository:
         daily_job_limit: int = 50,
         max_tokens_per_job: int = 32000,
         tenant_id: Optional[str] = None,
+        github_user_id: str | None = None,
+        github_login: str | None = None,
     ) -> dict[str, Any]:
         """Creates and returns a tenant record."""
         if not name or not name.strip():
@@ -1353,25 +1357,29 @@ class JobRepository:
         now_ts = _to_ts(_utc_now())
         try:
             with self.db.transaction() as tx:
+                columns = [
+                    "id", "name", "slug", "github_installation_id", "api_key_hash",
+                    "daily_job_limit", "max_tokens_per_job", "created_at",
+                ]
+                values: list[Any] = [
+                    tid,
+                    name.strip(),
+                    slug.strip() if slug else None,
+                    github_installation_id.strip() if github_installation_id else None,
+                    api_key_hash.strip() if api_key_hash else None,
+                    daily_job_limit,
+                    max_tokens_per_job,
+                    now_ts,
+                ]
+                # Sign-in columns (migration 0014) are named only when set, so admin-created
+                # tenants use exactly the statement they always have.
+                if github_user_id is not None:
+                    columns += ["github_user_id", "github_login"]
+                    values += [str(github_user_id), github_login]
                 row = tx.fetchone(
-                    """
-                    INSERT INTO tenants (
-                        id, name, slug, github_installation_id, api_key_hash,
-                        daily_job_limit, max_tokens_per_job, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    RETURNING *
-                    """,
-                    (
-                        tid,
-                        name.strip(),
-                        slug.strip() if slug else None,
-                        github_installation_id.strip() if github_installation_id else None,
-                        api_key_hash.strip() if api_key_hash else None,
-                        daily_job_limit,
-                        max_tokens_per_job,
-                        now_ts,
-                    ),
+                    f"INSERT INTO tenants ({', '.join(columns)}) "
+                    f"VALUES ({', '.join('?' for _ in columns)}) RETURNING *",
+                    tuple(values),
                 )
                 assert row is not None
                 return dict(row)
@@ -1410,6 +1418,163 @@ class JobRepository:
                 (str(installation_id).strip(),),
             )
             return dict(row) if row is not None else None
+
+    # --- GitHub sign-in: installation ownership and dashboard sessions ---------------------------
+
+    def claim_installation_tenant(
+        self,
+        installation_id: str,
+        *,
+        github_user_id: str,
+        github_login: str,
+        name: str,
+        daily_job_limit: int = 5,
+        max_tokens_per_job: int = 20000,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Returns the tenant for a GitHub App installation the caller has proven access to.
+
+        Outcomes: ("existing", tenant) when this GitHub user already owns it; ("created", tenant)
+        when no tenant had it yet; ("conflict", None) when a tenant exists for it that this user does
+        not own, including admin-created tenants with no github_user_id, which are never taken over.
+        The installation_id column is UNIQUE, so two concurrent first sign-ins cannot both create.
+        """
+        installation_id = str(installation_id).strip()
+        github_user_id = str(github_user_id).strip()
+        if not installation_id or not github_user_id:
+            raise ValueError("installation_id and github_user_id are required")
+        for _ in range(2):  # a concurrent creator wins the insert: re-read and apply the same rules
+            existing = self.get_tenant_by_installation_id(installation_id)
+            if existing is not None:
+                if str(existing.get("github_user_id") or "") != github_user_id:
+                    return "conflict", None
+                if existing.get("github_login") != github_login:
+                    with self.db.transaction() as tx:
+                        row = tx.fetchone(
+                            "UPDATE tenants SET github_login = ? WHERE id = ? RETURNING *",
+                            (github_login, existing["id"]),
+                        )
+                    existing = dict(row) if row is not None else existing
+                return "existing", existing
+            try:
+                created = self.create_tenant(
+                    name,
+                    github_installation_id=installation_id,
+                    daily_job_limit=daily_job_limit,
+                    max_tokens_per_job=max_tokens_per_job,
+                    github_user_id=github_user_id,
+                    github_login=github_login,
+                )
+                return "created", created
+            except TenantConflictError:
+                continue
+        return "conflict", None
+
+    def list_tenants_by_github_user(self, github_user_id: str) -> list[dict[str, Any]]:
+        """Tenants linked to a GitHub user, oldest first."""
+        if not github_user_id or not str(github_user_id).strip():
+            return []
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                "SELECT * FROM tenants WHERE github_user_id = ? ORDER BY created_at ASC, id ASC",
+                (str(github_user_id).strip(),),
+            )
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _session_aad_scope(session_id: str) -> tuple[str, str]:
+        # KeyVault AAD is "<scope>|<kind>": binds each sealed token to its own session row.
+        return f"user_session:{session_id}", "github_user_token"
+
+    def create_user_session(
+        self,
+        *,
+        github_user_id: str,
+        github_login: str,
+        github_token: str,
+        vault: KeyVault,
+        tenant_id: str | None = None,
+        ttl: timedelta = timedelta(hours=24),
+    ) -> tuple[str, dict[str, Any]]:
+        """Creates a dashboard session and returns (raw `ppr_ses_` token, row).
+
+        Only the token's SHA-256 is stored; the GitHub token is envelope-encrypted. The raw session
+        token is returned once and never stored or logged. Expired sessions are purged here.
+        """
+        if not github_token or not github_token.strip():
+            raise ValueError("github_token must be a non-empty string")
+        session_id = str(uuid.uuid4())
+        raw_token = f"ppr_ses_{secrets.token_hex(32)}"
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        sealed = vault.seal(*self._session_aad_scope(session_id), github_token.strip())
+        now = _utc_now()
+        with self.db.transaction() as tx:
+            tx.execute("DELETE FROM user_sessions WHERE expires_at < ?", (_to_ts(now),))
+            row = tx.fetchone(
+                """
+                INSERT INTO user_sessions (
+                    id, token_hash, github_user_id, github_login, tenant_id,
+                    encrypted_github_token, token_nonce, wrapped_dek, kek_version,
+                    expires_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    token_hash,
+                    str(github_user_id),
+                    github_login,
+                    tenant_id,
+                    sealed.ciphertext,
+                    sealed.nonce,
+                    sealed.wrapped_dek,
+                    sealed.kek_version,
+                    _to_ts(now + ttl),
+                    _to_ts(now),
+                ),
+            )
+        assert row is not None
+        return raw_token, dict(row)
+
+    def get_user_session_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        """Returns an unexpired session by SHA-256 token hash, or None (missing or expired)."""
+        if not token_hash or not token_hash.strip():
+            return None
+        with self.db.transaction() as tx:
+            row = tx.fetchone("SELECT * FROM user_sessions WHERE token_hash = ?", (token_hash.strip(),))
+        if row is None:
+            return None
+        session = dict(row)
+        expires_at = _from_ts(session.get("expires_at"))
+        if expires_at is None or expires_at <= _utc_now():
+            return None
+        return session
+
+    def open_user_session_github_token(self, session: dict[str, Any], vault: KeyVault) -> str:
+        """Decrypts the GitHub token sealed in a session row (never log the result)."""
+        encrypted = EncryptedKey(
+            ciphertext=bytes(session["encrypted_github_token"]),
+            nonce=bytes(session["token_nonce"]),
+            wrapped_dek=bytes(session["wrapped_dek"]),
+            kek_version=str(session["kek_version"]),
+            last4="",
+        )
+        return vault.open(*self._session_aad_scope(str(session["id"])), encrypted)
+
+    def set_user_session_tenant(self, session_id: str, tenant_id: str) -> dict[str, Any] | None:
+        """Links a session to a tenant (after the installation was verified with GitHub)."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "UPDATE user_sessions SET tenant_id = ? WHERE id = ? RETURNING *",
+                (tenant_id, session_id),
+            )
+        return dict(row) if row is not None else None
+
+    def delete_user_session(self, session_id: str) -> bool:
+        """Revokes a session. Returns True when a row was deleted."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone("DELETE FROM user_sessions WHERE id = ? RETURNING id", (session_id,))
+        return row is not None
 
     def save_tenant_provider_key(
         self,

@@ -454,6 +454,46 @@ def _apply_0013_more_byok_providers(tx: Transaction, backend: str) -> None:
     tx.execute("ALTER TABLE tenant_provider_keys_0013 RENAME TO tenant_provider_keys")
 
 
+
+def _apply_0014_github_oauth_sessions(tx: Transaction, backend: str) -> None:
+    """GitHub sign-in: links tenants to the GitHub user who connected them, and stores dashboard
+    sessions (`ppr_ses_` tokens, SHA-256 hashed) with the user's GitHub token sealed by the same
+    KeyVault envelope encryption as BYOK keys (ciphertext, nonce, wrapped DEK, KEK version).
+
+    tenants.github_user_id is a lookup index, not unique: one GitHub user may own several
+    installations (a personal account and organisations), each its own tenant. Idempotent.
+    """
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    blob_type = "BYTEA" if backend == "postgres" else "BLOB"
+    if backend == "postgres":
+        tx.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS github_user_id TEXT")
+        tx.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS github_login TEXT")
+    else:
+        existing = {str(row["name"]) for row in tx.fetchall("PRAGMA table_info(tenants)")}
+        for column in ("github_user_id", "github_login"):
+            if column not in existing:
+                tx.execute(f"ALTER TABLE tenants ADD COLUMN {column} TEXT")
+    tx.execute("CREATE INDEX IF NOT EXISTS idx_tenants_github_user_id ON tenants (github_user_id)")
+    tx.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            github_user_id TEXT NOT NULL,
+            github_login TEXT NOT NULL,
+            tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+            encrypted_github_token {blob_type} NOT NULL,
+            token_nonce {blob_type} NOT NULL,
+            wrapped_dek {blob_type} NOT NULL,
+            kek_version TEXT NOT NULL,
+            expires_at {ts_type} NOT NULL,
+            created_at {ts_type} NOT NULL
+        )
+        """
+    )
+    tx.execute("CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions (expires_at)")
+    tx.execute("CREATE INDEX IF NOT EXISTS idx_user_sessions_tenant_id ON user_sessions (tenant_id)")
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -519,6 +559,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0013_more_byok_providers",
         description="Allow openai, anthropic and openrouter BYOK keys in tenant_provider_keys",
         apply=_apply_0013_more_byok_providers,
+    ),
+    SchemaMigration(
+        version="0014_github_oauth_sessions",
+        description="Add tenants.github_user_id/github_login and user_sessions for GitHub sign-in",
+        apply=_apply_0014_github_oauth_sessions,
     ),
 )
 

@@ -888,6 +888,7 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             "tenant_repositories",
             "tenant_provider_keys",
             "rate_limit_counters",  # 0009: shared API rate limits across replicas
+            "user_sessions",  # 0014: GitHub sign-in dashboard sessions
         }
         for saas_table in ("users", "organizations", "organization_members", "repositories", "api_sources", "subscriptions"):
             assert saas_table not in tables

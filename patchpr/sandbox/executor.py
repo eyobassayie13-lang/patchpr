@@ -69,8 +69,9 @@ _SECRET_PATTERNS = (
     re.compile(r"gsk_[A-Za-z0-9_\-]{16,}"),
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"gh[opsu]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"gh[opsur]_[A-Za-z0-9_]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"ppr_(?:tnt|ses)_[A-Za-z0-9]{16,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}"),
     re.compile(r"AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]{10,}", re.IGNORECASE),
     re.compile(

@@ -1,6 +1,7 @@
 // Input checks for values the BFF puts into upstream URL paths or forwards as bodies.
 
-export const PROVIDERS = ["groq", "gemini"] as const;
+// Mirrors TENANT_PROVIDERS in patchpr/models.py.
+export const PROVIDERS = ["groq", "gemini", "openai", "anthropic", "openrouter"] as const;
 export type Provider = (typeof PROVIDERS)[number];
 
 export function isProvider(value: string): value is Provider {

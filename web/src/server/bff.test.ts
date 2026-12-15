@@ -78,8 +78,8 @@ describe("login rate limiter", () => {
 
 describe("input validation", () => {
   it("validates path segments and body fields", () => {
-    expect(isProvider("groq") && isProvider("gemini")).toBe(true);
-    expect(isProvider("openai")).toBe(false);
+    for (const provider of ["groq", "gemini", "openai", "anthropic", "openrouter"]) expect(isProvider(provider)).toBe(true);
+    for (const bad of ["foo", "OpenAI", "", "groq/../x", "constructor"]) expect(isProvider(bad)).toBe(false);
     expect(isSafeId("688eee15-5217-43c4-9ad2-b3be22ab06ad")).toBe(true);
     for (const bad of ["../keys", "a/b", "", "x".repeat(129), "id?x=1"]) expect(isSafeId(bad)).toBe(false);
     expect(pickStrings({ full_name: " acme/api ", extra: "x", spec_path: "  ", n: 1 }, ["full_name", "spec_path", "n"])).toEqual({

@@ -11,7 +11,7 @@ export interface Tenant {
 }
 
 export interface ProviderKey {
-  provider: "groq" | "gemini";
+  provider: Provider;
   last4: string;
   status: string;
   model: string | null;
@@ -127,9 +127,32 @@ export const RETRYABLE_JOB_STATUSES = new Set(["failed", "needs_review", "no_imp
 export const CANCELLABLE_JOB_STATUSES = new Set(["pending", "queued"]);
 export const MAX_ATTEMPTS = 3;
 
-export const MODELS: Record<"groq" | "gemini", string[]> = {
+export type Provider = "groq" | "gemini" | "openai" | "anthropic" | "openrouter";
+
+// Mirrors ALLOWED_TENANT_MODELS in patchpr/models.py; the first entry is the form's default.
+export const MODELS: Record<Provider, string[]> = {
   groq: ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
   gemini: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+  openai: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3-astra"],
+  anthropic: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+  openrouter: ["anthropic/claude-sonnet-5.5", "openai/gpt-6.2-sol", "openrouter/free"],
+};
+
+export const PROVIDER_LABELS: Record<Provider, string> = {
+  groq: "Groq",
+  gemini: "Gemini",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  openrouter: "OpenRouter",
+};
+
+/** Key prefix hint shown in the (password) key field; never validated client-side. */
+export const KEY_PLACEHOLDERS: Record<Provider, string> = {
+  groq: "gsk_…",
+  gemini: "AIza…",
+  openai: "sk-…",
+  anthropic: "sk-ant-…",
+  openrouter: "sk-or-…",
 };
 
 export function formatTime(value: string | null | undefined): string {

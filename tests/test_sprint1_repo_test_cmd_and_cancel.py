@@ -84,7 +84,7 @@ def test_migration_0012_adds_nullable_repository_test_cmd_idempotently(tmp_path:
             )
 
         monkeypatch.setattr(migrations, "MIGRATIONS", full)
-        assert migrations.run_migrations(db) == ["0012_repository_test_cmd"]
+        assert migrations.run_migrations(db)[0] == "0012_repository_test_cmd"
         assert migrations.run_migrations(db) == []  # recorded: not applied twice
         # Re-running the step itself is a no-op (column already present).
         with db.transaction() as tx:
@@ -92,7 +92,7 @@ def test_migration_0012_adds_nullable_repository_test_cmd_idempotently(tmp_path:
 
         rows = repo.list_tenant_repositories("t1")
         assert rows[0]["test_cmd"] is None  # existing rows keep auto-detection
-        assert migrations.LATEST_SCHEMA_VERSION == "0012_repository_test_cmd"
+        assert "0012_repository_test_cmd" in migrations.EXPECTED_MIGRATION_VERSIONS
         assert migrations.check_database_readiness(db)["ready"] is True
     finally:
         db.close()

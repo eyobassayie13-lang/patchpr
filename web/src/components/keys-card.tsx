@@ -2,11 +2,9 @@
 
 import { useState, type FormEvent } from "react";
 
-import { formatTime, MODELS, type ProviderKey } from "./api";
+import { formatTime, KEY_PLACEHOLDERS, MODELS, PROVIDER_LABELS, type Provider, type ProviderKey } from "./api";
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, Select, SuccessText } from "./ui";
 import { mutate, useFlash, useResource } from "./use-resource";
-
-type Provider = "groq" | "gemini";
 
 export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSignedOut: () => void }) {
   const { data, error, loading, loadedAt, reload } = useResource<{ keys: ProviderKey[] }>("/api/keys", refreshKey, onSignedOut);
@@ -29,20 +27,21 @@ export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
     setBusy(false);
     setFormError(result.error);
     if (!result.error) {
-      flash(`${provider === "groq" ? "Groq" : "Gemini"} key validated and saved.`);
+      flash(`${PROVIDER_LABELS[provider]} key validated and saved.`);
       reload();
     }
   }
 
   async function remove(p: string) {
     if (deleting) return;
-    if (!window.confirm(`Delete the ${p} key? Jobs will fail until a key is saved again.`)) return;
+    const label = PROVIDER_LABELS[p as Provider] ?? p;
+    if (!window.confirm(`Delete the ${label} key? Jobs will fail until a key is saved again.`)) return;
     setDeleting(p);
     const result = await mutate(onSignedOut, `/api/keys/${p}`, { method: "DELETE" });
     setDeleting(null);
     setFormError(result.error);
     if (!result.error) {
-      flash(`${p} key deleted.`);
+      flash(`${label} key deleted.`);
       reload();
     }
   }
@@ -62,7 +61,7 @@ export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
           <li key={k.provider} className="flex items-center gap-3 py-2.5">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium capitalize text-fg">{k.provider}</span>
+                <span className="text-xs font-medium text-fg">{PROVIDER_LABELS[k.provider] ?? k.provider}</span>
                 <span className="font-mono text-[11px] text-muted">••••{k.last4}</span>
                 <Badge tone={k.status === "active" ? "green" : "red"}>{k.status}</Badge>
               </div>
@@ -74,7 +73,7 @@ export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
               variant="danger"
               onClick={() => remove(k.provider)}
               disabled={deleting !== null}
-              aria-label={`Delete ${k.provider} key`}
+              aria-label={`Delete ${PROVIDER_LABELS[k.provider] ?? k.provider} key`}
             >
               {deleting === k.provider ? "Deleting…" : "Delete"}
             </Button>
@@ -92,8 +91,9 @@ export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
               setModel(MODELS[p][0]);
             }}
           >
-            <option value="groq">Groq</option>
-            <option value="gemini">Gemini</option>
+            {(Object.keys(PROVIDER_LABELS) as Provider[]).map((p) => (
+              <option key={p} value={p}>{PROVIDER_LABELS[p]}</option>
+            ))}
           </Select>
         </Field>
         <Field label="Model">
@@ -108,7 +108,7 @@ export function KeysCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
             type="password"
             autoComplete="off"
             spellCheck={false}
-            placeholder={provider === "groq" ? "gsk_…" : "AIza…"}
+            placeholder={KEY_PLACEHOLDERS[provider]}
             value={key}
             onChange={(e) => setKey(e.target.value)}
             className="font-mono"

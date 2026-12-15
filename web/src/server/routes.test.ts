@@ -6,7 +6,7 @@ import { POST as login } from "@/app/api/auth/login/route";
 import { GET as listJobs } from "@/app/api/jobs/route";
 import { GET as jobDetail } from "@/app/api/jobs/[jobId]/route";
 import { POST as cancelJob } from "@/app/api/jobs/[jobId]/cancel/route";
-import { PUT as putKey } from "@/app/api/keys/[provider]/route";
+import { DELETE as deleteKey, PUT as putKey } from "@/app/api/keys/[provider]/route";
 import { GET as me } from "@/app/api/me/route";
 import { PATCH as patchRepo } from "@/app/api/repositories/[repoId]/route";
 import { GET as listRepos, POST as addRepo } from "@/app/api/repositories/route";
@@ -352,5 +352,94 @@ describe("POST /api/repositories", () => {
     expect(response.status).toBe(202);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ full_name: "acme/api", test_cmd: "pytest -q" });
     expect((await response.json()).repository).toMatchObject({ test_cmd: "pytest -q" });
+  });
+});
+
+describe("PUT/DELETE /api/keys/[provider] for the hosted providers", () => {
+  const CASES = [
+    { provider: "openai", key: "sk-proj-" + "F".repeat(40), model: "gpt-6.2-sol" },
+    { provider: "anthropic", key: "sk-ant-api03-" + "F".repeat(40), model: "claude-sonnet-5-5" },
+    { provider: "openrouter", key: "sk-or-v1-" + "f".repeat(64), model: "anthropic/claude-sonnet-5.5" },
+  ] as const;
+  const META = { last4: "FFFF", status: "active", kek_version: "1", created_at: "x", last_verified_at: "x" };
+
+  for (const { provider, key, model } of CASES) {
+    it(`saves a ${provider} key without echoing it, and deletes it`, async () => {
+      fetchMock.mockImplementation(async (_url: unknown, init: { method?: string }) =>
+        init.method === "DELETE"
+          ? reply(200, { deleted: true, provider })
+          : reply(200, { provider, model, ...META, api_key: key, ciphertext: "c" }));
+      const cookie = await sessionCookie();
+      const saved = await putKey(
+        await req(`/api/keys/${provider}`, { method: "PUT", cookie, body: { api_key: ` ${key} `, model, extra: "x" } }),
+        params({ provider }),
+      );
+      expect(saved.status).toBe(200);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(String(url)).toBe(`https://api.example.test/tenants/${TENANT.id}/keys/${provider}`);
+      expect(init.method).toBe("PUT");
+      expect(JSON.parse(init.body)).toEqual({ api_key: key, model });
+      const text = await saved.text();
+      expect(text).not.toContain(key);
+      expect(text).not.toMatch(/api_key|ciphertext/);
+      expect(JSON.parse(text).key).toMatchObject({ provider, model, last4: "FFFF" });
+
+      const deleted = await deleteKey(await req(`/api/keys/${provider}`, { method: "DELETE", cookie }), params({ provider }));
+      expect(deleted.status).toBe(200);
+      expect(await deleted.json()).toEqual({ deleted: true, provider });
+      expect(fetchMock.mock.calls[1][1].method).toBe("DELETE");
+    });
+  }
+
+  it("rejects unknown providers without calling the API", async () => {
+    const cookie = await sessionCookie();
+    for (const provider of ["foo", "OpenAI", "anthropic/../tenants", ""]) {
+      const put = await putKey(await req(`/api/keys/x`, { method: "PUT", cookie, body: { api_key: "k" } }), params({ provider }));
+      expect(put.status).toBe(400);
+      expect((await put.json()).error).toBe("Provider must be one of: groq, gemini, openai, anthropic, openrouter.");
+      const del = await deleteKey(await req(`/api/keys/x`, { method: "DELETE", cookie }), params({ provider }));
+      expect(del.status).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses cross-site and Origin-less key changes", async () => {
+    const cookie = await sessionCookie();
+    for (const origin of ["https://evil.example", null]) {
+      const put = await putKey(
+        await req("/api/keys/anthropic", { method: "PUT", cookie, origin, body: { api_key: CASES[1].key } }),
+        params({ provider: "anthropic" }),
+      );
+      expect(put.status).toBe(403);
+      const del = await deleteKey(await req("/api/keys/openrouter", { method: "DELETE", cookie, origin }), params({ provider: "openrouter" }));
+      expect(del.status).toBe(403);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("logs out on upstream 401 and passes provider_key_invalid / disallowed-model errors through", async () => {
+    const cookie = await sessionCookie();
+    fetchMock.mockResolvedValueOnce(reply(401, { detail: "Invalid API key" }));
+    const revoked = await deleteKey(await req("/api/keys/openai", { method: "DELETE", cookie }), params({ provider: "openai" }));
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get("set-cookie")).toMatch(/patchpr_session=;/);
+
+    fetchMock.mockResolvedValueOnce(reply(400, { detail: "provider_key_invalid" }));
+    const invalid = await putKey(
+      await req("/api/keys/openai", { method: "PUT", cookie, body: { api_key: CASES[0].key } }),
+      params({ provider: "openai" }),
+    );
+    expect(invalid.status).toBe(400);
+    const invalidText = await invalid.text();
+    expect(invalidText).not.toContain(CASES[0].key);
+    expect(JSON.parse(invalidText).error).toBe("The provider rejected this API key. Check it and try again.");
+
+    fetchMock.mockResolvedValueOnce(reply(422, { detail: "Model 'gpt-4' is not allowed for provider 'openai'" }));
+    const badModel = await putKey(
+      await req("/api/keys/openai", { method: "PUT", cookie, body: { api_key: CASES[0].key, model: "gpt-4" } }),
+      params({ provider: "openai" }),
+    );
+    expect(badModel.status).toBe(422);
+    expect((await badModel.json()).error).toBe("Model 'gpt-4' is not allowed for provider 'openai'");
   });
 });

@@ -268,7 +268,7 @@ def test_sprint1_migration_0012_repository_test_cmd_on_postgres(pg_db, monkeypat
     repo = JobRepository(pg_db)
     tenant = repo.create_tenant("A", slug="a", github_installation_id="1001")
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
-    assert migrations.run_migrations(pg_db) == ["0012_repository_test_cmd"]
+    assert migrations.run_migrations(pg_db)[0] == "0012_repository_test_cmd"
     with pg_db.transaction() as tx:
         full[index].apply(tx, pg_db.backend)  # idempotent re-run
     row = repo.create_tenant_repository(tenant["id"], "org-a/api", test_cmd="pytest -q")
@@ -302,3 +302,31 @@ def test_sprint1_cancel_racing_claims_never_runs_a_cancelled_job_on_postgres(pg_
         assert "claimed" not in outcomes and final == JobStatus.CANCELLED
     else:
         assert "claimed" in outcomes and final == JobStatus.RUNNING
+
+
+def test_sprint2_migration_0013_more_byok_providers_on_postgres(pg_db, monkeypatch):
+    import base64
+
+    from patchpr.security.vault import KeyVault
+
+    monkeypatch.setenv("PATCHPR_MASTER_KEY", base64.b64encode(os.urandom(32)).decode("ascii"))
+    full = migrations.MIGRATIONS
+    index = next(i for i, m in enumerate(full) if m.version.startswith("0013"))
+    monkeypatch.setattr(migrations, "MIGRATIONS", full[:index])
+    migrations.run_migrations(pg_db)
+    repo, vault = JobRepository(pg_db), KeyVault()
+    tenant = repo.create_tenant("A", slug="a", github_installation_id="1001")
+    repo.save_tenant_provider_key(tenant["id"], "groq", "gsk_" + "PgSprint2" + "x" * 30, vault=vault)
+    monkeypatch.setattr(migrations, "MIGRATIONS", full)
+    assert migrations.run_migrations(pg_db)[0] == "0013_more_byok_providers"
+    with pg_db.transaction() as tx:
+        full[index].apply(tx, pg_db.backend)  # idempotent re-run
+    for provider in ("openai", "anthropic", "openrouter"):
+        repo.save_tenant_provider_key(tenant["id"], provider, f"sk-{provider}-pg-sprint2-fake-key-0001", vault=vault)
+    assert repo.load_tenant_credentials(tenant["id"], vault).provider == "groq"
+    with pytest.raises(Exception, match="check"), pg_db.transaction() as tx:  # noqa: B017 - driver-specific class
+        tx.execute(
+            "INSERT INTO tenant_provider_keys (id, tenant_id, provider, ciphertext, nonce, wrapped_dek, kek_version,"
+            " last4, created_at) VALUES ('y', ?, 'foo', '\\x00', '\\x00', '\\x00', '1', 'abcd', now())",
+            (tenant["id"],),
+        )

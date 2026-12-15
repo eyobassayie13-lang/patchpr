@@ -33,6 +33,43 @@ export interface Repository {
   test_cmd: string | null; // saved verification command for webhook jobs; null = auto-detect
 }
 
+export type VerificationStatus = "pending" | "verified" | "rejected" | string;
+
+/** A client repository subscribed to an API source (many-to-many). */
+export interface ApiSourceTarget {
+  id: string;
+  api_source_id: string;
+  target_repo: string;
+  base_branch: string;
+  test_cmd: string | null; // null = auto-detect
+  verification_status: VerificationStatus;
+  verification_error: string | null;
+  verification_checked_at: string | null;
+  created_at: string;
+}
+
+/** Where an OpenAPI spec lives: a file in a GitHub repository, or a hosted HTTPS URL. */
+export interface ApiSource {
+  id: string;
+  name: string;
+  source_type: "github_repo" | "hosted_url";
+  repo_full_name: string | null;
+  spec_path: string | null;
+  base_branch: string | null;
+  verification_status: VerificationStatus;
+  verification_error: string | null;
+  verification_checked_at: string | null;
+  spec_url: string | null;
+  poll_interval_minutes: number;
+  last_spec_sha256: string | null;
+  last_polled_at: string | null;
+  last_poll_error: string | null;
+  poll_requested_at: string | null;
+  created_at: string;
+  updated_at: string;
+  targets: ApiSourceTarget[];
+}
+
 export interface PullRequest {
   github_pr_url: string;
   pr_number: number | null;

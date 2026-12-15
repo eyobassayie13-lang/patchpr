@@ -1,47 +1,15 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 
-import { api, SignedOutError, type GitHubRepository, type Repository } from "./api";
+import { type Repository } from "./api";
+import { useGitHubRepositories } from "./use-github-repositories";
 import { reposPollDelay } from "./polling";
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, repoTone, Select, SuccessText } from "./ui";
 import { mutate, useFlash, useResource } from "./use-resource";
 
 const EMPTY_FORM = { full_name: "", target_repo: "", spec_path: "openapi.json", base_branch: "main", test_cmd: "" };
 const TEST_CMD_PLACEHOLDER = "pytest -q  or  npm test";
-
-type Picker =
-  | { state: "off" } // invite-key sign-in: manual inputs only
-  | { state: "loading" }
-  | { state: "ready"; repositories: GitHubRepository[] }
-  | { state: "unavailable"; message: string }; // e.g. GitHub authorization expired: manual inputs
-
-/**
- * Repositories the PatchPR GitHub App can see for this workspace, for the pickers. Loaded once per
- * refresh; any failure other than a lost session falls back to typing names by hand.
- */
-function useGitHubRepositories(enabled: boolean, refreshKey: number, onSignedOut: () => void): Picker {
-  const [picker, setPicker] = useState<Picker>(enabled ? { state: "loading" } : { state: "off" });
-  useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    api<{ repositories: GitHubRepository[] }>("/api/github/repositories")
-      .then((result) => {
-        if (cancelled) return;
-        if (result.ok) setPicker({ state: "ready", repositories: result.data.repositories });
-        else setPicker({ state: "unavailable", message: result.error });
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof SignedOutError) onSignedOut();
-        else setPicker({ state: "unavailable", message: "Could not load repositories from GitHub." });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled, refreshKey, onSignedOut]);
-  return picker;
-}
 
 export function ReposCard({ refreshKey, onSignedOut, githubPickers = false }: {
   refreshKey: number;

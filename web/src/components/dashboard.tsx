@@ -2,11 +2,12 @@
 
 import { useState } from "react";
 
+import { ApiSourcesCard } from "./api-sources-card";
 import { api, SignedOutError, type AuthInfo, type Tenant } from "./api";
 import { JobsCard } from "./jobs-card";
 import { KeysCard } from "./keys-card";
 import { Logo } from "./logo";
-import { ReposCard } from "./repos-card";
+import { LegacyReposSection } from "./legacy-repos";
 import { Badge, Button } from "./ui";
 
 export function Dashboard({ tenant, auth, onTenant, onSignedOut }: {
@@ -81,9 +82,10 @@ export function Dashboard({ tenant, auth, onTenant, onSignedOut }: {
       <main className="mx-auto grid max-w-6xl gap-5 px-4 py-6 sm:px-6 lg:grid-cols-5">
         <div className="flex flex-col gap-5 lg:col-span-2">
           <KeysCard refreshKey={refreshKey} onSignedOut={onSignedOut} />
-          <ReposCard refreshKey={refreshKey} onSignedOut={onSignedOut} githubPickers={auth.type === "oauth"} />
+          <LegacyReposSection refreshKey={refreshKey} onSignedOut={onSignedOut} githubPickers={auth.type === "oauth"} />
         </div>
-        <div className="lg:col-span-3">
+        <div className="flex flex-col gap-5 lg:col-span-3">
+          <ApiSourcesCard refreshKey={refreshKey} onSignedOut={onSignedOut} githubPickers={auth.type === "oauth"} />
           <JobsCard refreshKey={refreshKey} onSignedOut={onSignedOut} />
         </div>
       </main>

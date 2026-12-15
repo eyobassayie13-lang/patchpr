@@ -85,7 +85,23 @@ export interface JobDetail {
   pull_request: PullRequest | null;
 }
 
-export type ApiResult<T> = { ok: true; data: T } | { ok: false; status: number; error: string };
+/** How the browser session signed in (from /api/me). */
+export type AuthInfo = { type: "oauth"; githubLogin: string } | { type: "tenant_key" };
+
+export interface Installation {
+  id: string;
+  account_login: string;
+  account_type: string;
+}
+
+export interface GitHubRepository {
+  full_name: string;
+  default_branch: string;
+  private: boolean;
+}
+
+// `code` is set for errors the UI acts on (e.g. installation_required, github_token_expired).
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; status: number; error: string; code?: string };
 
 export class SignedOutError extends Error {}
 
@@ -118,7 +134,8 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
       typeof data === "object" && data !== null && typeof (data as { error?: unknown }).error === "string"
         ? (data as { error: string }).error
         : `Request failed (${response.status}).`;
-    return { ok: false, status: response.status, error };
+    const code = typeof data === "object" && data !== null ? (data as { code?: unknown }).code : undefined;
+    return typeof code === "string" ? { ok: false, status: response.status, error, code } : { ok: false, status: response.status, error };
   }
   return { ok: true, data: data as T };
 }

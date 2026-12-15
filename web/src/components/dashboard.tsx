@@ -2,15 +2,16 @@
 
 import { useState } from "react";
 
-import { api, SignedOutError, type Tenant } from "./api";
+import { api, SignedOutError, type AuthInfo, type Tenant } from "./api";
 import { JobsCard } from "./jobs-card";
 import { KeysCard } from "./keys-card";
 import { Logo } from "./logo";
 import { ReposCard } from "./repos-card";
 import { Badge, Button } from "./ui";
 
-export function Dashboard({ tenant, onTenant, onSignedOut }: {
+export function Dashboard({ tenant, auth, onTenant, onSignedOut }: {
   tenant: Tenant;
+  auth: AuthInfo;
   onTenant: (tenant: Tenant) => void;
   onSignedOut: () => void;
 }) {
@@ -25,9 +26,9 @@ export function Dashboard({ tenant, onTenant, onSignedOut }: {
     setRefreshing(true);
     setError("");
     try {
-      const result = await api<{ tenant: Tenant }>("/api/me");
-      if (result.ok) onTenant(result.data.tenant);
-      else setError(result.error);
+      const result = await api<{ tenant: Tenant | null }>("/api/me");
+      if (result.ok && result.data.tenant) onTenant(result.data.tenant);
+      else if (!result.ok) setError(result.error);
       setRefreshKey((k) => k + 1);
       setRefreshedAt(new Date());
     } catch (err) {
@@ -55,6 +56,7 @@ export function Dashboard({ tenant, onTenant, onSignedOut }: {
             <Badge tone={tenant.github_installation_id ? "gray" : "amber"}>
               {tenant.github_installation_id ? `installation ${tenant.github_installation_id}` : "no installation"}
             </Badge>
+            {auth.type === "oauth" && <span className="text-[11px] text-muted">@{auth.githubLogin}</span>}
             <span className="text-[11px] text-faint">
               {tenant.daily_job_limit} jobs/day · {tenant.max_tokens_per_job.toLocaleString()} tokens/job
             </span>
@@ -79,7 +81,7 @@ export function Dashboard({ tenant, onTenant, onSignedOut }: {
       <main className="mx-auto grid max-w-6xl gap-5 px-4 py-6 sm:px-6 lg:grid-cols-5">
         <div className="flex flex-col gap-5 lg:col-span-2">
           <KeysCard refreshKey={refreshKey} onSignedOut={onSignedOut} />
-          <ReposCard refreshKey={refreshKey} onSignedOut={onSignedOut} />
+          <ReposCard refreshKey={refreshKey} onSignedOut={onSignedOut} githubPickers={auth.type === "oauth"} />
         </div>
         <div className="lg:col-span-3">
           <JobsCard refreshKey={refreshKey} onSignedOut={onSignedOut} />

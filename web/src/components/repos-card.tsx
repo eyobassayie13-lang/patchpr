@@ -1,16 +1,53 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
-import type { Repository } from "./api";
+import { api, SignedOutError, type GitHubRepository, type Repository } from "./api";
 import { reposPollDelay } from "./polling";
-import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, repoTone, SuccessText } from "./ui";
+import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, repoTone, Select, SuccessText } from "./ui";
 import { mutate, useFlash, useResource } from "./use-resource";
 
 const EMPTY_FORM = { full_name: "", target_repo: "", spec_path: "openapi.json", base_branch: "main", test_cmd: "" };
 const TEST_CMD_PLACEHOLDER = "pytest -q  or  npm test";
 
-export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onSignedOut: () => void }) {
+type Picker =
+  | { state: "off" } // invite-key sign-in: manual inputs only
+  | { state: "loading" }
+  | { state: "ready"; repositories: GitHubRepository[] }
+  | { state: "unavailable"; message: string }; // e.g. GitHub authorization expired: manual inputs
+
+/**
+ * Repositories the PatchPR GitHub App can see for this workspace, for the pickers. Loaded once per
+ * refresh; any failure other than a lost session falls back to typing names by hand.
+ */
+function useGitHubRepositories(enabled: boolean, refreshKey: number, onSignedOut: () => void): Picker {
+  const [picker, setPicker] = useState<Picker>(enabled ? { state: "loading" } : { state: "off" });
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    api<{ repositories: GitHubRepository[] }>("/api/github/repositories")
+      .then((result) => {
+        if (cancelled) return;
+        if (result.ok) setPicker({ state: "ready", repositories: result.data.repositories });
+        else setPicker({ state: "unavailable", message: result.error });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof SignedOutError) onSignedOut();
+        else setPicker({ state: "unavailable", message: "Could not load repositories from GitHub." });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, refreshKey, onSignedOut]);
+  return picker;
+}
+
+export function ReposCard({ refreshKey, onSignedOut, githubPickers = false }: {
+  refreshKey: number;
+  onSignedOut: () => void;
+  githubPickers?: boolean; // GitHub sign-in: choose repositories from the installation
+}) {
   const { data, error, loading, loadedAt, reload } = useResource<{ repositories: Repository[] }>(
     "/api/repositories",
     refreshKey,
@@ -24,6 +61,18 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
   const [savingTest, setSavingTest] = useState<string | null>(null);
+  const picker = useGitHubRepositories(githubPickers, refreshKey, onSignedOut);
+  const [typeManually, setTypeManually] = useState(false);
+  const usePickers = picker.state === "ready" && !typeManually;
+  const repoByName = new Map(picker.state === "ready" ? picker.repositories.map((r) => [r.full_name, r]) : []);
+
+  /** Picking a repository fills the base branch with its default branch (the client repo's, if set). */
+  function pick(field: "full_name" | "target_repo", value: string) {
+    const next = { ...form, [field]: value };
+    const branchFrom = repoByName.get(next.target_repo) ?? repoByName.get(next.full_name);
+    if (branchFrom) next.base_branch = branchFrom.default_branch;
+    setForm(next);
+  }
 
   async function add(event: FormEvent) {
     event.preventDefault();
@@ -177,23 +226,71 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
       </ul>
 
       <form onSubmit={add} className="mt-3 grid grid-cols-2 gap-2 border-t border-line pt-4">
-        <Field label="Spec repository" className="col-span-2 sm:col-span-1">
-          <Input
-            required
-            placeholder="owner/api"
-            value={form.full_name}
-            onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-            className="font-mono"
-          />
-        </Field>
-        <Field label="Client repository (optional)" className="col-span-2 sm:col-span-1">
-          <Input
-            placeholder="owner/client"
-            value={form.target_repo}
-            onChange={(e) => setForm({ ...form, target_repo: e.target.value })}
-            className="font-mono"
-          />
-        </Field>
+        {githubPickers && (
+          <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-faint">
+              {picker.state === "loading" && "Loading repositories from GitHub…"}
+              {picker.state === "ready" && !typeManually && `${picker.repositories.length} repositories from your GitHub installation`}
+              {picker.state === "ready" && typeManually && "Typing repository names manually"}
+              {picker.state === "unavailable" && `${picker.message} Type repository names instead.`}
+            </span>
+            {picker.state === "ready" && (
+              <button
+                type="button"
+                className="rounded px-1 text-accent hover:underline"
+                onClick={() => setTypeManually((v) => !v)}
+              >
+                {typeManually ? "Choose from GitHub" : "Type manually"}
+              </button>
+            )}
+          </div>
+        )}
+        {usePickers ? (
+          <>
+            <Field label="Spec repository" className="col-span-2 sm:col-span-1">
+              <Select required value={form.full_name} onChange={(e) => pick("full_name", e.target.value)} className="font-mono">
+                <option value="">Choose a repository…</option>
+                {picker.repositories.map((r) => (
+                  <option key={r.full_name} value={r.full_name}>
+                    {r.full_name}
+                    {r.private ? " (private)" : ""}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Target client repository" className="col-span-2 sm:col-span-1">
+              <Select value={form.target_repo} onChange={(e) => pick("target_repo", e.target.value)} className="font-mono">
+                <option value="">Same as spec repository</option>
+                {picker.repositories.map((r) => (
+                  <option key={r.full_name} value={r.full_name}>
+                    {r.full_name}
+                    {r.private ? " (private)" : ""}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </>
+        ) : (
+          <>
+            <Field label="Spec repository" className="col-span-2 sm:col-span-1">
+              <Input
+                required
+                placeholder="owner/api"
+                value={form.full_name}
+                onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                className="font-mono"
+              />
+            </Field>
+            <Field label="Client repository (optional)" className="col-span-2 sm:col-span-1">
+              <Input
+                placeholder="owner/client"
+                value={form.target_repo}
+                onChange={(e) => setForm({ ...form, target_repo: e.target.value })}
+                className="font-mono"
+              />
+            </Field>
+          </>
+        )}
         <Field label="Spec path">
           <Input value={form.spec_path} onChange={(e) => setForm({ ...form, spec_path: e.target.value })} className="font-mono" />
         </Field>

@@ -141,4 +141,11 @@ const FRIENDLY_DETAILS: Record<string, string> = {
   provider_key_invalid: "The provider rejected this API key. Check it and try again.",
   tenant_github_installation_required: "This workspace has no GitHub App installation yet.",
   tenant_api_key_required: "Sign in with a tenant key (ppr_tnt_…), not an admin key.",
+  installation_required: "Connect a GitHub App installation to use this workspace.",
+  installation_not_accessible: "GitHub does not list this installation for your account.",
+  installation_already_linked: "This installation is already connected to another PatchPR workspace.",
+  github_token_expired: "Your GitHub authorization expired. Sign in with GitHub again to browse repositories.",
+  github_code_invalid: "GitHub sign-in did not complete. Please try again.",
+  invalid_redirect_uri: "This site is not allowed to sign in with GitHub.",
+  invalid_installation_id: "Invalid installation.",
 };

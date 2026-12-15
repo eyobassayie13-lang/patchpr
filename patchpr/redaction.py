@@ -49,6 +49,7 @@ _TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("patchpr_tenant_key", re.compile(r"\bppr_tnt_[A-Za-z0-9]{16,}")),
+    ("patchpr_session_token", re.compile(r"\bppr_ses_[A-Za-z0-9]{16,}")),
 )
 
 # scheme://user:password@host  -> password group redacted (DATABASE_URL, REDIS_URL, AMQP, ...).
@@ -132,7 +133,7 @@ _PLAIN_WORD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 # prompt redaction, which always runs every detector over the full text).
 _SCAN_HINTS = (
     r"pass|pwd|secret|token|key|credential|dsn|conn|url|://|eyj|akia|asia|abia|acca|sk_|rk_|whsec_"
-    r"|gh[opsur]_|github_pat_|xox[abposr]-"
+    r"|gh[opsur]_|github_pat_|xox[abposr]-|ppr_tnt_|ppr_ses_"
 )
 _SCAN_HINT_LOWER_RE = re.compile(_SCAN_HINTS)  # searched on lower-cased text (much faster)
 _SCAN_HINT_RE = re.compile(_SCAN_HINTS, re.IGNORECASE)

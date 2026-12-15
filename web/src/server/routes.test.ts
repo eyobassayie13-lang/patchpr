@@ -37,7 +37,7 @@ function reply(status: number, body: unknown, raw = false) {
 }
 
 async function sessionCookie() {
-  return `${SESSION_COOKIE}=${await sealSession({ tenantId: TENANT.id, apiKey: TENANT_KEY }, SECRET)}`;
+  return `${SESSION_COOKIE}=${await sealSession({ authType: "tenant_key", token: TENANT_KEY, tenantId: TENANT.id }, SECRET)}`;
 }
 
 async function req(path: string, init: { method?: string; body?: unknown; cookie?: string; origin?: string | null; ip?: string } = {}) {
@@ -84,7 +84,7 @@ describe("POST /api/auth/login", () => {
     expect(setCookie).toMatch(/SameSite=lax/i);
     expect(setCookie).toMatch(/Max-Age=86400/);
     const token = /patchpr_session=([^;]+)/.exec(setCookie)?.[1];
-    expect(await openSession(token, SECRET)).toEqual({ tenantId: TENANT.id, apiKey: TENANT_KEY });
+    expect(await openSession(token, SECRET)).toEqual({ authType: "tenant_key", token: TENANT_KEY, tenantId: TENANT.id });
     // The key went upstream only as a Bearer header.
     const [, init] = fetchMock.mock.calls[0];
     expect(init.headers.Authorization).toBe(`Bearer ${TENANT_KEY}`);
@@ -134,7 +134,7 @@ describe("session-protected routes", () => {
   it("rejects missing, tampered and expired cookies with 401 and a cleared cookie, without calling the API", async () => {
     const valid = await sessionCookie();
     const tampered = valid.slice(0, -3) + (valid.endsWith("AAA") ? "BBB" : "AAA");
-    const expired = `${SESSION_COOKIE}=${await sealSession({ tenantId: TENANT.id, apiKey: TENANT_KEY }, SECRET, Math.floor(Date.now() / 1000) - 86_401)}`;
+    const expired = `${SESSION_COOKIE}=${await sealSession({ authType: "tenant_key", token: TENANT_KEY, tenantId: TENANT.id }, SECRET, Math.floor(Date.now() / 1000) - 86_401)}`;
     for (const cookie of [undefined, tampered, expired, `${SESSION_COOKIE}=v1.garbage.garbage`]) {
       const response = await me(await req("/api/me", { cookie }));
       expect(response.status).toBe(401);

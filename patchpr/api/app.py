@@ -18,6 +18,7 @@ except ImportError as exc:
     ) from exc
 
 from patchpr import __version__
+from patchpr.api.routes.github_oauth import router as github_oauth_router
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.tenants import router as tenants_router
 from patchpr.api.routes.webhooks import router as webhooks_router
@@ -261,6 +262,8 @@ def create_app(
     allowed_repos: Optional[Iterable[str]] = None,
     key_validator: Optional[Callable[[str, str], bool]] = None,
     key_vault: Optional[Any] = None,
+    github_oauth_client: Any | None = None,
+    github_oauth_config: Any | None = None,
 ) -> FastAPI:
     """Creates a configured FastAPI instance with isolated DB and secret injection."""
     owns_db = db is None
@@ -299,6 +302,9 @@ def create_app(
     fastapi_app.state.webhook_rate_limit_per_min = webhook_rate_limit_per_min
     fastapi_app.state.key_validator = key_validator
     fastapi_app.state.key_vault = key_vault
+    # GitHub sign-in: both default to the environment (GITHUB_OAUTH_*), injected only by tests.
+    fastapi_app.state.github_oauth_client = github_oauth_client
+    fastapi_app.state.github_oauth_config = github_oauth_config
     # Limiters are created on first use (rate_limit.py) once the database is open: shared
     # database counters by default, in-memory with PATCHPR_RATE_LIMIT_BACKEND=memory.
     fastapi_app.state.rate_limiter = None
@@ -374,6 +380,7 @@ def create_app(
     fastapi_app.include_router(webhooks_router)
     fastapi_app.include_router(jobs_router)
     fastapi_app.include_router(tenants_router)
+    fastapi_app.include_router(github_oauth_router)
     return fastapi_app
 
 

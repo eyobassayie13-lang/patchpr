@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
     const tenant = toTenantProfile(result.data);
     if (!tenant) return jsonError(502, "Unexpected response from the PatchPR API. Please try again.");
     const response = NextResponse.json({ tenant });
-    response.cookies.set(SESSION_COOKIE, await sealSession({ tenantId: tenant.id, apiKey }, secret), sessionCookieOptions());
+    response.cookies.set(SESSION_COOKIE, await sealSession({ authType: "tenant_key", token: apiKey, tenantId: tenant.id }, secret), sessionCookieOptions());
     return response;
   } catch (error) {
     return handleFailure(error);

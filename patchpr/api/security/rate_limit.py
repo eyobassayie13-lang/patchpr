@@ -24,6 +24,8 @@ from patchpr.observability.metrics import METRICS
 
 DEFAULT_RATE_LIMIT_PER_MIN = 60
 DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN = 300
+# POST /auth/github/exchange is public: a fixed per-client cap (each call costs 3 GitHub requests).
+DEFAULT_OAUTH_EXCHANGE_RATE_LIMIT_PER_MIN = 20
 RATE_LIMIT_BACKEND_VAR = "PATCHPR_RATE_LIMIT_BACKEND"
 
 logger = logging.getLogger(__name__)
@@ -278,5 +280,43 @@ def enforce_webhook_rate_limit(request: Request, bucket_key: str) -> None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Webhook rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def enforce_api_rate_limit(request: Request, bucket_key: str) -> None:
+    """Applies the regular API limit to a caller that is not an AuthContext (GitHub sessions)."""
+    limiter = _get_or_create_limiter(request)
+    allowed, retry_after = _allow_or_503(limiter, f"api:{bucket_key}")
+    if not allowed:
+        METRICS.rate_limited.inc(scope="api")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def enforce_oauth_exchange_rate_limit(request: Request, client_key: str) -> None:
+    """Per-client limit for the public OAuth code exchange (separate limiter and budget)."""
+    limiter = getattr(request.app.state, "oauth_rate_limiter", None)
+    if limiter is None:
+        lock = getattr(request.app.state, "rate_limiter_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            request.app.state.rate_limiter_lock = lock
+        with lock:
+            limiter = getattr(request.app.state, "oauth_rate_limiter", None)
+            if limiter is None:
+                configured = getattr(request.app.state, "oauth_rate_limit_per_min", None)
+                limit = int(configured) if configured is not None else DEFAULT_OAUTH_EXCHANGE_RATE_LIMIT_PER_MIN
+                limiter = _new_limiter(request, limit)
+                request.app.state.oauth_rate_limiter = limiter
+    allowed, retry_after = _allow_or_503(limiter, f"oauth:{client_key}")
+    if not allowed:
+        METRICS.rate_limited.inc(scope="oauth")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded",
             headers={"Retry-After": str(retry_after)},
         )

@@ -40,6 +40,7 @@ from patchpr.models import (
     PatchEdit,
     ProviderAuthError,
     ProviderCredentials,
+    TENANT_PROVIDERS,
     SandboxUnavailableError,
     SpecProvenanceMismatchError,
 )
@@ -766,7 +767,7 @@ class MigrationWorker:
                     exc.provider or "unknown",
                     safe_error,
                 )
-                if job.tenant_id and exc.provider in ("groq", "gemini"):
+                if job.tenant_id and exc.provider in TENANT_PROVIDERS and exc.key_invalid:
                     try:
                         self.manager.repository.mark_tenant_key_status(
                             job.tenant_id, exc.provider, "invalid"

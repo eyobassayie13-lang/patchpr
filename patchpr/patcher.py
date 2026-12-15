@@ -1,4 +1,4 @@
-"""Constrained AI patcher using Gemini structured output and safe search/replace."""
+"""Constrained AI patcher (Groq, Gemini, OpenAI, Anthropic, OpenRouter) with safe search/replace."""
 
 from collections import defaultdict
 import difflib
@@ -15,6 +15,7 @@ import httpx
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
 from patchpr.budget import TokenBudgetExceededError, estimate_tokens, min_output_tokens
 from patchpr.models import (
+    DEFAULT_PROVIDER_MODELS,
     BreakingChange,
     CodeTarget,
     PatchBatch,
@@ -42,6 +43,51 @@ FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lit
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 FALLBACK_GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 DEFAULT_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+ANTHROPIC_MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION = "2023-06-01"
+# OpenRouter's optional app attribution headers (public values, no secrets).
+OPENROUTER_ATTRIBUTION_HEADERS = {"HTTP-Referer": "https://patchpr.netlify.app", "X-Title": "PatchPR"}
+
+# Providers called through _invoke_hosted: one tenant-selected model per job, no cross-provider fallback.
+HOSTED_PROVIDERS = ("openai", "anthropic", "openrouter")
+_HOSTED_LABELS = {"openai": "OpenAI", "anthropic": "Anthropic", "openrouter": "OpenRouter"}
+# Statuses that mean the key (or, for OpenRouter 402, the account balance) cannot be used.
+_HOSTED_AUTH_STATUSES = {"openai": (401, 403), "anthropic": (401, 403), "openrouter": (401, 402, 403)}
+# Retried once on the same model (529: Anthropic overloaded).
+_HOSTED_RETRY_STATUSES = (408, 429, 500, 502, 503, 504, 529)
+_HOSTED_MAX_RETRY_WAIT_SECONDS = 20.0
+
+_PATCH_SYSTEM_PROMPT = (
+    "You are an expert automated code migration assistant. "
+    "Respond with a valid JSON object containing an 'edits' array conforming to schema: "
+    '{"edits": [{"file_path": str, "search_block": str, "replace_block": str, "rationale": str}]}. '
+    "Do not include any explanation or Markdown outside the JSON."
+)
+
+# The same shape as a JSON Schema, for providers that enforce one (Anthropic structured outputs).
+_PATCH_BATCH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "search_block": {"type": "string"},
+                    "replace_block": {"type": "string"},
+                    "rationale": {"type": "string"},
+                },
+                "required": ["file_path", "search_block", "replace_block", "rationale"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["edits"],
+    "additionalProperties": False,
+}
 
 
 class PatcherSession:
@@ -199,6 +245,8 @@ def _build_prompt_for_file(
 
 
 _MAX_OUTPUT_TOKENS = 8192
+# Claude 5.x thinks by default and bills that thinking out of max_tokens, so it gets more room.
+_ANTHROPIC_MAX_OUTPUT_TOKENS = 16000
 
 
 def _reported_gemini_tokens(response: Any) -> int | None:
@@ -551,15 +599,7 @@ def _invoke_groq(
             body = {
                 "model": groq_model,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are an expert automated code migration assistant. "
-                            "Respond with a valid JSON object containing an 'edits' array conforming to schema: "
-                            '{"edits": [{"file_path": str, "search_block": str, "replace_block": str, "rationale": str}]}. '
-                            "Do not include any explanation or Markdown outside the JSON."
-                        ),
-                    },
+                    {"role": "system", "content": _PATCH_SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},
                 ],
                 "response_format": {"type": "json_object"},
@@ -715,7 +755,11 @@ def _invoke_groq(
 
     if raw_text is None:
         raise ValueError("No response received from Groq.")
+    return _parse_patch_batch(raw_text)
 
+
+def _parse_patch_batch(raw_text: str) -> PatchBatch:
+    """Parses a provider's JSON answer (optionally fenced in Markdown) into a PatchBatch."""
     text = raw_text.strip()
     if text.startswith("```"):
         text = text.split("\n", 1)[1] if "\n" in text else text
@@ -732,6 +776,177 @@ def _invoke_groq(
         if isinstance(parsed_data, dict):
             return PatchBatch.model_validate(parsed_data)
         raise
+
+
+def _hosted_request(
+    provider: str, api_key: str, model: str, prompt: str, max_output: int
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Endpoint, headers and JSON body of one patch-generation request."""
+    if provider == "anthropic":
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+        # No sampling parameters (Claude 5.x rejects non-default values) and no prefill; the
+        # schema makes the reply a parseable PatchBatch.
+        body = {
+            "model": model,
+            "max_tokens": max_output,
+            "system": _PATCH_SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": prompt}],
+            "output_config": {"format": {"type": "json_schema", "schema": _PATCH_BATCH_SCHEMA}},
+        }
+        return ANTHROPIC_MESSAGES_ENDPOINT, headers, body
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _PATCH_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    if provider == "openai":
+        # OpenAI reasoning models take max_completion_tokens (max_tokens is rejected) and only the
+        # default temperature, so neither max_tokens nor temperature is sent.
+        body["max_completion_tokens"] = max_output
+        return OPENAI_ENDPOINT, headers, body
+    body["max_tokens"] = max_output
+    headers.update(OPENROUTER_ATTRIBUTION_HEADERS)
+    return OPENROUTER_ENDPOINT, headers, body
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _hosted_answer(provider: str, data: Any) -> tuple[str, int | None, str | None]:
+    """(answer text, provider-reported total tokens, stop reason) from a successful response."""
+    if not isinstance(data, dict):
+        return "", None, None
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    if provider == "anthropic":
+        content = data.get("content") if isinstance(data.get("content"), list) else []
+        # Claude 5.x may return thinking blocks before the answer: read only text blocks.
+        text = "".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        parts = [
+            _positive_int(usage.get(field))
+            for field in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        ]
+        total = sum(part for part in parts if part) or None
+        stop = data.get("stop_reason")
+        return text, total, stop if isinstance(stop, str) else None
+
+    choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    text = message.get("content") if isinstance(message.get("content"), str) else ""
+    total = _positive_int(usage.get("total_tokens"))
+    if total is None:
+        parts = [_positive_int(usage.get("prompt_tokens")), _positive_int(usage.get("completion_tokens"))]
+        total = sum(part for part in parts if part) or None
+    stop = "refusal" if message.get("refusal") and not text else choice.get("finish_reason")
+    return text, total, stop if isinstance(stop, str) else None
+
+
+def _retry_after_seconds(resp: Any) -> float:
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        value = float(headers.get("retry-after", "") or 2.0)
+    except (TypeError, ValueError):
+        value = 2.0
+    return min(max(value, 0.5), _HOSTED_MAX_RETRY_WAIT_SECONDS)
+
+
+def _invoke_hosted(
+    provider: str,
+    prompt: str,
+    *,
+    creds: ProviderCredentials,
+    session: PatcherSession | None = None,
+) -> PatchBatch:
+    """Calls OpenAI, Anthropic or OpenRouter with the job's own key and selected model.
+
+    Uses only creds (never os.environ), so a tenant job runs on the tenant's key or not at all.
+    Every attempt is reserved against the token budget first; a provider error response refunds
+    the reservation, a successful one settles it to the reported usage.
+    """
+    del session  # one fixed model per job: no sticky fallback state
+    if provider not in HOSTED_PROVIDERS:
+        raise ValueError(f"Unsupported hosted provider '{provider}'")
+    label = _HOSTED_LABELS[provider]
+    # Provider boundary: whatever the caller built, only redacted text may leave this process.
+    prompt = redact_for_llm(prompt)
+    secrets = creds.secrets()
+    api_key = creds.key_for(provider)
+    if not api_key:
+        raise ProviderAuthError(provider=provider, message=f"No {label} API key configured in ProviderCredentials.")
+    model = creds.model or DEFAULT_PROVIDER_MODELS[provider]
+    requested_output = _ANTHROPIC_MAX_OUTPUT_TOKENS if provider == "anthropic" else _MAX_OUTPUT_TOKENS
+    prompt_tokens = estimate_tokens(_PATCH_SYSTEM_PROMPT + prompt)
+    budget = creds.token_budget
+
+    for attempt in range(2):
+        max_output = (
+            budget.output_cap(prompt_tokens, requested_output, min_output=min_output_tokens(model))
+            if budget is not None
+            else requested_output
+        )
+        endpoint, headers, body = _hosted_request(provider, api_key, model, prompt, max_output)
+        print(f"   🤖 Calling {label} ({model}) for patch generation...", flush=True)
+        with httpx.Client(timeout=120.0, transport=httpx.HTTPTransport(local_address="0.0.0.0")) as http_client:
+            resp = http_client.post(endpoint, headers=headers, json=body)
+
+        status_code = getattr(resp, "status_code", 0)
+        if status_code != 200:
+            if budget is not None:
+                budget.release()  # the provider answered with an error: nothing was billed
+            safe_text = _redact_secrets(str(getattr(resp, "text", "") or "")[:2000], secrets)
+            print(f"   ❌ {label} API error ({status_code}): {safe_text}", flush=True)
+            if status_code in _HOSTED_AUTH_STATUSES[provider]:
+                if status_code == 402:
+                    raise ProviderAuthError(
+                        provider=provider,
+                        message=f"{label} account has insufficient credits (402): {safe_text}",
+                        key_invalid=False,
+                    )
+                raise ProviderAuthError(
+                    provider=provider,
+                    message=f"{label} API authentication failed ({status_code}): {safe_text}",
+                )
+            if status_code in _HOSTED_RETRY_STATUSES and attempt == 0:
+                wait = _retry_after_seconds(resp)
+                print(f"   ⏳ {label} {status_code}: retrying once in {wait:.1f}s...", flush=True)
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"{label} API error ({status_code}): {safe_text}")
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        text, reported, stop = _hosted_answer(provider, data)
+        if budget is not None:
+            budget.charge(reported or prompt_tokens + estimate_tokens(text))
+        if stop == "refusal":
+            raise RuntimeError(f"{label} ({model}) declined to generate a patch (refusal).")
+        if stop in ("max_tokens", "length"):
+            if budget is not None and max_output < requested_output:
+                # The budget clamped the output and the model ran out of it: a full answer cannot fit.
+                raise TokenBudgetExceededError(budget.limit, budget.used, prompt_tokens + requested_output)
+            raise RuntimeError(f"{label} ({model}) stopped at its output limit before finishing the patch.")
+        if not text.strip():
+            raise RuntimeError(f"{label} ({model}) returned no patch content.")
+        print(f"   ✨ Received response from {label} ({model}).", flush=True)
+        return _parse_patch_batch(text)
+
+    raise RuntimeError(f"No response received from {label}.")  # pragma: no cover - loop always returns or raises
 
 
 def filter_changes(
@@ -850,9 +1065,10 @@ def generate_patches(
 
     provider = (effective_creds.provider or "groq").lower().strip()
     use_groq = provider in ("groq", "openai_compatible")
+    use_hosted = client is None and provider in HOSTED_PROVIDERS
     model_name = effective_creds.model or DEFAULT_MODEL
 
-    if client is None and not use_groq:
+    if client is None and not use_groq and not use_hosted:
         if not effective_creds.gemini_key:
             if effective_creds.allow_env_overrides:
                 raise ValueError("GEMINI_API_KEY environment variable is not set.")
@@ -935,6 +1151,13 @@ def generate_patches(
             batch = _invoke_gemini(
                 client,
                 active_model,
+                prompt,
+                creds=effective_creds,
+                session=active_session,
+            )
+        elif use_hosted:
+            batch = _invoke_hosted(
+                provider,
                 prompt,
                 creds=effective_creds,
                 session=active_session,

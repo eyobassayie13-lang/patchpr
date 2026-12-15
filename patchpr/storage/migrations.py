@@ -392,6 +392,68 @@ def _apply_0012_repository_test_cmd(tx: Transaction, backend: str) -> None:
             tx.execute("ALTER TABLE tenant_repositories ADD COLUMN test_cmd TEXT")
 
 
+# Frozen copy (never derived from patchpr.models): a migration must mean the same thing forever.
+_PROVIDERS_0013 = ("groq", "gemini", "openai", "anthropic", "openrouter")
+
+
+def _apply_0013_more_byok_providers(tx: Transaction, backend: str) -> None:
+    """Allows openai, anthropic and openrouter keys in tenant_provider_keys.
+
+    0006 declared CHECK (provider IN ('groq','gemini')). PostgreSQL replaces that constraint in
+    place; SQLite cannot alter a CHECK, so the table is rebuilt with identical columns and rows
+    (nothing references tenant_provider_keys, so the rebuild touches no other table). Idempotent.
+    """
+    allowed = ", ".join(f"'{p}'" for p in _PROVIDERS_0013)
+    if backend == "postgres":
+        rows = tx.fetchall(
+            """
+            SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
+            WHERE conrelid = 'tenant_provider_keys'::regclass AND contype = 'c'
+            """
+        )
+        for row in rows:
+            definition = str(row["def"])
+            if "provider" in definition and "status" not in definition:
+                tx.execute(f'ALTER TABLE tenant_provider_keys DROP CONSTRAINT "{row["conname"]}"')
+        tx.execute(
+            "ALTER TABLE tenant_provider_keys ADD CONSTRAINT tenant_provider_keys_provider_check "
+            f"CHECK (provider IN ({allowed}))"
+        )
+        return
+
+    current = tx.fetchone(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tenant_provider_keys'"
+    )
+    if current is None or "'openrouter'" in str(current["sql"]):
+        return
+    tx.execute(
+        f"""
+        CREATE TABLE tenant_provider_keys_0013 (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL CHECK (provider IN ({allowed})),
+            ciphertext BLOB NOT NULL,
+            nonce BLOB NOT NULL,
+            wrapped_dek BLOB NOT NULL,
+            kek_version TEXT NOT NULL,
+            last4 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','invalid','revoked')),
+            model TEXT,
+            created_at TEXT NOT NULL,
+            last_verified_at TEXT,
+            UNIQUE (tenant_id, provider)
+        )
+        """
+    )
+    columns = (
+        "id, tenant_id, provider, ciphertext, nonce, wrapped_dek, kek_version, last4, status, "
+        "model, created_at, last_verified_at"
+    )
+    tx.execute(f"INSERT INTO tenant_provider_keys_0013 ({columns}) SELECT {columns} FROM tenant_provider_keys")
+    tx.execute("DROP TABLE tenant_provider_keys")
+    tx.execute("ALTER TABLE tenant_provider_keys_0013 RENAME TO tenant_provider_keys")
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -452,6 +514,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0012_repository_test_cmd",
         description="Add optional saved test_cmd to tenant_repositories for webhook-triggered jobs",
         apply=_apply_0012_repository_test_cmd,
+    ),
+    SchemaMigration(
+        version="0013_more_byok_providers",
+        description="Allow openai, anthropic and openrouter BYOK keys in tenant_provider_keys",
+        apply=_apply_0013_more_byok_providers,
     ),
 )
 

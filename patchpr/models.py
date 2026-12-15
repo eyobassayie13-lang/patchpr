@@ -350,11 +350,16 @@ class SandboxUnavailableError(RuntimeError):
 
 
 class ProviderAuthError(RuntimeError):
-    """Raised when an AI provider rejects credentials (HTTP 401/403) or tenant keys are missing."""
+    """Raised when an AI provider rejects credentials (HTTP 401/403) or tenant keys are missing.
 
-    def __init__(self, provider: str, message: str) -> None:
+    key_invalid=False marks a refusal that says nothing about the key itself (OpenRouter 402:
+    the account is out of credits), so the worker leaves the stored key active.
+    """
+
+    def __init__(self, provider: str, message: str, *, key_invalid: bool = True) -> None:
         self.provider = provider
         self.message = message
+        self.key_invalid = key_invalid
         super().__init__(message)
 
 
@@ -369,6 +374,34 @@ ALLOWED_TENANT_MODELS: dict[str, tuple[str, ...]] = {
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
     ),
+    "openai": (
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-6.3-astra",
+    ),
+    "anthropic": (
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+    ),
+    "openrouter": (
+        "anthropic/claude-sonnet-5.5",
+        "openai/gpt-6.2-sol",
+        "openrouter/free",
+    ),
+}
+
+# Every provider a tenant can store a BYOK key for. The order is also the selection priority when
+# a tenant has several active keys (see JobRepository.load_tenant_credentials): earlier wins.
+TENANT_PROVIDERS: tuple[str, ...] = ("groq", "gemini", "openai", "anthropic", "openrouter")
+
+# Model used when a key was saved without one. Groq and Gemini keep their own fallback chains in
+# patchpr.patcher; the hosted providers below run exactly one model per job.
+DEFAULT_PROVIDER_MODELS: dict[str, str] = {
+    "openai": "gpt-6.2-sol",
+    "anthropic": "claude-sonnet-5-5",
+    "openrouter": "anthropic/claude-sonnet-5.5",
 }
 
 
@@ -378,6 +411,9 @@ class ProviderCredentials:
 
     groq_key: Optional[str] = field(default=None, repr=False)
     gemini_key: Optional[str] = field(default=None, repr=False)
+    openai_key: str | None = field(default=None, repr=False)
+    anthropic_key: str | None = field(default=None, repr=False)
+    openrouter_key: str | None = field(default=None, repr=False)
     provider: str = "groq"
     model: Optional[str] = None
     allow_fallback: bool = False
@@ -388,11 +424,14 @@ class ProviderCredentials:
     token_budget: Any = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
-        groq_state = "set" if self.groq_key else "unset"
-        gemini_state = "set" if self.gemini_key else "unset"
+        def state(key: str | None) -> str:
+            return "set" if key else "unset"
+
         return (
             f"ProviderCredentials(provider={self.provider!r}, model={self.model!r}, "
-            f"groq='{groq_state}', gemini='{gemini_state}', allow_fallback={self.allow_fallback!r})"
+            f"groq='{state(self.groq_key)}', gemini='{state(self.gemini_key)}', "
+            f"openai='{state(self.openai_key)}', anthropic='{state(self.anthropic_key)}', "
+            f"openrouter='{state(self.openrouter_key)}', allow_fallback={self.allow_fallback!r})"
         )
 
     def __str__(self) -> str:
@@ -400,7 +439,21 @@ class ProviderCredentials:
 
     def secrets(self) -> list[str]:
         """Returns non-empty API keys for secret redaction registration."""
-        return [key for key in (self.groq_key, self.gemini_key) if key]
+        return [
+            key
+            for key in (self.groq_key, self.gemini_key, self.openai_key, self.anthropic_key, self.openrouter_key)
+            if key
+        ]
+
+    def key_for(self, provider: str) -> str | None:
+        """The stored key for provider (one of TENANT_PROVIDERS), or None."""
+        return {
+            "groq": self.groq_key,
+            "gemini": self.gemini_key,
+            "openai": self.openai_key,
+            "anthropic": self.anthropic_key,
+            "openrouter": self.openrouter_key,
+        }.get((provider or "").strip().lower())
 
     @classmethod
     def from_env(cls) -> "ProviderCredentials":
@@ -420,6 +473,10 @@ class ProviderCredentials:
         return cls(
             groq_key=groq_key,
             gemini_key=gemini_key,
+            # CLI only (allow_env_overrides): tenant jobs never read provider keys from the environment.
+            openai_key=os.environ.get("OPENAI_API_KEY") or None,
+            anthropic_key=os.environ.get("ANTHROPIC_API_KEY") or None,
+            openrouter_key=os.environ.get("OPENROUTER_API_KEY") or None,
             provider=provider,
             model=model,
             allow_fallback=True,

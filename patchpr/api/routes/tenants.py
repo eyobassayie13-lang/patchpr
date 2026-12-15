@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import PurePosixPath
 import secrets
+from collections.abc import Callable
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -21,8 +22,23 @@ from patchpr.storage.repositories import TenantConflictError, sanitize_text
 router = APIRouter(prefix="/tenants", tags=["tenants"])
 
 
+# Live key checks: one cheap authenticated GET per provider; only HTTP 200 counts as valid.
+_KEY_CHECKS: dict[str, tuple[str, Callable[[str], dict[str, str]]]] = {
+    "groq": ("https://api.groq.com/openai/v1/models", lambda key: {"Authorization": f"Bearer {key}"}),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/models", lambda key: {"x-goog-api-key": key}),
+    "openai": ("https://api.openai.com/v1/models", lambda key: {"Authorization": f"Bearer {key}"}),
+    "anthropic": (
+        "https://api.anthropic.com/v1/models",
+        lambda key: {"x-api-key": key, "anthropic-version": "2023-06-01"},
+    ),
+    "openrouter": ("https://openrouter.ai/api/v1/auth/key", lambda key: {"Authorization": f"Bearer {key}"}),
+}
+
+TenantProvider = Literal["groq", "gemini", "openai", "anthropic", "openrouter"]
+
+
 def validate_provider_key(provider: str, api_key: str) -> bool:
-    """Performs a lightweight IPv4 HTTPS verification check for a Groq or Gemini key."""
+    """Performs a lightweight IPv4 HTTPS verification check for a tenant BYOK provider key."""
     norm_provider = (provider or "").strip().lower()
     cleaned_key = (api_key or "").strip()
     if not cleaned_key:
@@ -34,18 +50,10 @@ def validate_provider_key(provider: str, api_key: str) -> bool:
             transport=httpx.HTTPTransport(local_address="0.0.0.0"),
             follow_redirects=False,
         ) as client:
-            if norm_provider == "groq":
-                resp = client.get(
-                    "https://api.groq.com/openai/v1/models",
-                    headers={"Authorization": f"Bearer {cleaned_key}"},
-                )
-                return resp.status_code == 200
-            if norm_provider == "gemini":
-                resp = client.get(
-                    "https://generativelanguage.googleapis.com/v1beta/models",
-                    headers={"x-goog-api-key": cleaned_key},
-                )
-                return resp.status_code == 200
+            check = _KEY_CHECKS.get(norm_provider)
+            if check is not None:
+                url, headers = check
+                return client.get(url, headers=headers(cleaned_key)).status_code == 200
     except httpx.HTTPError:
         return False
     return False
@@ -358,7 +366,7 @@ def get_current_tenant(
 def upsert_tenant_provider_key(
     request: Request,
     tenant_id: str,
-    provider: Literal["groq", "gemini"],
+    provider: TenantProvider,
     body: SaveProviderKeyRequest,
     auth: AuthContext = Depends(require_rate_limit),
 ) -> ProviderKeyMetadataResponse:
@@ -425,7 +433,7 @@ def list_tenant_keys(
 def delete_tenant_key(
     request: Request,
     tenant_id: str,
-    provider: Literal["groq", "gemini"],
+    provider: TenantProvider,
     auth: AuthContext = Depends(require_rate_limit),
 ) -> dict[str, Any]:
     """Deletes a tenant's stored BYOK provider key."""

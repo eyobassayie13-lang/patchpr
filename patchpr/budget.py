@@ -20,7 +20,11 @@ MIN_OUTPUT_TOKENS = 256
 # small cap they run out mid-reasoning and the provider rejects the request (Groq: HTTP 400
 # "max completion tokens reached"). Below this floor such a call is refused before it is sent.
 REASONING_MIN_OUTPUT_TOKENS = 2048
-_REASONING_MODEL_PREFIXES = ("openai/gpt-oss-", "qwen/qwen3")
+# Claude 5.x models think by default and GPT-6 models reason before answering; both bill that
+# thinking out of the same output cap, so they get the same floor.
+_REASONING_MODEL_PREFIXES = (
+    "openai/gpt-oss-", "qwen/qwen3", "gpt-6", "openai/gpt-6", "claude-", "anthropic/claude-",
+)
 
 
 class TokenBudgetExceededError(RuntimeError):

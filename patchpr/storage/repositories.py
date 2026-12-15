@@ -24,6 +24,7 @@ from patchpr.models import (
     PullRequestRecord,
     SpecProvenanceMismatchError,
     SpecSnapshot,
+    TENANT_PROVIDERS,
     validate_repo_slug,
     validate_verification_command,
 )
@@ -1424,8 +1425,8 @@ class JobRepository:
     ) -> dict[str, Any]:
         """Seals and stores a tenant BYOK provider key, returning write-only metadata."""
         norm_provider = (provider or "").strip().lower()
-        if norm_provider not in ("groq", "gemini"):
-            raise ValueError(f"Unsupported provider '{provider}'; expected 'groq' or 'gemini'")
+        if norm_provider not in TENANT_PROVIDERS:
+            raise ValueError(f"Unsupported provider '{provider}'; expected one of {', '.join(TENANT_PROVIDERS)}")
         norm_status = (status or "").strip().lower()
         if norm_status not in ("active", "invalid", "revoked"):
             raise ValueError(f"Unsupported key status '{status}'")
@@ -1483,7 +1484,7 @@ class JobRepository:
     def delete_tenant_provider_key(self, tenant_id: str, provider: str) -> bool:
         """Deletes a tenant's stored provider key record."""
         norm_provider = (provider or "").strip().lower()
-        if norm_provider not in ("groq", "gemini"):
+        if norm_provider not in TENANT_PROVIDERS:
             raise ValueError(f"Unsupported provider '{provider}'")
         with self.db.transaction() as tx:
             row = tx.fetchone(
@@ -1832,7 +1833,13 @@ class JobRepository:
         tenant_id: str,
         vault: KeyVault,
     ) -> ProviderCredentials:
-        """Decrypts active BYOK keys for tenant_id into an in-memory ProviderCredentials."""
+        """Decrypts active BYOK keys for tenant_id into an in-memory ProviderCredentials.
+
+        With several active keys the job uses the first provider in TENANT_PROVIDERS order
+        (groq, gemini, openai, anthropic, openrouter), with that key's saved model. The choice is
+        fixed and independent of when keys were saved or rotated; delete or invalidate a key to
+        switch away from it. Platform environment keys are never consulted (allow_fallback=False).
+        """
         with self.db.transaction() as tx:
             rows = tx.fetchall(
                 """
@@ -1850,10 +1857,8 @@ class JobRepository:
                 message="No active BYOK provider key configured for tenant",
             )
 
-        groq_key: Optional[str] = None
-        gemini_key: Optional[str] = None
-        groq_model: Optional[str] = None
-        gemini_model: Optional[str] = None
+        keys: dict[str, str] = {}
+        models: dict[str, Optional[str]] = {}
 
         for row in rows:
             prov = str(row["provider"])
@@ -1870,30 +1875,25 @@ class JobRepository:
                 raise ValueError(
                     f"Stored model '{model_val}' is not allowed for provider '{prov}'"
                 )
-            if prov == "groq":
-                groq_key = decrypted
-                groq_model = model_val
-            elif prov == "gemini":
-                gemini_key = decrypted
-                gemini_model = model_val
+            if prov in TENANT_PROVIDERS and decrypted:
+                keys[prov] = decrypted
+                models[prov] = model_val
 
-        if groq_key:
-            primary_provider = "groq"
-            selected_model = groq_model
-        elif gemini_key:
-            primary_provider = "gemini"
-            selected_model = gemini_model
-        else:
+        primary_provider = next((prov for prov in TENANT_PROVIDERS if prov in keys), None)
+        if primary_provider is None:
             raise ProviderAuthError(
                 provider="",
                 message="No active BYOK provider key configured for tenant",
             )
 
         return ProviderCredentials(
-            groq_key=groq_key,
-            gemini_key=gemini_key,
+            groq_key=keys.get("groq"),
+            gemini_key=keys.get("gemini"),
+            openai_key=keys.get("openai"),
+            anthropic_key=keys.get("anthropic"),
+            openrouter_key=keys.get("openrouter"),
             provider=primary_provider,
-            model=selected_model,
+            model=models.get(primary_provider),
             allow_fallback=False,
         )
 
@@ -1905,7 +1905,7 @@ class JobRepository:
     ) -> bool:
         """Updates status ('active'|'invalid'|'revoked') for a tenant's provider key."""
         norm_provider = (provider or "").strip().lower()
-        if norm_provider not in ("groq", "gemini"):
+        if norm_provider not in TENANT_PROVIDERS:
             raise ValueError(f"Unsupported provider '{provider}'")
         norm_status = (status or "").strip().lower()
         if norm_status not in ("active", "invalid", "revoked"):

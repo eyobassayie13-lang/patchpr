@@ -256,6 +256,8 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             "target_repo": tenant_repo.get("target_repo"),
             "base_branch": tenant_repo.get("base_branch"),
         }
+        # The repository's saved verification command (validated when saved); None auto-detects.
+        saved_test_cmd = tenant_repo.get("test_cmd") or None
     else:
         # No tenant owns this installation (or the push carries none). Such a job would run on the
         # operator's own GitHub App and AI credentials, so it is accepted only for repositories the
@@ -266,6 +268,7 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
         if not isinstance(raw_cfg, dict):
             return _ignored("unregistered_installation" if installation_id else "repository_not_routed")
         route_cfg = raw_cfg
+        saved_test_cmd = None
 
     changed_files = _collect_changed_files(payload)
     configured_spec_path = route_cfg.get("spec_path")
@@ -368,6 +371,7 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
             outcome="accepted",
             tenant_id=str(tenant["id"]) if tenant is not None else None,
             installation_id=installation_id or None,
+            test_cmd=saved_test_cmd,
         )
     except ValueError as exc:
         raise HTTPException(

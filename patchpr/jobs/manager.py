@@ -370,6 +370,20 @@ class JobManager:
             now=now,
         )
 
+    def cancel_job(self, job_id: str, reason: str = "Cancelled by request") -> MigrationJob:
+        """Cancels a job that no worker has claimed yet (pending or queued), atomically.
+
+        Raises InvalidJobTransitionError for any other state: a running job belongs to its worker
+        and finished jobs are history. The job can still be retried later (attempt limit applies).
+        """
+        return self.repository.transition_job(
+            job_id=job_id,
+            target_status=JobStatus.CANCELLED,
+            allowed_from={JobStatus.PENDING, JobStatus.QUEUED},
+            event_type="job_cancelled",
+            event_details={"reason": reason},
+        )
+
     def mark_failed(
         self,
         job_id: str,

@@ -8,12 +8,13 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
 from patchpr.api.security.auth import AuthContext, require_tenant_access
 from patchpr.api.security.rate_limit import require_rate_limit
-from patchpr.models import ALLOWED_TENANT_MODELS, validate_repo_slug
+from patchpr.models import ALLOWED_TENANT_MODELS, validate_repo_slug, validate_verification_command
+from patchpr.redaction import command_contains_secret
 from patchpr.security.vault import KeyVault
 from patchpr.storage.repositories import TenantConflictError, sanitize_text
 
@@ -138,6 +139,45 @@ class ProviderKeyMetadataResponse(BaseModel):
     last_verified_at: Any = None
 
 
+TEST_CMD_CREDENTIAL_MSG = (
+    "test_cmd must not contain credentials (tokens, passwords, keys, Authorization headers or URL "
+    "passwords). It runs in a sandbox with no network and no secrets, so it never needs one; it is "
+    "stored and shown in the pull request description."
+)
+
+
+def _clean_spec_path(value: str) -> str:
+    cleaned = value.strip().lstrip("/")
+    if not cleaned or ".." in PurePosixPath(cleaned).parts:
+        raise ValueError("Invalid spec_path")
+    return cleaned
+
+
+def _clean_base_branch(value: str) -> str:
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or ".." in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+    ):
+        raise ValueError("Invalid base_branch")
+    return cleaned
+
+
+def _clean_optional_test_cmd(value: str | None) -> str | None:
+    """Blank means "no saved command" (auto-detect); anything else must pass the runner allowlist."""
+    if value is None or not value.strip():
+        return None
+    return validate_verification_command(value)
+
+
+def _reject_test_cmd_credentials(test_cmd: str | None) -> None:
+    # Checked in the handler, not a validator, so the 422 never echoes the credential as `input`.
+    if test_cmd is not None and command_contains_secret(test_cmd):
+        raise HTTPException(status_code=422, detail=TEST_CMD_CREDENTIAL_MSG)
+
+
 class CreateTenantRepositoryRequest(BaseModel):
     """Request payload for registering a monitored repository for a tenant."""
 
@@ -145,6 +185,8 @@ class CreateTenantRepositoryRequest(BaseModel):
     target_repo: Optional[str] = None
     spec_path: str = "openapi.json"
     base_branch: str = "main"
+    # Verification command for jobs created from this repository's webhooks; None auto-detects.
+    test_cmd: str | None = None
 
     @field_validator("full_name")
     @classmethod
@@ -161,23 +203,50 @@ class CreateTenantRepositoryRequest(BaseModel):
     @field_validator("spec_path")
     @classmethod
     def _validate_spec_path(cls, value: str) -> str:
-        cleaned = value.strip().lstrip("/")
-        if not cleaned or ".." in PurePosixPath(cleaned).parts:
-            raise ValueError("Invalid spec_path")
-        return cleaned
+        return _clean_spec_path(value)
 
     @field_validator("base_branch")
     @classmethod
     def _validate_base_branch(cls, value: str) -> str:
-        cleaned = value.strip()
-        if (
-            not cleaned
-            or cleaned.startswith("-")
-            or ".." in cleaned
-            or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
-        ):
-            raise ValueError("Invalid base_branch")
-        return cleaned
+        return _clean_base_branch(value)
+
+    @field_validator("test_cmd")
+    @classmethod
+    def _validate_test_cmd(cls, value: str | None) -> str | None:
+        return _clean_optional_test_cmd(value)
+
+
+class UpdateTenantRepositoryRequest(BaseModel):
+    """Changes to a registered repository's settings. Omitted fields keep their value.
+
+    full_name and target_repo cannot change here (unknown fields are rejected): ownership
+    verification vouches for exactly those, so a different repository needs a new registration.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    test_cmd: str | None = None
+    spec_path: str | None = None
+    base_branch: str | None = None
+
+    @field_validator("test_cmd")
+    @classmethod
+    def _validate_test_cmd(cls, value: str | None) -> str | None:
+        return _clean_optional_test_cmd(value)
+
+    @field_validator("spec_path")
+    @classmethod
+    def _validate_spec_path(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("spec_path cannot be null")
+        return _clean_spec_path(value)
+
+    @field_validator("base_branch")
+    @classmethod
+    def _validate_base_branch(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("base_branch cannot be null")
+        return _clean_base_branch(value)
 
 
 def _require_tenant_exists(request: Request, tenant_id: str) -> dict[str, Any]:
@@ -389,6 +458,7 @@ def register_tenant_repository(
     require_tenant_access(tenant_id, auth)
     tenant = _require_tenant_exists(request, tenant_id)
     require_tenant_installation(tenant)
+    _reject_test_cmd_credentials(body.test_cmd)
     repo = resolve_job_manager(request).repository
     try:
         return repo.create_tenant_repository(
@@ -397,6 +467,7 @@ def register_tenant_repository(
             target_repo=body.target_repo,
             spec_path=body.spec_path,
             base_branch=body.base_branch,
+            test_cmd=body.test_cmd,
         )
     except TenantConflictError as exc:
         raise HTTPException(
@@ -416,6 +487,33 @@ def list_tenant_repositories(
     _require_tenant_exists(request, tenant_id)
     repo = resolve_job_manager(request).repository
     return repo.list_tenant_repositories(tenant_id)
+
+
+@router.patch("/{tenant_id}/repositories/{repo_id}")
+def update_tenant_repository(
+    request: Request,
+    tenant_id: str,
+    repo_id: str,
+    body: UpdateTenantRepositoryRequest,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> dict[str, Any]:
+    """Updates test_cmd, spec_path or base_branch of a repository registered for tenant_id.
+
+    Send test_cmd as null or "" to clear it (jobs then auto-detect the verification command).
+    Verification status is unchanged: none of these fields affect which repository is accessed.
+    """
+    require_tenant_access(tenant_id, auth)
+    _require_tenant_exists(request, tenant_id)
+    _reject_test_cmd_credentials(body.test_cmd)
+    changes = {field: getattr(body, field) for field in body.model_fields_set}
+    repo = resolve_job_manager(request).repository
+    updated = repo.update_tenant_repository(tenant_id, repo_id, changes)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Repository '{repo_id}' not found for tenant '{tenant_id}'",
+        )
+    return updated
 
 
 @router.delete("/{tenant_id}/repositories/{repo_id}")

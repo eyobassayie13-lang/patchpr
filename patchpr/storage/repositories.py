@@ -782,7 +782,8 @@ class JobRepository:
             return True
 
     def requeue_job(self, job_id: str, max_attempts: int | None = None) -> MigrationJob:
-        """Requeues a failed or needs_review job back to queued without erasing prior audit history.
+        """Requeues a failed, needs_review, no_impact or cancelled job back to queued without erasing
+        prior audit history.
 
         With max_attempts set, a job that has already been claimed that many times is not requeued
         (F-4). Token usage is never reset: the job's budget continues across retries."""
@@ -802,7 +803,9 @@ class JobRepository:
                 raise JobNotFoundError(f"Migration job '{job_id}' not found")
 
             current_status = JobStatus(current_row["status"])
-            if current_status not in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW, JobStatus.NO_IMPACT):
+            if current_status not in (
+                JobStatus.FAILED, JobStatus.NEEDS_REVIEW, JobStatus.NO_IMPACT, JobStatus.CANCELLED,
+            ):
                 raise InvalidJobTransitionError(
                     f"Job '{job_id}' in state '{current_status.value}' cannot be retried"
                 )
@@ -1502,8 +1505,12 @@ class JobRepository:
         base_branch: str = "main",
         repo_id: Optional[str] = None,
         verification_status: str = REPO_VERIFICATION_PENDING,
+        test_cmd: str | None = None,
     ) -> dict[str, Any]:
         """Registers a monitored repository scoped to a tenant.
+
+        test_cmd must already be validated by the caller (allowlist and no credentials); None keeps
+        verification-command auto-detection.
 
         New registrations are 'pending' until the worker confirms the tenant's GitHub App
         installation can access them; only 'verified' repositories accept jobs and webhooks.
@@ -1520,9 +1527,9 @@ class JobRepository:
                     """
                     INSERT INTO tenant_repositories (
                         id, tenant_id, full_name, target_repo, spec_path, base_branch, created_at,
-                        verification_status
+                        verification_status, test_cmd
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING *
                     """,
                     (
@@ -1534,6 +1541,7 @@ class JobRepository:
                         base_branch.strip() or "main",
                         now_ts,
                         verification_status,
+                        test_cmd,
                     ),
                 )
                 assert row is not None
@@ -1673,6 +1681,40 @@ class JobRepository:
                 )
                 changed += 1
         return changed
+
+    def get_tenant_repository(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
+        """Returns one repository registration, only if it belongs to tenant_id."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM tenant_repositories WHERE id = ? AND tenant_id = ?",
+                (repo_id, tenant_id),
+            )
+            return dict(row) if row is not None else None
+
+    _UPDATABLE_REPOSITORY_FIELDS = ("test_cmd", "spec_path", "base_branch")
+
+    def update_tenant_repository(
+        self, tenant_id: str, repo_id: str, changes: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Updates settings of a tenant's repository that do not affect ownership verification.
+
+        Only test_cmd, spec_path and base_branch may change (values validated by the caller);
+        full_name and target_repo never change here, because verification vouches for exactly
+        those. Returns the updated row, or None if no such repository belongs to tenant_id.
+        """
+        unknown = set(changes) - set(self._UPDATABLE_REPOSITORY_FIELDS)
+        if unknown:
+            raise ValueError(f"Repository fields cannot be updated: {sorted(unknown)}")
+        if not changes:
+            return self.get_tenant_repository(tenant_id, repo_id)
+        columns = [field for field in self._UPDATABLE_REPOSITORY_FIELDS if field in changes]
+        assignments = ", ".join(f"{column} = ?" for column in columns)
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                f"UPDATE tenant_repositories SET {assignments} WHERE id = ? AND tenant_id = ? RETURNING *",
+                (*(changes[column] for column in columns), repo_id, tenant_id),
+            )
+            return dict(row) if row is not None else None
 
     def delete_tenant_repository(self, tenant_id: str, repo_id: str) -> bool:
         """Deletes a tenant repository registration."""

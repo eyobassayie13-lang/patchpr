@@ -889,8 +889,12 @@ def test_scope_guardrail_no_saas_tables_and_validation_errors(tmp_path: Path):
             "tenant_provider_keys",
             "rate_limit_counters",  # 0009: shared API rate limits across replicas
             "user_sessions",  # 0014: GitHub sign-in dashboard sessions
+            # 0015 (Phase 2A, explicitly requested): spec sources and their client subscriptions.
+            "api_sources",
+            "api_source_targets",
         }
-        for saas_table in ("users", "organizations", "organization_members", "repositories", "api_sources", "subscriptions"):
+        # api_sources left this list in Phase 2A, where it became a required, tenant-scoped table.
+        for saas_table in ("users", "organizations", "organization_members", "repositories", "subscriptions"):
             assert saas_table not in tables
 
         with pytest.raises(ValueError):

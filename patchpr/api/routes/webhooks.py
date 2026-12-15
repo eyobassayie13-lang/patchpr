@@ -49,12 +49,11 @@ def _handle_installation_event(
     repo = manager.repository
     tenant_id = str(tenant["id"])
     changed: int | None = None
+    revoke: dict[str, Any] | None = None
     if event_type == "installation" and action == "deleted":
-        changed = repo.revoke_tenant_repositories(tenant_id, REPO_VERIFICATION_REJECTED, INSTALLATION_DELETED_MSG)
+        revoke = {"status": REPO_VERIFICATION_REJECTED, "reason": INSTALLATION_DELETED_MSG}
     elif event_type == "installation" and action == "suspend":
-        changed = repo.revoke_tenant_repositories(
-            tenant_id, REPO_VERIFICATION_PENDING, INSTALLATION_SUSPENDED_MSG, only_verified=True
-        )
+        revoke = {"status": REPO_VERIFICATION_PENDING, "reason": INSTALLATION_SUSPENDED_MSG, "only_verified": True}
     elif event_type == "installation_repositories" and action == "removed":
         removed = payload.get("repositories_removed")
         names = [
@@ -62,9 +61,13 @@ def _handle_installation_event(
             for item in (removed if isinstance(removed, list) else [])
             if isinstance(item, dict)
         ]
-        changed = repo.revoke_tenant_repositories(
-            tenant_id, REPO_VERIFICATION_REJECTED, REPOSITORY_REMOVED_MSG, full_names=names
-        )
+        revoke = {"status": REPO_VERIFICATION_REJECTED, "reason": REPOSITORY_REMOVED_MSG, "full_names": names}
+    sources_changed = targets_changed = 0
+    if revoke is not None:
+        status_value, reason = revoke.pop("status"), revoke.pop("reason")
+        changed = repo.revoke_tenant_repositories(tenant_id, status_value, reason, **revoke)
+        # The same revocation for API sources (their repository) and subscribed client repositories.
+        sources_changed, targets_changed = repo.revoke_api_sources(tenant_id, status_value, reason, **revoke)
     if changed is None:
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -72,7 +75,14 @@ def _handle_installation_event(
         )
     return JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={"status": "revoked", "event": event_type, "action": action, "repositories": changed},
+        content={
+            "status": "revoked",
+            "event": event_type,
+            "action": action,
+            "repositories": changed,
+            "api_sources": sources_changed,
+            "api_source_targets": targets_changed,
+        },
     )
 
 
@@ -145,6 +155,165 @@ def _find_matching_spec(
         if PurePosixPath(path).name.lower() in DEFAULT_OPENAPI_FILENAMES:
             return path
     return None
+
+
+def _push_branches(payload: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    repository = payload.get("repository")
+    ref = str(payload.get("ref") or "").strip()
+    ref_branch = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else None
+    default_branch = (
+        str(repository.get("default_branch")).strip()
+        if isinstance(repository, dict) and repository.get("default_branch")
+        else None
+    )
+    return ref, ref_branch, default_branch
+
+
+def _fan_out_push(
+    manager: Any,
+    *,
+    tenant: dict[str, Any],
+    provider_repo: str,
+    payload: dict[str, Any],
+    delivery_id: str,
+    event_type: str,
+    installation_id: str,
+    legacy_repo: dict[str, Any] | None,
+    api_sources: list[dict[str, Any]],
+) -> JSONResponse:
+    """Queues one job per verified subscribed client repository of the pushed API sources.
+
+    Each subscription gets its own delivery id, `<delivery>:<target id>`, so several clients of
+    one push never collide while a redelivery of the same push is deduplicated per client. A
+    legacy tenant_repositories route for the same repository keeps the plain delivery id, and a
+    subscription that duplicates it (same client and spec file) is skipped. The tenant's daily
+    job limit applies across the whole fan-out.
+    """
+    tenant_id = str(tenant["id"])
+    changed_files = _collect_changed_files(payload)
+    ref, ref_branch, default_branch = _push_branches(payload)
+    plans: list[dict[str, Any]] = []
+    planned: set[tuple[str, str]] = set()
+
+    def _matched(spec_path: str | None) -> str | None:
+        matched = _find_matching_spec(changed_files, spec_path)
+        if matched is None or ".." in PurePosixPath(matched).parts:
+            return None
+        return matched
+
+    if legacy_repo is not None:
+        matched = _matched(legacy_repo.get("spec_path"))
+        if matched is not None:
+            target = validate_repo_slug(str(legacy_repo.get("target_repo") or provider_repo).strip())
+            plans.append({
+                "delivery_id": delivery_id,
+                "target_repo": target,
+                "base_branch": legacy_repo.get("base_branch") or ref_branch or default_branch,
+                "test_cmd": legacy_repo.get("test_cmd") or None,
+                "spec_path": matched,
+            })
+            planned.add((target.lower(), matched))
+    for source in api_sources:
+        matched = _matched(source.get("spec_path"))
+        if matched is None:
+            continue
+        for target in manager.repository.list_verified_api_source_targets(str(source["id"])):
+            key = (str(target["target_repo"]).lower(), matched)
+            if key in planned:
+                continue
+            planned.add(key)
+            plans.append({
+                "delivery_id": f"{delivery_id}:{target['id']}",
+                "target_repo": validate_repo_slug(str(target["target_repo"])),
+                "base_branch": target.get("base_branch") or ref_branch or default_branch,
+                "test_cmd": target.get("test_cmd") or None,
+                "spec_path": matched,
+                "api_source_id": str(source["id"]),
+                "api_source_target_id": str(target["id"]),
+            })
+    if not plans:
+        if not any(_matched(src.get("spec_path")) for src in api_sources):
+            return _ignored("no_openapi_spec_changed")
+        return _ignored("no_verified_targets")
+
+    before_sha = str(payload.get("before") or "").strip()
+    after_sha = str(payload.get("after") or "").strip()
+    if not before_sha or not after_sha or _ZERO_SHA in (before_sha, after_sha) or payload.get("deleted") is True:
+        return _ignored("missing_commit_shas")
+
+    existing = {plan["delivery_id"]: manager.get_job_by_delivery_id(plan["delivery_id"]) for plan in plans}
+    duplicate_ids = [job.id for job in existing.values() if job is not None]
+    fresh = [plan for plan in plans if existing[plan["delivery_id"]] is None]
+    if not fresh:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "duplicate", "delivery_id": delivery_id, "job_ids": duplicate_ids},
+        )
+    remaining = int(tenant["daily_job_limit"]) - manager.repository.count_tenant_jobs_last_24h(tenant_id)
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Tenant daily job limit exceeded",
+        )
+    to_queue, skipped = fresh[:remaining], len(fresh) - min(len(fresh), remaining)
+
+    queued: list[dict[str, str]] = []
+    for plan in to_queue:
+        spec_path = plan["spec_path"]
+        summary = {
+            "event": event_type,
+            "provider_repo": provider_repo,
+            "target_repo": plan["target_repo"],
+            "ref": ref,
+            "before": before_sha,
+            "after": after_sha,
+            "spec_path": spec_path,
+        }
+        if "api_source_id" in plan:
+            summary["api_source_id"] = plan["api_source_id"]
+            summary["api_source_target_id"] = plan["api_source_target_id"]
+        try:
+            job, is_duplicate = manager.enqueue_job(
+                repo_slug=plan["target_repo"],
+                old_spec_source=f"https://raw.githubusercontent.com/{provider_repo}/{before_sha}/{spec_path}",
+                new_spec_source=f"https://raw.githubusercontent.com/{provider_repo}/{after_sha}/{spec_path}",
+                base_branch=plan["base_branch"],
+                commit_sha=after_sha,
+                old_commit_sha=before_sha,
+                delivery_id=plan["delivery_id"],
+                event_type=event_type,
+                payload_summary=summary,
+                outcome="accepted",
+                tenant_id=tenant_id,
+                installation_id=installation_id or None,
+                test_cmd=plan["test_cmd"],
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=sanitize_text(str(exc)) or "Invalid webhook job request",
+            ) from exc
+        if is_duplicate:  # a concurrent redelivery won the race for this subscription
+            duplicate_ids.append(job.id)
+            continue
+        queued.append({"job_id": job.id, "target_repo": plan["target_repo"], "delivery_id": plan["delivery_id"]})
+
+    if not queued:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "duplicate", "delivery_id": delivery_id, "job_ids": duplicate_ids},
+        )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "status": "queued",
+            "delivery_id": delivery_id,
+            "job_ids": [item["job_id"] for item in queued],
+            "jobs": queued,
+            "duplicates": len(duplicate_ids),
+            "skipped_daily_limit": skipped,
+        },
+    )
 
 
 @router.post("/github")
@@ -246,6 +415,20 @@ async def handle_github_webhook(request: Request) -> JSONResponse:
         tenant_repo = manager.repository.find_tenant_repository(
             str(tenant["id"]), provider_repo
         )
+        api_sources = manager.repository.list_verified_github_api_sources(str(tenant["id"]), provider_repo)
+        if api_sources:
+            # Many-to-many: one job per verified client subscription (plus the legacy route).
+            return _fan_out_push(
+                manager,
+                tenant=tenant,
+                provider_repo=provider_repo,
+                payload=payload,
+                delivery_id=delivery_id,
+                event_type=event_type,
+                installation_id=installation_id,
+                legacy_repo=tenant_repo,
+                api_sources=api_sources,
+            )
         if tenant_repo is None:
             return JSONResponse(
                 status_code=status.HTTP_200_OK,

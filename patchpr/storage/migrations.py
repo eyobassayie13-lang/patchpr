@@ -494,6 +494,83 @@ def _apply_0014_github_oauth_sessions(tx: Transaction, backend: str) -> None:
     tx.execute("CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions (expires_at)")
     tx.execute("CREATE INDEX IF NOT EXISTS idx_user_sessions_tenant_id ON user_sessions (tenant_id)")
 
+
+def _apply_0015_api_sources_and_subscriptions(tx: Transaction, backend: str) -> None:
+    """Many-to-many API sources and client-repository subscriptions.
+
+    api_sources: where an OpenAPI spec lives, either a file in a GitHub repository (verified by the
+    worker like tenant_repositories) or a hosted HTTPS URL that the worker polls. Each hosted poll
+    stores the fetched spec in spec_snapshots; last_spec_sha256 points at the newest one.
+    api_source_targets: client repositories subscribed to a source (one source -> many clients, one
+    client -> many sources), each verified by the worker before it receives jobs.
+    Uniqueness per tenant is enforced by partial unique indexes (supported by SQLite and Postgres).
+    tenant_repositories is untouched. Idempotent.
+    """
+    ts_type = "TIMESTAMPTZ" if backend == "postgres" else "TEXT"
+    statuses = "('pending','verified','rejected')"
+    tx.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS api_sources (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL CHECK (source_type IN ('github_repo','hosted_url')),
+            repo_full_name TEXT,
+            spec_path TEXT,
+            base_branch TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN {statuses}),
+            verification_error TEXT,
+            verification_checked_at {ts_type},
+            spec_url TEXT,
+            poll_interval_minutes INTEGER NOT NULL DEFAULT 60,
+            last_spec_sha256 TEXT,
+            last_polled_at {ts_type},
+            last_poll_error TEXT,
+            poll_requested_at {ts_type},
+            created_at {ts_type} NOT NULL,
+            updated_at {ts_type} NOT NULL,
+            CHECK (
+                (source_type = 'github_repo' AND repo_full_name IS NOT NULL AND spec_path IS NOT NULL)
+                OR (source_type = 'hosted_url' AND spec_url IS NOT NULL)
+            )
+        )
+        """
+    )
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_sources_github_repo "
+        "ON api_sources (tenant_id, repo_full_name, spec_path) WHERE source_type = 'github_repo'"
+    )
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_sources_hosted_url "
+        "ON api_sources (tenant_id, spec_url) WHERE source_type = 'hosted_url'"
+    )
+    tx.execute("CREATE INDEX IF NOT EXISTS idx_api_sources_tenant ON api_sources (tenant_id)")
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_api_sources_verification ON api_sources (verification_status)"
+    )
+    tx.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS api_source_targets (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            api_source_id TEXT NOT NULL REFERENCES api_sources(id) ON DELETE CASCADE,
+            target_repo TEXT NOT NULL,
+            base_branch TEXT NOT NULL DEFAULT 'main',
+            test_cmd TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN {statuses}),
+            verification_error TEXT,
+            verification_checked_at {ts_type},
+            created_at {ts_type} NOT NULL,
+            UNIQUE (api_source_id, target_repo)
+        )
+        """
+    )
+    tx.execute("CREATE INDEX IF NOT EXISTS idx_api_source_targets_tenant ON api_source_targets (tenant_id)")
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_api_source_targets_verification "
+        "ON api_source_targets (verification_status)"
+    )
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -564,6 +641,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0014_github_oauth_sessions",
         description="Add tenants.github_user_id/github_login and user_sessions for GitHub sign-in",
         apply=_apply_0014_github_oauth_sessions,
+    ),
+    SchemaMigration(
+        version="0015_api_sources_and_subscriptions",
+        description="Add api_sources (GitHub repo or polled hosted URL) and api_source_targets subscriptions",
+        apply=_apply_0015_api_sources_and_subscriptions,
     ),
 )
 

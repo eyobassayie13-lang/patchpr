@@ -18,6 +18,7 @@ except ImportError as exc:
     ) from exc
 
 from patchpr import __version__
+from patchpr.api.routes.api_sources import router as api_sources_router
 from patchpr.api.routes.github_oauth import router as github_oauth_router
 from patchpr.api.routes.jobs import router as jobs_router
 from patchpr.api.routes.tenants import router as tenants_router
@@ -380,6 +381,7 @@ def create_app(
     fastapi_app.include_router(webhooks_router)
     fastapi_app.include_router(jobs_router)
     fastapi_app.include_router(tenants_router)
+    fastapi_app.include_router(api_sources_router)
     fastapi_app.include_router(github_oauth_router)
     return fastapi_app
 

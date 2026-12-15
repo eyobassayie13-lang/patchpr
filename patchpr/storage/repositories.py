@@ -41,6 +41,9 @@ _MAX_RETRY_LIMIT_SWEEP = 25
 REPO_VERIFICATION_PENDING = "pending"
 REPO_VERIFICATION_VERIFIED = "verified"
 REPO_VERIFICATION_REJECTED = "rejected"
+API_SOURCE_GITHUB_REPO = "github_repo"
+API_SOURCE_HOSTED_URL = "hosted_url"
+API_SOURCE_TYPES = frozenset({API_SOURCE_GITHUB_REPO, API_SOURCE_HOSTED_URL})
 REPO_VERIFICATION_STATUSES = frozenset(
     {REPO_VERIFICATION_PENDING, REPO_VERIFICATION_VERIFIED, REPO_VERIFICATION_REJECTED}
 )
@@ -1895,6 +1898,393 @@ class JobRepository:
             )
             return row is not None
 
+    # --- API sources (GitHub repo files or polled hosted URLs) and their client subscriptions ---
+
+    def _api_source_with_targets_tx(self, tx: Transaction, source: dict[str, Any]) -> dict[str, Any]:
+        targets = tx.fetchall(
+            "SELECT * FROM api_source_targets WHERE api_source_id = ? ORDER BY created_at ASC, id ASC",
+            (source["id"],),
+        )
+        return {**source, "targets": [dict(t) for t in targets]}
+
+    def create_api_source(
+        self,
+        tenant_id: str,
+        *,
+        name: str,
+        source_type: str,
+        repo_full_name: str | None = None,
+        spec_path: str | None = None,
+        base_branch: str | None = None,
+        spec_url: str | None = None,
+        poll_interval_minutes: int = 60,
+        verification_status: str = REPO_VERIFICATION_PENDING,
+    ) -> dict[str, Any]:
+        """Creates an API source. github_repo sources start pending (the worker verifies them);
+        hosted_url sources need no GitHub access and start verified. Raises TenantConflictError on a
+        duplicate (same repository + spec path, or same URL, within the tenant)."""
+        if source_type not in API_SOURCE_TYPES:
+            raise ValueError(f"Unknown source_type {source_type!r}")
+        if verification_status not in REPO_VERIFICATION_STATUSES:
+            raise ValueError(f"Unknown verification_status {verification_status!r}")
+        now_ts = _to_ts(_utc_now())
+        source_id = str(uuid.uuid4())
+        with self.db.transaction() as tx:
+            if source_type == API_SOURCE_GITHUB_REPO:
+                clash = tx.fetchone(
+                    "SELECT id FROM api_sources WHERE tenant_id = ? AND source_type = ? "
+                    "AND LOWER(repo_full_name) = LOWER(?) AND spec_path = ?",
+                    (tenant_id, source_type, repo_full_name, spec_path),
+                )
+            else:
+                clash = tx.fetchone(
+                    "SELECT id FROM api_sources WHERE tenant_id = ? AND source_type = ? AND spec_url = ?",
+                    (tenant_id, source_type, spec_url),
+                )
+            if clash is not None:
+                raise TenantConflictError("An API source with this repository/spec path or URL already exists")
+            try:
+                row = tx.fetchone(
+                    """
+                    INSERT INTO api_sources (
+                        id, tenant_id, name, source_type, repo_full_name, spec_path, base_branch,
+                        verification_status, spec_url, poll_interval_minutes, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (source_id, tenant_id, name, source_type, repo_full_name, spec_path, base_branch,
+                     verification_status, spec_url, int(poll_interval_minutes), now_ts, now_ts),
+                )
+            except Exception as exc:
+                if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                    raise TenantConflictError("An API source with this repository/spec path or URL already exists") from exc
+                raise
+            assert row is not None
+            return self._api_source_with_targets_tx(tx, dict(row))
+
+    def list_api_sources(self, tenant_id: str) -> list[dict[str, Any]]:
+        """All API sources of a tenant, each with its `targets` list embedded."""
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                "SELECT * FROM api_sources WHERE tenant_id = ? ORDER BY created_at ASC, id ASC",
+                (tenant_id,),
+            )
+            return [self._api_source_with_targets_tx(tx, dict(r)) for r in rows]
+
+    def get_api_source(self, tenant_id: str, source_id: str) -> dict[str, Any] | None:
+        """One API source with its targets, only if it belongs to tenant_id."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM api_sources WHERE id = ? AND tenant_id = ?", (source_id, tenant_id)
+            )
+            return self._api_source_with_targets_tx(tx, dict(row)) if row is not None else None
+
+    def delete_api_source(self, tenant_id: str, source_id: str) -> bool:
+        """Deletes an API source and its subscriptions (explicitly, independent of FK settings)."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT id FROM api_sources WHERE id = ? AND tenant_id = ?", (source_id, tenant_id)
+            )
+            if row is None:
+                return False
+            tx.execute("DELETE FROM api_source_targets WHERE api_source_id = ?", (source_id,))
+            tx.execute("DELETE FROM api_sources WHERE id = ?", (source_id,))
+            return True
+
+    def request_api_source_poll(
+        self, tenant_id: str, source_id: str, now: datetime | None = None
+    ) -> dict[str, Any] | None:
+        """Marks a hosted_url source for polling on the worker's next cycle."""
+        now_ts = _to_ts(now or _utc_now())
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "UPDATE api_sources SET poll_requested_at = ?, updated_at = ? "
+                "WHERE id = ? AND tenant_id = ? AND source_type = ? RETURNING *",
+                (now_ts, now_ts, source_id, tenant_id, API_SOURCE_HOSTED_URL),
+            )
+            return dict(row) if row is not None else None
+
+    def create_api_source_target(
+        self,
+        tenant_id: str,
+        source_id: str,
+        *,
+        target_repo: str,
+        base_branch: str = "main",
+        test_cmd: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Subscribes a client repository to a source (pending until the worker verifies it).
+        Returns None if the source is not the tenant's; TenantConflictError on a duplicate."""
+        now_ts = _to_ts(_utc_now())
+        with self.db.transaction() as tx:
+            source = tx.fetchone(
+                "SELECT id FROM api_sources WHERE id = ? AND tenant_id = ?", (source_id, tenant_id)
+            )
+            if source is None:
+                return None
+            clash = tx.fetchone(
+                "SELECT id FROM api_source_targets WHERE api_source_id = ? AND LOWER(target_repo) = LOWER(?)",
+                (source_id, target_repo),
+            )
+            if clash is not None:
+                raise TenantConflictError("This client repository is already subscribed to the API source")
+            try:
+                row = tx.fetchone(
+                    """
+                    INSERT INTO api_source_targets (
+                        id, tenant_id, api_source_id, target_repo, base_branch, test_cmd,
+                        verification_status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (str(uuid.uuid4()), tenant_id, source_id, target_repo, base_branch, test_cmd,
+                     REPO_VERIFICATION_PENDING, now_ts),
+                )
+            except Exception as exc:
+                if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                    raise TenantConflictError("This client repository is already subscribed to the API source") from exc
+                raise
+            assert row is not None
+            return dict(row)
+
+    def update_api_source_target(
+        self, tenant_id: str, source_id: str, target_id: str, changes: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Updates test_cmd and/or base_branch only (never the repository or its verification)."""
+        allowed = {k: v for k, v in changes.items() if k in ("test_cmd", "base_branch")}
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT * FROM api_source_targets WHERE id = ? AND api_source_id = ? AND tenant_id = ?",
+                (target_id, source_id, tenant_id),
+            )
+            if row is None:
+                return None
+            if not allowed:
+                return dict(row)
+            assignments = ", ".join(f"{k} = ?" for k in allowed)
+            updated = tx.fetchone(
+                f"UPDATE api_source_targets SET {assignments} WHERE id = ? RETURNING *",
+                (*allowed.values(), target_id),
+            )
+            tx.execute(
+                "UPDATE api_sources SET updated_at = ? WHERE id = ?", (_to_ts(_utc_now()), source_id)
+            )
+            return dict(updated) if updated is not None else None
+
+    def delete_api_source_target(self, tenant_id: str, source_id: str, target_id: str) -> bool:
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "DELETE FROM api_source_targets WHERE id = ? AND api_source_id = ? AND tenant_id = ? RETURNING id",
+                (target_id, source_id, tenant_id),
+            )
+            return row is not None
+
+    def list_verified_api_source_targets(self, source_id: str) -> list[dict[str, Any]]:
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                "SELECT * FROM api_source_targets WHERE api_source_id = ? AND verification_status = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (source_id, REPO_VERIFICATION_VERIFIED),
+            )
+            return [dict(r) for r in rows]
+
+    def list_verified_github_api_sources(self, tenant_id: str, repo_full_name: str) -> list[dict[str, Any]]:
+        """Verified github_repo sources of a tenant for one repository (webhook push fan-out)."""
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                "SELECT * FROM api_sources WHERE tenant_id = ? AND source_type = ? "
+                "AND verification_status = ? AND LOWER(repo_full_name) = LOWER(?) "
+                "ORDER BY created_at ASC, id ASC",
+                (tenant_id, API_SOURCE_GITHUB_REPO, REPO_VERIFICATION_VERIFIED, repo_full_name),
+            )
+            return [dict(r) for r in rows]
+
+    def is_verified_api_source_target(self, tenant_id: str, target_repo: str) -> bool:
+        """True if target_repo is a verified subscription of one of the tenant's API sources."""
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                "SELECT 1 AS ok FROM api_source_targets WHERE tenant_id = ? AND verification_status = ? "
+                "AND LOWER(target_repo) = LOWER(?) LIMIT 1",
+                (tenant_id, REPO_VERIFICATION_VERIFIED, target_repo.strip()),
+            )
+            return row is not None
+
+    def list_api_sources_needing_verification(
+        self, *, limit: int = 20, retry_after_seconds: int = 60, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Pending github_repo sources due for a check, with the tenant's installation id."""
+        cutoff = _to_ts((now or _utc_now()) - timedelta(seconds=retry_after_seconds))
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT s.*, t.github_installation_id AS installation_id
+                FROM api_sources s
+                JOIN tenants t ON t.id = s.tenant_id
+                WHERE s.source_type = ? AND s.verification_status = ?
+                  AND (s.verification_checked_at IS NULL OR s.verification_checked_at < ?)
+                ORDER BY s.created_at ASC, s.id ASC
+                LIMIT ?
+                """,
+                (API_SOURCE_GITHUB_REPO, REPO_VERIFICATION_PENDING, cutoff, int(limit)),
+            )
+            return [dict(r) for r in rows]
+
+    def list_api_source_targets_needing_verification(
+        self, *, limit: int = 20, retry_after_seconds: int = 60, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Pending subscriptions due for a check, with the tenant's installation id."""
+        cutoff = _to_ts((now or _utc_now()) - timedelta(seconds=retry_after_seconds))
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT g.*, t.github_installation_id AS installation_id
+                FROM api_source_targets g
+                JOIN tenants t ON t.id = g.tenant_id
+                WHERE g.verification_status = ?
+                  AND (g.verification_checked_at IS NULL OR g.verification_checked_at < ?)
+                ORDER BY g.created_at ASC, g.id ASC
+                LIMIT ?
+                """,
+                (REPO_VERIFICATION_PENDING, cutoff, int(limit)),
+            )
+            return [dict(r) for r in rows]
+
+    def _record_verification_tx(
+        self, table: str, row_id: str, status: str, error: str | None, now: datetime | None
+    ) -> bool:
+        if status not in REPO_VERIFICATION_STATUSES:
+            raise ValueError(f"Unknown verification_status {status!r}")
+        with self.db.transaction() as tx:
+            row = tx.fetchone(
+                f"""
+                UPDATE {table}
+                SET verification_status = ?, verification_error = ?, verification_checked_at = ?
+                WHERE id = ? AND verification_status = ?
+                RETURNING id
+                """,
+                (status, sanitize_text(error) if error else None, _to_ts(now or _utc_now()),
+                 row_id, REPO_VERIFICATION_PENDING),
+            )
+            return row is not None
+
+    def record_api_source_verification(
+        self, source_id: str, status: str, *, error: str | None = None, now: datetime | None = None
+    ) -> bool:
+        """Like record_repository_verification: only pending rows change."""
+        return self._record_verification_tx("api_sources", source_id, status, error, now)
+
+    def record_api_source_target_verification(
+        self, target_id: str, status: str, *, error: str | None = None, now: datetime | None = None
+    ) -> bool:
+        """Like record_repository_verification: only pending rows change."""
+        return self._record_verification_tx("api_source_targets", target_id, status, error, now)
+
+    def revoke_api_sources(
+        self,
+        tenant_id: str,
+        status: str,
+        reason: str,
+        *,
+        full_names: list[str] | None = None,
+        only_verified: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[int, int]:
+        """revoke_tenant_repositories for github_repo sources and client subscriptions.
+
+        Matches api_sources.repo_full_name and api_source_targets.target_repo (case-insensitive).
+        hosted_url sources need no GitHub access and are left alone (their subscriptions are not).
+        Returns (sources changed, targets changed).
+        """
+        if status not in (REPO_VERIFICATION_PENDING, REPO_VERIFICATION_REJECTED):
+            raise ValueError(f"Revocation status must be pending or rejected, not {status!r}")
+        names = None if full_names is None else {n.strip().lower() for n in full_names if n and n.strip()}
+        if names is not None and not names:
+            return 0, 0
+        now_ts = _to_ts(now or _utc_now())
+        changed = [0, 0]
+        with self.db.transaction() as tx:
+            for index, (table, column, extra) in enumerate(
+                (
+                    ("api_sources", "repo_full_name", f" AND source_type = '{API_SOURCE_GITHUB_REPO}'"),
+                    ("api_source_targets", "target_repo", ""),
+                )
+            ):
+                rows = tx.fetchall(
+                    f"SELECT id, {column} AS name, verification_status FROM {table} WHERE tenant_id = ?{extra}",
+                    (tenant_id,),
+                )
+                for row in rows:
+                    if names is not None and str(row["name"]).lower() not in names:
+                        continue
+                    if only_verified and row["verification_status"] != REPO_VERIFICATION_VERIFIED:
+                        continue
+                    if row["verification_status"] == REPO_VERIFICATION_REJECTED:
+                        continue  # never resurrect a rejected row into pending
+                    tx.execute(
+                        f"UPDATE {table} SET verification_status = ?, verification_error = ?, "
+                        "verification_checked_at = ? WHERE id = ?",
+                        (status, sanitize_text(reason), now_ts, row["id"]),
+                    )
+                    changed[index] += 1
+        return changed[0], changed[1]
+
+    def list_due_hosted_api_sources(self, now: datetime | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """hosted_url sources with at least one verified subscription that are due for a poll:
+        a manual poll was requested, they were never polled, or their interval has elapsed."""
+        current = now or _utc_now()
+        with self.db.transaction() as tx:
+            rows = tx.fetchall(
+                """
+                SELECT s.* FROM api_sources s
+                WHERE s.source_type = ?
+                  AND EXISTS (
+                      SELECT 1 FROM api_source_targets g
+                      WHERE g.api_source_id = s.id AND g.verification_status = ?
+                  )
+                ORDER BY s.created_at ASC, s.id ASC
+                """,
+                (API_SOURCE_HOSTED_URL, REPO_VERIFICATION_VERIFIED),
+            )
+        due: list[dict[str, Any]] = []
+        for row in rows:
+            source = dict(row)
+            last = _from_ts(source.get("last_polled_at"))
+            interval = timedelta(minutes=int(source.get("poll_interval_minutes") or 60))
+            if source.get("poll_requested_at") is not None or last is None or last + interval <= current:
+                due.append(source)
+        # Manual requests first, then never-polled, then the most overdue.
+        due.sort(key=lambda s: (s.get("poll_requested_at") is None, _from_ts(s.get("last_polled_at")) is not None,
+                                _from_ts(s.get("last_polled_at")) or current))
+        return due[: int(limit)]
+
+    def record_api_source_poll(
+        self,
+        source_id: str,
+        *,
+        now: datetime | None = None,
+        spec_sha256: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Records a poll: last_polled_at, the newest spec hash (when given) and the error (None
+        clears it). Clears poll_requested_at. Never touches the source's other settings."""
+        now_ts = _to_ts(now or _utc_now())
+        with self.db.transaction() as tx:
+            if spec_sha256 is not None:
+                row = tx.fetchone(
+                    "UPDATE api_sources SET last_polled_at = ?, poll_requested_at = NULL, last_poll_error = ?, "
+                    "last_spec_sha256 = ?, updated_at = ? WHERE id = ? RETURNING *",
+                    (now_ts, sanitize_text(error) if error else None, spec_sha256, now_ts, source_id),
+                )
+            else:
+                row = tx.fetchone(
+                    "UPDATE api_sources SET last_polled_at = ?, poll_requested_at = NULL, last_poll_error = ?, "
+                    "updated_at = ? WHERE id = ? RETURNING *",
+                    (now_ts, sanitize_text(error) if error else None, now_ts, source_id),
+                )
+            return dict(row) if row is not None else None
+
     def count_tenant_jobs_last_24h(
         self, tenant_id: str, now: Optional[datetime] = None
     ) -> int:
@@ -1933,8 +2323,12 @@ class JobRepository:
                       SELECT 1 FROM migration_jobs
                       WHERE old_spec_sha256 = ? OR new_spec_sha256 = ?
                   )
+                  AND NOT EXISTS (
+                      -- A hosted API source's newest spec is the baseline for its next poll.
+                      SELECT 1 FROM api_sources WHERE last_spec_sha256 = ?
+                  )
                 """,
-                (sha, sha, sha),
+                (sha, sha, sha, sha),
             )
 
     def delete_job(self, job_id: str) -> bool:
@@ -1973,6 +2367,13 @@ class JobRepository:
                 tx.execute("DELETE FROM pull_requests WHERE job_id = ?", (jid,))
                 tx.execute("DELETE FROM job_events WHERE job_id = ?", (jid,))
             tx.execute("DELETE FROM migration_jobs WHERE tenant_id = ?", (tenant_id,))
+            # API sources go before the purge: their baseline snapshots are otherwise kept.
+            for src in tx.fetchall(
+                "SELECT last_spec_sha256 FROM api_sources WHERE tenant_id = ?", (tenant_id,)
+            ):
+                snapshot_shas.append(src.get("last_spec_sha256"))
+            tx.execute("DELETE FROM api_source_targets WHERE tenant_id = ?", (tenant_id,))
+            tx.execute("DELETE FROM api_sources WHERE tenant_id = ?", (tenant_id,))
             self._purge_orphaned_snapshots_tx(tx, snapshot_shas)
             tx.execute("DELETE FROM tenant_provider_keys WHERE tenant_id = ?", (tenant_id,))
             tx.execute("DELETE FROM tenant_repositories WHERE tenant_id = ?", (tenant_id,))

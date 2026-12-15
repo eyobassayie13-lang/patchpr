@@ -380,6 +380,18 @@ def _apply_0011_job_attempts_and_token_usage(tx: Transaction, backend: str) -> N
     )
 
 
+def _apply_0012_repository_test_cmd(tx: Transaction, backend: str) -> None:
+    """Adds an optional saved verification command per tenant repository. Additive and nullable:
+    NULL keeps auto-detection. Jobs have no status CHECK constraint, so the 'cancelled' job status
+    introduced alongside needs no schema change."""
+    if backend == "postgres":
+        tx.execute("ALTER TABLE tenant_repositories ADD COLUMN IF NOT EXISTS test_cmd TEXT")
+    else:
+        existing = {str(row["name"]) for row in tx.fetchall("PRAGMA table_info(tenant_repositories)")}
+        if "test_cmd" not in existing:
+            tx.execute("ALTER TABLE tenant_repositories ADD COLUMN test_cmd TEXT")
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -435,6 +447,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0011_job_attempts_and_token_usage",
         description="Add migration_jobs.attempts and tokens_used for bounded retries and persistent token budgets (F-4)",
         apply=_apply_0011_job_attempts_and_token_usage,
+    ),
+    SchemaMigration(
+        version="0012_repository_test_cmd",
+        description="Add optional saved test_cmd to tenant_repositories for webhook-triggered jobs",
+        apply=_apply_0012_repository_test_cmd,
     ),
 )
 

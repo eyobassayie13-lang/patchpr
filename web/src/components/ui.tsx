@@ -115,7 +115,7 @@ export function jobTone(status: string): Tone {
   if (status === "failed") return "red";
   if (status === "needs_review" || status === "no_impact") return "amber";
   if (status === "running" || status === "queued" || status === "pending") return "blue";
-  return "gray";
+  return "gray"; // includes "cancelled": muted, neither success nor failure
 }
 
 export function repoTone(status: string): Tone {

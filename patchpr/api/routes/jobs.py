@@ -8,7 +8,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from patchpr.api.routes import resolve_job_manager
-from patchpr.api.routes.tenants import require_tenant_installation
+from patchpr.api.routes.tenants import (
+    TEST_CMD_CREDENTIAL_MSG,
+    require_tenant_installation,
+)
 from patchpr.api.security.auth import AuthContext
 from patchpr.api.security.rate_limit import require_rate_limit
 from patchpr.jobs.queue import resolve_max_job_attempts
@@ -34,13 +37,6 @@ router = APIRouter(
     tags=["jobs"],
     dependencies=[Depends(require_rate_limit)],
 )
-
-TEST_CMD_CREDENTIAL_MSG = (
-    "test_cmd must not contain credentials (tokens, passwords, keys, Authorization headers or URL "
-    "passwords). It runs in a sandbox with no network and no secrets, so it never needs one; it is "
-    "stored and shown in the pull request description."
-)
-
 
 class CreateJobRequest(BaseModel):
     """Request payload for explicitly enqueueing a migration job."""
@@ -343,7 +339,7 @@ def retry_job(
     job_id: str,
     auth: AuthContext = Depends(require_rate_limit),
 ) -> MigrationJob | JSONResponse:
-    """Requeues a failed or needs_review migration job for worker execution."""
+    """Requeues a failed, needs_review, no_impact or cancelled job for worker execution."""
     manager = resolve_job_manager(request)
     if auth.tenant_id is not None:
         existing = manager.get_job(job_id)
@@ -365,6 +361,35 @@ def retry_job(
             detail=sanitize_text(str(exc)) or "Job cannot be retried in its current state",
         ) from exc
     return _job_response(_sanitize_job(job), auth, status.HTTP_202_ACCEPTED)
+
+
+CANCEL_CONFLICT_MSG = "Only pending or queued jobs can be cancelled."
+
+
+@router.post("/{job_id}/cancel", response_model=MigrationJob)
+def cancel_job(
+    request: Request,
+    job_id: str,
+    auth: AuthContext = Depends(require_rate_limit),
+) -> MigrationJob | JSONResponse:
+    """Cancels a pending or queued job before any worker claims it (409 in any other state)."""
+    manager = resolve_job_manager(request)
+    existing = manager.get_job(job_id)
+    if existing is None or (auth.tenant_id is not None and existing.tenant_id != auth.tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Migration job '{job_id}' not found",
+        )
+    try:
+        job = manager.cancel_job(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Migration job '{job_id}' not found",
+        ) from exc
+    except InvalidJobTransitionError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CANCEL_CONFLICT_MSG) from exc
+    return _job_response(_sanitize_job(job), auth, status.HTTP_200_OK)
 
 
 @router.delete("/{job_id}")

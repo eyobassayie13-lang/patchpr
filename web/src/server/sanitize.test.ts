@@ -101,6 +101,8 @@ describe("repository and key whitelists", () => {
     expect(repo).not.toHaveProperty("tenant_id");
     expect(repo).not.toHaveProperty("installation_id");
     expect(repo).toMatchObject({ full_name: "acme/api", verification_status: "pending" });
+    expect(repo).toHaveProperty("test_cmd", null); // contract field, null when not saved
+    expect(sanitizeRepository({ id: "r2", test_cmd: "pytest -q" })).toMatchObject({ test_cmd: "pytest -q" });
     const key = sanitizeKey({ provider: "groq", last4: "abcd", status: "active", model: null, kek_version: "1",
       created_at: "x", last_verified_at: null, ciphertext: "zzz", dek: "yyy" });
     expect(Object.keys(key ?? {})).toEqual(["provider", "last4", "status", "model", "kek_version", "created_at", "last_verified_at"]);
@@ -128,5 +130,50 @@ describe("API error messages", () => {
     expect(describeApiError(500, null)).toMatch(/unavailable/);
     expect(describeApiError(500, { detail: "psycopg.OperationalError at /app/db.py line 3" })).not.toMatch(/psycopg|app/);
     expect(describeApiError(400, { detail: "x".repeat(5000) }).length).toBeLessThanOrEqual(301);
+  });
+});
+
+describe("migration result details", () => {
+  it("keeps checks, changes and result fields while stripping nested claim fields", () => {
+    const details = {
+      outcome: "verified",
+      reason: "Verification failed: 1 test failed",
+      verification_passed: false,
+      targets_found: 3,
+      edits_applied_count: 2,
+      modified_files: ["src/client.ts", "src/types.ts"],
+      checks: [
+        {
+          name: "test_cmd", status: "failed", command: "npm test", duration_seconds: 12.5,
+          output_summary: "FAIL src/client.test.ts\n  expected 200", worker_id: "w-1", claim_token: "tok-a",
+        },
+      ],
+      changes: [
+        {
+          change_type: "FIELD_REMOVED", method: "get", path: "/users/{id}", summary: "Removed field email",
+          requires_review: true, meta: { claimed_by: "w-2", lease_expires_at: "x", keep: 1 },
+        },
+      ],
+      claim_token: "tok-b",
+    };
+    const detail = sanitizeJobDetail({
+      job: { id: "j1", status: "needs_review", claimed_by: "w-3" },
+      events: [{ id: "e1", event_type: "job_needs_review", details, created_at: "x" }],
+    });
+    const text = JSON.stringify(detail);
+    expect(text).not.toMatch(/claim_token|claimed_by|worker_id|lease_expires_at|tok-|w-1|w-2|w-3/);
+    const out = detail.events[0].details as Record<string, unknown>;
+    expect(out.checks).toEqual([
+      { name: "test_cmd", status: "failed", command: "npm test", duration_seconds: 12.5,
+        output_summary: "FAIL src/client.test.ts\n  expected 200" },
+    ]);
+    expect(out.changes).toEqual([
+      { change_type: "FIELD_REMOVED", method: "get", path: "/users/{id}", summary: "Removed field email",
+        requires_review: true, meta: { keep: 1 } },
+    ]);
+    expect(out).toMatchObject({
+      modified_files: ["src/client.ts", "src/types.ts"], edits_applied_count: 2, targets_found: 3,
+      reason: "Verification failed: 1 test failed", verification_passed: false,
+    });
   });
 });

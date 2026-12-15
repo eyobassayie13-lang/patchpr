@@ -258,3 +258,47 @@ def test_n1_pool_saturation_waits_instead_of_failing_on_postgres(pg_db, monkeypa
             assert tx.fetchone("SELECT 1 AS one")["one"] == 1
     finally:
         small.close()
+
+
+def test_sprint1_migration_0012_repository_test_cmd_on_postgres(pg_db, monkeypatch):
+    full = migrations.MIGRATIONS
+    index = next(i for i, m in enumerate(full) if m.version.startswith("0012"))
+    monkeypatch.setattr(migrations, "MIGRATIONS", full[:index])
+    migrations.run_migrations(pg_db)
+    repo = JobRepository(pg_db)
+    tenant = repo.create_tenant("A", slug="a", github_installation_id="1001")
+    monkeypatch.setattr(migrations, "MIGRATIONS", full)
+    assert migrations.run_migrations(pg_db) == ["0012_repository_test_cmd"]
+    with pg_db.transaction() as tx:
+        full[index].apply(tx, pg_db.backend)  # idempotent re-run
+    row = repo.create_tenant_repository(tenant["id"], "org-a/api", test_cmd="pytest -q")
+    assert row["test_cmd"] == "pytest -q"
+    assert repo.update_tenant_repository(tenant["id"], row["id"], {"test_cmd": None})["test_cmd"] is None
+
+
+def test_sprint1_cancel_racing_claims_never_runs_a_cancelled_job_on_postgres(pg_db):
+    repo = JobRepository(pg_db)
+    repo.init_schema()
+    queue = JobQueue(repo)
+    manager = JobManager(repo)
+    job, _ = queue.enqueue_job(repo_slug="org-a/api", old_spec_source="https://spec.invalid/1",
+                               new_spec_source="https://spec.invalid/2", delivery_id="cancel-race")
+    outcomes: list[str] = []
+
+    def cancel():
+        try:
+            manager.cancel_job(job.id)
+            outcomes.append("cancelled")
+        except Exception as exc:  # noqa: BLE001 - InvalidJobTransitionError when the claim won
+            outcomes.append(type(exc).__name__)
+
+    def claim():
+        if queue.claim_next_job("worker-race") is not None:
+            outcomes.append("claimed")
+
+    _run_concurrently([cancel, claim])
+    final = manager.get_job(job.id).status
+    if "cancelled" in outcomes:
+        assert "claimed" not in outcomes and final == JobStatus.CANCELLED
+    else:
+        assert "claimed" in outcomes and final == JobStatus.RUNNING

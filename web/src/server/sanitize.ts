@@ -90,7 +90,7 @@ function pick(value: unknown, fields: readonly string[]): Json | null {
 // Field lists mirror the API contract (tenant_repositories columns; ProviderKeyMetadataResponse).
 const REPOSITORY_FIELDS = [
   "id", "full_name", "target_repo", "spec_path", "base_branch", "created_at",
-  "verification_status", "verification_error", "verification_checked_at",
+  "verification_status", "verification_error", "verification_checked_at", "test_cmd",
 ] as const;
 const KEY_FIELDS = ["provider", "last4", "status", "model", "kek_version", "created_at", "last_verified_at"] as const;
 

@@ -17,7 +17,7 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   return withSession(request, async (session) => {
     const body = await readJsonBody(request);
-    const fields = body ? pickStrings(body, ["full_name", "target_repo", "spec_path", "base_branch"]) : {};
+    const fields = body ? pickStrings(body, ["full_name", "target_repo", "spec_path", "base_branch", "test_cmd"]) : {};
     if (!fields.full_name) return jsonError(400, "Repository (owner/name) is required.");
     const result = await upstream(`/tenants/${encodeURIComponent(session.tenantId)}/repositories`, session.apiKey, {
       method: "POST",

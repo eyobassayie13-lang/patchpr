@@ -443,6 +443,8 @@ class JobStatus(str, Enum):
     NO_CHANGES = "no_changes"
     # Terminal, attention-worthy: the API changed but no affected code was located.
     NO_IMPACT = "no_impact"
+    # Terminal, by request: withdrawn while still pending or queued, before any worker claimed it.
+    CANCELLED = "cancelled"
 
 
 class MigrationJob(BaseModel):

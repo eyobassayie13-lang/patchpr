@@ -1,12 +1,27 @@
 "use client";
 
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
-import { formatTime, MAX_ATTEMPTS, RETRYABLE_JOB_STATUSES, type Job, type JobDetail } from "./api";
+import {
+  CANCELLABLE_JOB_STATUSES,
+  formatTime,
+  MAX_ATTEMPTS,
+  RETRYABLE_JOB_STATUSES,
+  type BreakingChange,
+  type CheckResult,
+  type Job,
+  type JobDetail,
+  type JobEvent,
+} from "./api";
 import { isActiveJob, jobsPollDelay } from "./polling";
 import { RunMigrationDialog } from "./run-migration-dialog";
-import { Badge, Button, Card, Empty, ErrorText, jobTone, Loading, SuccessText } from "./ui";
+import { Badge, Button, Card, cx, Empty, ErrorText, jobTone, Loading, SuccessText, type Tone } from "./ui";
 import { mutate, useFlash, useResource } from "./use-resource";
+
+/** Fields whose change means the open job's details (events, checks) may have changed too. */
+function jobSignature(job: Job): string {
+  return `${job.status}|${job.attempts}|${job.tokens_used}|${job.updated_at}`;
+}
 
 export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSignedOut: () => void }) {
   const { data, error, loading, loadedAt, reload } = useResource<{ jobs: Job[] }>(
@@ -19,10 +34,36 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
   const [open, setOpen] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, JobDetail | string>>({});
   const [actionError, setActionError] = useState("");
-  const [retrying, setRetrying] = useState<string | null>(null);
+  const [busy, setBusy] = useState<{ id: string; action: "retry" | "cancel" } | null>(null);
   const [dialog, setDialog] = useState(false);
+  const fetchedFor = useRef<string | null>(null); // `${jobId}#${signature}` of the last detail fetch
 
-  async function toggle(job: Job) {
+  const jobs = data?.jobs ?? [];
+  const openJob = open ? jobs.find((j) => j.id === open) : undefined;
+  const openSignature = openJob ? jobSignature(openJob) : null;
+
+  // Loads the open job's details, and loads them again whenever polling shows the job changed.
+  useEffect(() => {
+    if (!open || !openSignature) return;
+    const key = `${open}#${openSignature}`;
+    if (fetchedFor.current === key) return;
+    fetchedFor.current = key;
+    let cancelled = false;
+    let done = false;
+    void mutate<JobDetail>(onSignedOut, `/api/jobs/${encodeURIComponent(open)}`, { method: "GET" }).then((result) => {
+      done = true;
+      if (cancelled) return;
+      // A failed refresh keeps the details already shown; a failed first load shows the error.
+      setDetails((d) => ({ ...d, [open]: result.data ?? (typeof d[open] === "object" ? d[open] : result.error) }));
+    });
+    return () => {
+      cancelled = true;
+      if (!done) fetchedFor.current = null; // superseded before it finished: allow a new fetch
+    };
+  }, [open, openSignature, onSignedOut]);
+
+  function toggle(job: Job) {
+    fetchedFor.current = null;
     if (open === job.id) {
       setOpen(null);
       return;
@@ -33,24 +74,22 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
       void _stale;
       return rest;
     });
-    const result = await mutate<JobDetail>(onSignedOut, `/api/jobs/${encodeURIComponent(job.id)}`, { method: "GET" });
-    setDetails((d) => ({ ...d, [job.id]: result.data ?? result.error }));
   }
 
-  async function retry(job: Job) {
-    if (retrying) return;
-    setRetrying(job.id);
+  async function runAction(job: Job, action: "retry" | "cancel") {
+    if (busy) return;
+    if (action === "cancel" && !window.confirm(`Cancel the ${job.status} job for ${job.repo_slug}? It will not run.`)) return;
+    setBusy({ id: job.id, action });
     setActionError("");
-    const result = await mutate(onSignedOut, `/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST" });
-    setRetrying(null);
+    const result = await mutate(onSignedOut, `/api/jobs/${encodeURIComponent(job.id)}/${action}`, { method: "POST" });
+    setBusy(null);
     setActionError(result.error);
     if (!result.error) {
-      flash("Job re-queued.");
+      flash(action === "retry" ? "Job re-queued." : "Job cancelled.");
       reload();
     }
   }
 
-  const jobs = data?.jobs ?? [];
   const active = jobs.some((j) => isActiveJob(j.status));
   return (
     <Card
@@ -86,6 +125,7 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
             <tbody>
               {jobs.map((job) => {
                 const canRetry = RETRYABLE_JOB_STATUSES.has(job.status) && job.attempts < MAX_ATTEMPTS;
+                const canCancel = CANCELLABLE_JOB_STATUSES.has(job.status);
                 const detail = details[job.id];
                 return (
                   <Fragment key={job.id}>
@@ -114,9 +154,14 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
                               PR link unavailable
                             </span>
                           )}
+                          {canCancel && (
+                            <Button variant="danger" onClick={() => runAction(job, "cancel")} disabled={busy !== null}>
+                              {busy?.id === job.id && busy.action === "cancel" ? "Cancelling…" : "Cancel"}
+                            </Button>
+                          )}
                           {canRetry && (
-                            <Button variant="secondary" onClick={() => retry(job)} disabled={retrying !== null}>
-                              {retrying === job.id ? "Retrying…" : "Retry"}
+                            <Button variant="secondary" onClick={() => runAction(job, "retry")} disabled={busy !== null}>
+                              {busy?.id === job.id && busy.action === "retry" ? "Retrying…" : "Retry"}
                             </Button>
                           )}
                           <Button variant="ghost" onClick={() => toggle(job)} aria-expanded={open === job.id}>
@@ -154,38 +199,174 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
   );
 }
 
+// --- Details panel -------------------------------------------------------------------------------
+
+const STAGE_LABELS: Record<string, string> = {
+  token_budget: "AI token budget",
+  verification: "Verification",
+  clone: "Repository clone",
+  auth: "GitHub authentication",
+  sandbox: "Sandbox",
+  retry_limit: "Retry limit",
+  spec_fetch: "Spec download",
+};
+
+const CHECK_TONES: Record<string, Tone> = { passed: "green", failed: "red", timed_out: "amber", skipped: "gray" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+/** Details of the newest event that reported a migration result (checks or changes). */
+function latestResult(events: JobEvent[]): Record<string, unknown> | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const details = events[i].details;
+    if (isRecord(details) && (Array.isArray(details.checks) || Array.isArray(details.changes))) return details;
+  }
+  return null;
+}
+
+function latestReason(events: JobEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const reason = isRecord(events[i].details) ? text(events[i].details.reason) : null;
+    if (reason) return reason;
+  }
+  return null;
+}
+
 function JobDetails({ job, detail }: { job: Job; detail: JobDetail | string | undefined }) {
   if (detail === undefined) return <p className="text-[11px] text-faint">Loading…</p>;
   if (typeof detail === "string") return <ErrorText>{detail}</ErrorText>;
   const current = detail.job ?? job;
+  const result = latestResult(detail.events);
+  const checks = (Array.isArray(result?.checks) ? result.checks : []).filter(isRecord) as CheckResult[];
+  const changes = (Array.isArray(result?.changes) ? result.changes : []).filter(isRecord) as BreakingChange[];
+  const files = (Array.isArray(result?.modified_files) ? result.modified_files : []).filter(
+    (f): f is string => typeof f === "string",
+  );
+  const reason = latestReason(detail.events);
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
-      <div className="space-y-1 text-[11px]">
-        <p className="text-faint">Job <span className="font-mono text-muted">{current.id}</span></p>
-        {current.base_branch && <p className="text-faint">Base branch <span className="font-mono text-muted">{current.base_branch}</span></p>}
-        {current.error_stage && (
-          <p className="text-faint">Stage <span className="font-mono text-warn">{current.error_stage}</span></p>
-        )}
-        {current.error_message && (
-          <p className="whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-2 font-mono text-[11px] text-muted">
-            {current.error_message}
-          </p>
-        )}
-        {detail.pull_request && (
-          <p className="text-faint">
-            Branch <span className="font-mono text-muted">{detail.pull_request.branch_name}</span>
-          </p>
-        )}
+    <div className="space-y-4">
+      {(current.error_stage || current.error_message) && <ErrorCallout job={current} />}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1 text-[11px]">
+          <p className="text-faint">Job <span className="font-mono text-muted">{current.id}</span></p>
+          {current.base_branch && <p className="text-faint">Base branch <span className="font-mono text-muted">{current.base_branch}</span></p>}
+          {detail.pull_request && (
+            <p className="text-faint">
+              Branch <span className="font-mono text-muted">{detail.pull_request.branch_name}</span>
+            </p>
+          )}
+          {result && (
+            <p className="text-faint">
+              {typeof result.targets_found === "number" && <>Targets <span className="text-muted">{result.targets_found}</span> · </>}
+              {typeof result.edits_applied_count === "number" && <>Edits <span className="text-muted">{result.edits_applied_count}</span> · </>}
+              Verification{" "}
+              <span className={result.verification_passed === true ? "text-ok" : "text-muted"}>
+                {result.verification_passed === true ? "passed" : "not passed"}
+              </span>
+            </p>
+          )}
+          {reason && !current.error_message && <p className="whitespace-pre-wrap break-words text-muted">{reason}</p>}
+        </div>
+        <ol className="space-y-1.5 border-l border-line pl-3">
+          {detail.events.length === 0 && <li className="text-[11px] text-faint">No events yet.</li>}
+          {detail.events.map((event) => (
+            <li key={event.id} className="text-[11px]">
+              <span className="font-mono text-fg">{event.event_type}</span>
+              <span className="ml-2 text-faint">{formatTime(event.created_at)}</span>
+            </li>
+          ))}
+        </ol>
       </div>
-      <ol className="space-y-1.5 border-l border-line pl-3">
-        {detail.events.length === 0 && <li className="text-[11px] text-faint">No events yet.</li>}
-        {detail.events.map((event) => (
-          <li key={event.id} className="text-[11px]">
-            <span className="font-mono text-fg">{event.event_type}</span>
-            <span className="ml-2 text-faint">{formatTime(event.created_at)}</span>
+      {changes.length > 0 && <ChangesSection changes={changes} />}
+      {files.length > 0 && (
+        <section aria-label="Modified files">
+          <h3 className="mb-1.5 text-[11px] font-medium text-muted">Modified files</h3>
+          <div className="flex flex-wrap gap-1.5">
+            {files.map((file) => (
+              <code key={file} className="rounded bg-raised px-1.5 py-0.5 font-mono text-[11px] text-fg">{file}</code>
+            ))}
+          </div>
+        </section>
+      )}
+      {checks.length > 0 && <ChecksSection checks={checks} />}
+    </div>
+  );
+}
+
+function ErrorCallout({ job }: { job: Job }) {
+  const stage = job.error_stage ? STAGE_LABELS[job.error_stage] ?? job.error_stage.replace(/_/g, " ") : null;
+  const failed = job.status === "failed";
+  return (
+    <div
+      role="alert"
+      className={cx(
+        "rounded-md border p-3 text-[11px]",
+        failed ? "border-danger/30 bg-danger/5" : "border-warn/30 bg-warn/5",
+      )}
+    >
+      <p className={cx("font-medium", failed ? "text-danger" : "text-warn")}>
+        {failed ? "Failed" : "Needs attention"}
+        {stage && <> at <span className="font-mono">{stage}</span></>}
+      </p>
+      {job.error_message && (
+        <p className="mt-1 whitespace-pre-wrap break-words font-mono text-muted">{job.error_message}</p>
+      )}
+    </div>
+  );
+}
+
+function ChangesSection({ changes }: { changes: BreakingChange[] }) {
+  return (
+    <section aria-label="Breaking changes">
+      <h3 className="mb-1.5 text-[11px] font-medium text-muted">Breaking changes ({changes.length})</h3>
+      <ul className="space-y-1.5">
+        {changes.map((change, i) => (
+          <li key={i} className="rounded-md border border-line bg-panel p-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {change.method && <span className="font-mono font-semibold text-fg">{change.method.toUpperCase()}</span>}
+              {change.path && <span className="break-all font-mono text-fg">{change.path}</span>}
+              {change.change_type && <Badge tone="blue">{change.change_type.toLowerCase().replace(/_/g, " ")}</Badge>}
+              {change.requires_review === true && <Badge tone="amber">requires review</Badge>}
+            </div>
+            {change.summary && <p className="mt-1 text-muted">{change.summary}</p>}
           </li>
         ))}
-      </ol>
-    </div>
+      </ul>
+    </section>
+  );
+}
+
+function ChecksSection({ checks }: { checks: CheckResult[] }) {
+  return (
+    <section aria-label="Verification checks">
+      <h3 className="mb-1.5 text-[11px] font-medium text-muted">Sandbox checks</h3>
+      <ul className="space-y-2">
+        {checks.map((check, i) => {
+          const status = text(check.status) ?? "unknown";
+          return (
+            <li key={i} className="rounded-md border border-line bg-panel p-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={CHECK_TONES[status] ?? "gray"}>{status.replace(/_/g, " ")}</Badge>
+                <span className="break-all font-mono text-fg">{text(check.command) ?? text(check.name) ?? "check"}</span>
+                {typeof check.duration_seconds === "number" && (
+                  <span className="ml-auto tabular-nums text-faint">{check.duration_seconds.toFixed(1)}s</span>
+                )}
+              </div>
+              {text(check.output_summary) && (
+                <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-bg p-2 font-mono text-[11px] leading-relaxed text-muted">
+                  {check.output_summary}
+                </pre>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

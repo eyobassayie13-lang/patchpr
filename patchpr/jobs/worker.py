@@ -29,6 +29,7 @@ from patchpr.observability import METRICS, configure_logging
 from patchpr.observability.server import start_metrics_server
 from patchpr.jobs.queue import resolve_max_job_attempts
 from patchpr.jobs.token_ledger import JobTokenLedger
+from patchpr.jobs.hosted_poller import poll_due_hosted_sources
 from patchpr.jobs.repo_verification import RepositoryOwnershipVerifier
 from patchpr.models import (
     BreakingChange,
@@ -46,6 +47,7 @@ from patchpr.models import (
 )
 from patchpr.sandbox.executor import resolve_sandbox_mode
 from patchpr.security.vault import KeyVault
+from patchpr.spec_snapshots import is_snapshot_source, parse_snapshot_source
 from patchpr.storage.database import Database
 from patchpr.storage.repositories import (
     JobRepository,
@@ -124,6 +126,8 @@ class MigrationWorker:
         concurrency: Optional[int] = None,
         vault: Optional[KeyVault] = None,
         repository_verifier: RepositoryOwnershipVerifier | None = None,
+        hosted_source_poller: Callable[[], dict[str, int]] | None = None,
+        hosted_poll_check_seconds: float = 30.0,
         max_attempts: int | None = None,
     ) -> None:
         if lease_seconds < 0:
@@ -143,6 +147,9 @@ class MigrationWorker:
         self.concurrency = resolve_worker_concurrency(concurrency)
         self.vault = vault
         self.repository_verifier = repository_verifier
+        self.hosted_source_poller = hosted_source_poller
+        self.hosted_poll_check_seconds = hosted_poll_check_seconds
+        self._last_hosted_poll_check: float | None = None
         self.max_attempts = resolve_max_job_attempts(max_attempts)
         self._job_metrics = threading.local()
 
@@ -163,6 +170,31 @@ class MigrationWorker:
             )
         return snap_text, recorded_sha
 
+    def _resolve_job_spec(
+        self, source: str, recorded_sha: str | None, label: str
+    ) -> tuple[str | None, str | None]:
+        """Like _resolve_spec_replay, but a snapshot:// source must load from spec_snapshots.
+
+        Such a source is never handed to the runner's fetcher: a missing snapshot, or one whose
+        hash differs from the job's recorded hash, fails the job instead of fetching anything.
+        """
+        if not is_snapshot_source(source):
+            return self._resolve_spec_replay(recorded_sha, label)
+        try:
+            sha = parse_snapshot_source(source)
+        except ValueError as exc:
+            raise SpecProvenanceMismatchError(f"Invalid {label} spec source: {exc}") from exc
+        if recorded_sha and recorded_sha.lower() != sha:
+            raise SpecProvenanceMismatchError(
+                f"The {label} snapshot:// source does not match the job's recorded spec hash."
+            )
+        content, expected = self._resolve_spec_replay(sha, label)
+        if content is None:
+            raise SpecProvenanceMismatchError(
+                f"Stored {label} spec snapshot {sha[:12]} is missing; it cannot be re-fetched."
+            )
+        return content, expected
+
     def _invoke_runner(
         self,
         job: MigrationJob,
@@ -170,11 +202,11 @@ class MigrationWorker:
         claim_now: Optional[datetime] = None,
         creds: Optional[ProviderCredentials] = None,
     ) -> GitHubMigrationResult:
-        old_content, expected_old_sha = self._resolve_spec_replay(
-            job.old_spec_sha256, "old"
+        old_content, expected_old_sha = self._resolve_job_spec(
+            job.old_spec_source, job.old_spec_sha256, "old"
         )
-        new_content, expected_new_sha = self._resolve_spec_replay(
-            job.new_spec_sha256, "new"
+        new_content, expected_new_sha = self._resolve_job_spec(
+            job.new_spec_source, job.new_spec_sha256, "new"
         )
         kwargs: dict[str, Any] = {
             "old_spec_source": job.old_spec_source,
@@ -919,11 +951,32 @@ class MigrationWorker:
             safe_err = sanitize_text(str(exc)) or type(exc).__name__
             logger.error("Worker %s repository verification error: %s", self.worker_id, safe_err)
 
+    def poll_hosted_sources(self, force: bool = False) -> None:
+        """Polls due hosted-URL API sources, at most every hosted_poll_check_seconds (never raises)."""
+        if self.hosted_source_poller is None:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_hosted_poll_check is not None
+            and now - self._last_hosted_poll_check < self.hosted_poll_check_seconds
+        ):
+            return
+        self._last_hosted_poll_check = now
+        try:
+            counts = self.hosted_source_poller()
+            if counts.get("polled"):
+                logger.info("Worker %s hosted spec polling: %s", self.worker_id, counts)
+        except Exception as exc:  # noqa: BLE001 - must never stop the job loop
+            safe_err = sanitize_text(str(exc)) or type(exc).__name__
+            logger.error("Worker %s hosted spec polling error: %s", self.worker_id, safe_err)
+
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously polls the DB queue until stop_event is set."""
         if self.concurrency == 1:
             while not (stop_event and stop_event.is_set()):
                 self.verify_pending_repositories()
+                self.poll_hosted_sources()
                 try:
                     processed = self.process_once()
                 except Exception as exc:
@@ -945,6 +998,7 @@ class MigrationWorker:
         ) as pool:
             while not (stop_event and stop_event.is_set()):
                 self.verify_pending_repositories()
+                self.poll_hosted_sources()
                 done = {f for f in in_flight if f.done()}
                 for fut in done:
                     in_flight.discard(fut)
@@ -1098,9 +1152,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             sandbox_mode=args.sandbox,
             concurrency=args.concurrency,
             repository_verifier=RepositoryOwnershipVerifier(repo),
+            hosted_source_poller=lambda: poll_due_hosted_sources(repo),
         )
         if args.once:
             worker.verify_pending_repositories()
+            worker.poll_hosted_sources(force=True)
             worker.process_once()
             return 0
 

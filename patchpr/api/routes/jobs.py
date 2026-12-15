@@ -268,7 +268,11 @@ def create_job(
             body.repo_slug,
             include_target_repo=True,
         )
-        if registered_repo is None:
+        # A client repository subscribed to one of the tenant's API sources, once verified, is
+        # authorized exactly like a verified tenant_repositories entry.
+        if registered_repo is None and not manager.repository.is_verified_api_source_target(
+            tenant["id"], body.repo_slug
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Repository '{body.repo_slug}' is not registered for tenant",

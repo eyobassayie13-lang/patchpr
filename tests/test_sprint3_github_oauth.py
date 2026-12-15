@@ -146,7 +146,9 @@ def test_migration_0014_adds_columns_and_sessions_table(tmp_path: Path, monkeypa
         legacy = repo.create_tenant("Legacy", slug="legacy", github_installation_id="77", api_key_hash="h" * 64)
 
         monkeypatch.setattr(migrations, "MIGRATIONS", full)
-        assert migrations.run_migrations(db) == ["0014_github_oauth_sessions"]
+        # 0014 and every later migration apply, in order (0015 added api_sources in Phase 2A).
+        assert migrations.run_migrations(db) == [m.version for m in full[index:]]
+        assert full[index].version == "0014_github_oauth_sessions"
         with db.transaction() as tx:
             full[index].apply(tx, db.backend)  # idempotent re-run
         assert migrations.check_database_readiness(db)["ready"] is True

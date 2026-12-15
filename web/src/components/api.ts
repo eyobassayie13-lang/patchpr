@@ -30,6 +30,7 @@ export interface Repository {
   verification_status: "pending" | "verified" | "rejected" | string;
   verification_error: string | null;
   verification_checked_at: string | null;
+  test_cmd: string | null; // saved verification command for webhook jobs; null = auto-detect
 }
 
 export interface PullRequest {
@@ -51,6 +52,24 @@ export interface Job {
   updated_at: string;
   pull_request?: PullRequest | null;
   pull_request_error?: boolean; // PR link lookup failed for this job only
+}
+
+/** One verification command run (CheckResult in event details). */
+export interface CheckResult {
+  name?: string;
+  status?: "passed" | "failed" | "timed_out" | "skipped" | string;
+  command?: string | null;
+  duration_seconds?: number | null;
+  output_summary?: string | null;
+}
+
+/** One detected breaking API change (BreakingChange in event details). */
+export interface BreakingChange {
+  change_type?: string;
+  method?: string;
+  path?: string;
+  summary?: string;
+  requires_review?: boolean;
 }
 
 export interface JobEvent {
@@ -104,7 +123,8 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   return { ok: true, data: data as T };
 }
 
-export const RETRYABLE_JOB_STATUSES = new Set(["failed", "needs_review", "no_impact"]);
+export const RETRYABLE_JOB_STATUSES = new Set(["failed", "needs_review", "no_impact", "cancelled"]);
+export const CANCELLABLE_JOB_STATUSES = new Set(["pending", "queued"]);
 export const MAX_ATTEMPTS = 3;
 
 export const MODELS: Record<"groq" | "gemini", string[]> = {

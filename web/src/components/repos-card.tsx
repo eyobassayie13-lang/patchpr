@@ -7,7 +7,8 @@ import { reposPollDelay } from "./polling";
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, repoTone, SuccessText } from "./ui";
 import { mutate, useFlash, useResource } from "./use-resource";
 
-const EMPTY_FORM = { full_name: "", target_repo: "", spec_path: "openapi.json", base_branch: "main" };
+const EMPTY_FORM = { full_name: "", target_repo: "", spec_path: "openapi.json", base_branch: "main", test_cmd: "" };
+const TEST_CMD_PLACEHOLDER = "pytest -q  or  npm test";
 
 export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onSignedOut: () => void }) {
   const { data, error, loading, loadedAt, reload } = useResource<{ repositories: Repository[] }>(
@@ -21,6 +22,8 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
   const [form, setForm] = useState(EMPTY_FORM);
   const [formError, setFormError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [savingTest, setSavingTest] = useState<string | null>(null);
 
   async function add(event: FormEvent) {
     event.preventDefault();
@@ -31,6 +34,7 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
     if (form.target_repo.trim()) body.target_repo = form.target_repo.trim();
     if (form.spec_path.trim()) body.spec_path = form.spec_path.trim();
     if (form.base_branch.trim()) body.base_branch = form.base_branch.trim();
+    if (form.test_cmd.trim()) body.test_cmd = form.test_cmd.trim();
     const result = await mutate(onSignedOut, "/api/repositories", { method: "POST", body });
     setBusy(false);
     setFormError(result.error);
@@ -50,6 +54,25 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
     setFormError(result.error);
     if (!result.error) {
       flash(`${repo.full_name} removed.`);
+      reload();
+    }
+  }
+
+  /** Saves the repository's test command; null (or blank) clears it so jobs auto-detect again. */
+  async function saveTestCmd(repo: Repository, value: string | null) {
+    if (savingTest) return;
+    setSavingTest(repo.id);
+    setFormError("");
+    const testCmd = value?.trim() || null;
+    const result = await mutate(onSignedOut, `/api/repositories/${encodeURIComponent(repo.id)}`, {
+      method: "PATCH",
+      body: { test_cmd: testCmd },
+    });
+    setSavingTest(null);
+    setFormError(result.error);
+    if (!result.error) {
+      setEditing(null);
+      flash(testCmd ? `Test command saved for ${repo.full_name}.` : `Test command cleared for ${repo.full_name}.`);
       reload();
     }
   }
@@ -88,6 +111,58 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
               {r.verification_status === "rejected" && r.verification_error && (
                 <p className="mt-1 text-[11px] text-danger">{r.verification_error}</p>
               )}
+              {editing?.id === r.id ? (
+                <form
+                  className="mt-1.5 flex flex-wrap items-center gap-1.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void saveTestCmd(r, editing.value);
+                  }}
+                >
+                  <Input
+                    autoFocus
+                    aria-label={`Test command for ${r.full_name}`}
+                    placeholder={TEST_CMD_PLACEHOLDER}
+                    value={editing.value}
+                    maxLength={500}
+                    onChange={(e) => setEditing({ id: r.id, value: e.target.value })}
+                    className="max-w-xs flex-1 font-mono"
+                  />
+                  <Button type="submit" variant="primary" disabled={savingTest !== null}>
+                    {savingTest === r.id ? "Saving…" : "Save"}
+                  </Button>
+                  <Button type="button" variant="ghost" onClick={() => setEditing(null)} disabled={savingTest !== null}>
+                    Cancel
+                  </Button>
+                </form>
+              ) : (
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-faint">Test</span>
+                  {r.test_cmd ? (
+                    <code className="rounded bg-raised px-1.5 py-0.5 font-mono text-muted">{r.test_cmd}</code>
+                  ) : (
+                    <span className="text-faint italic">auto-detect</span>
+                  )}
+                  <button
+                    type="button"
+                    className="rounded px-1 text-accent hover:underline disabled:opacity-50"
+                    disabled={savingTest !== null}
+                    onClick={() => setEditing({ id: r.id, value: r.test_cmd ?? "" })}
+                  >
+                    {r.test_cmd ? "Edit" : "Set"}
+                  </button>
+                  {r.test_cmd && (
+                    <button
+                      type="button"
+                      className="rounded px-1 text-muted hover:text-fg hover:underline disabled:opacity-50"
+                      disabled={savingTest !== null}
+                      onClick={() => void saveTestCmd(r, null)}
+                    >
+                      {savingTest === r.id ? "Clearing…" : "Clear"}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
             <Button
               variant="danger"
@@ -124,6 +199,15 @@ export function ReposCard({ refreshKey, onSignedOut }: { refreshKey: number; onS
         </Field>
         <Field label="Base branch">
           <Input value={form.base_branch} onChange={(e) => setForm({ ...form, base_branch: e.target.value })} className="font-mono" />
+        </Field>
+        <Field label="Test command (optional)" className="col-span-2">
+          <Input
+            placeholder={TEST_CMD_PLACEHOLDER}
+            value={form.test_cmd}
+            maxLength={500}
+            onChange={(e) => setForm({ ...form, test_cmd: e.target.value })}
+            className="font-mono"
+          />
         </Field>
         <div className="col-span-2 flex items-center justify-between gap-2">
           <div>

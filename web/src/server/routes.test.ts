@@ -5,9 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as login } from "@/app/api/auth/login/route";
 import { GET as listJobs } from "@/app/api/jobs/route";
 import { GET as jobDetail } from "@/app/api/jobs/[jobId]/route";
+import { POST as cancelJob } from "@/app/api/jobs/[jobId]/cancel/route";
 import { PUT as putKey } from "@/app/api/keys/[provider]/route";
 import { GET as me } from "@/app/api/me/route";
-import { GET as listRepos } from "@/app/api/repositories/route";
+import { PATCH as patchRepo } from "@/app/api/repositories/[repoId]/route";
+import { GET as listRepos, POST as addRepo } from "@/app/api/repositories/route";
 
 import { loginLimiter } from "./rate-limit";
 import { SESSION_COOKIE, openSession, sealSession } from "./session";
@@ -235,5 +237,120 @@ describe("GET /api/jobs", () => {
     const text = await response.text();
     expect(text).not.toMatch(/claim_token|worker_id|tok-|w9|claimed_by/);
     expect(JSON.parse(text).events[0].details).toEqual({ attempt: 1 });
+  });
+});
+
+describe("POST /api/jobs/[jobId]/cancel", () => {
+  const JOB = "8f0c2a4e-0000-4000-8000-000000000002";
+
+  it("cancels via the API and returns the job without claim fields", async () => {
+    fetchMock.mockResolvedValue(reply(200, { id: JOB, status: "cancelled", claimed_by: null, claim_token: null, lease_expires_at: null }));
+    const response = await cancelJob(await req(`/api/jobs/${JOB}/cancel`, { method: "POST", cookie: await sessionCookie() }), params({ jobId: JOB }));
+    expect(response.status).toBe(200);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toBe(`https://api.example.test/jobs/${JOB}/cancel`);
+    expect(init.method).toBe("POST");
+    const body = await response.json();
+    expect(body).toEqual({ job: { id: JOB, status: "cancelled" } });
+  });
+
+  it("refuses cross-site and Origin-less requests without calling the API", async () => {
+    const cookie = await sessionCookie();
+    for (const origin of ["https://evil.example", null]) {
+      const response = await cancelJob(await req(`/api/jobs/${JOB}/cancel`, { method: "POST", cookie, origin }), params({ jobId: JOB }));
+      expect(response.status).toBe(403);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("requires a session and logs out when the API answers 401", async () => {
+    const anonymous = await cancelJob(await req(`/api/jobs/${JOB}/cancel`, { method: "POST" }), params({ jobId: JOB }));
+    expect(anonymous.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValue(reply(401, { detail: "Invalid API key" }));
+    const revoked = await cancelJob(await req(`/api/jobs/${JOB}/cancel`, { method: "POST", cookie: await sessionCookie() }), params({ jobId: JOB }));
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get("set-cookie")).toMatch(/patchpr_session=;/);
+  });
+
+  it("passes the 409 conflict message through and rejects unsafe ids", async () => {
+    fetchMock.mockResolvedValue(reply(409, { detail: "Only pending or queued jobs can be cancelled." }));
+    const conflict = await cancelJob(await req(`/api/jobs/${JOB}/cancel`, { method: "POST", cookie: await sessionCookie() }), params({ jobId: JOB }));
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ error: "Only pending or queued jobs can be cancelled." });
+    const bad = await cancelJob(await req("/api/jobs/x/cancel", { method: "POST", cookie: await sessionCookie() }), params({ jobId: "../tenants" }));
+    expect(bad.status).toBe(400);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PATCH /api/repositories/[repoId]", () => {
+  const REPO = "1c9e4b2a-0000-4000-8000-000000000003";
+  const ROW = {
+    id: REPO, tenant_id: TENANT.id, full_name: "acme/api", target_repo: "acme/client", spec_path: "openapi.json",
+    base_branch: "main", created_at: "x", verification_status: "verified", verification_error: null,
+    verification_checked_at: null, test_cmd: "npm test",
+  };
+
+  it("forwards only test_cmd (trimmed, blank as null) and returns the whitelisted repository", async () => {
+    fetchMock.mockImplementation(async () => reply(200, ROW));
+    const cookie = await sessionCookie();
+    const response = await patchRepo(
+      await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: "  npm test ", full_name: "evil/x", target_repo: "evil/y" } }),
+      params({ repoId: REPO }),
+    );
+    expect(response.status).toBe(200);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toBe(`https://api.example.test/tenants/${TENANT.id}/repositories/${REPO}`);
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body)).toEqual({ test_cmd: "npm test" });
+    const body = await response.json();
+    expect(body.repository).toMatchObject({ id: REPO, test_cmd: "npm test" });
+    expect(body.repository).not.toHaveProperty("tenant_id");
+
+    await patchRepo(await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: "   " } }), params({ repoId: REPO }));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ test_cmd: null });
+    const invalid = await patchRepo(await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: 5 } }), params({ repoId: REPO }));
+    expect(invalid.status).toBe(400);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses cross-site requests and logs out on upstream 401", async () => {
+    const cookie = await sessionCookie();
+    const crossSite = await patchRepo(
+      await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, origin: "https://evil.example", body: { test_cmd: "pytest" } }),
+      params({ repoId: REPO }),
+    );
+    expect(crossSite.status).toBe(403);
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValue(reply(401, { detail: "Invalid API key" }));
+    const revoked = await patchRepo(await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: "pytest" } }), params({ repoId: REPO }));
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get("set-cookie")).toMatch(/patchpr_session=;/);
+  });
+
+  it("formats 422 validation errors and passes 404 through", async () => {
+    fetchMock.mockResolvedValueOnce(reply(422, {
+      detail: [{ loc: ["body", "test_cmd"], msg: "Value error, Disallowed shell metacharacter in verification command: 'pytest; id'", type: "value_error" }],
+    }));
+    const cookie = await sessionCookie();
+    const invalid = await patchRepo(await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: "pytest; id" } }), params({ repoId: REPO }));
+    expect(invalid.status).toBe(422);
+    expect(await invalid.json()).toEqual({ error: "test_cmd: Disallowed shell metacharacter in verification command: 'pytest; id'" });
+    fetchMock.mockResolvedValueOnce(reply(404, { detail: "Repository not found for tenant" }));
+    const missing = await patchRepo(await req(`/api/repositories/${REPO}`, { method: "PATCH", cookie, body: { test_cmd: "pytest" } }), params({ repoId: REPO }));
+    expect(missing.status).toBe(404);
+  });
+});
+
+describe("POST /api/repositories", () => {
+  it("forwards an optional test_cmd with the registration", async () => {
+    fetchMock.mockResolvedValue(reply(202, { id: "r1", full_name: "acme/api", test_cmd: "pytest -q", tenant_id: "t" }));
+    const response = await addRepo(await req("/api/repositories", {
+      method: "POST", cookie: await sessionCookie(), body: { full_name: "acme/api", test_cmd: " pytest -q ", tenant_id: "other" },
+    }));
+    expect(response.status).toBe(202);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ full_name: "acme/api", test_cmd: "pytest -q" });
+    expect((await response.json()).repository).toMatchObject({ test_cmd: "pytest -q" });
   });
 });

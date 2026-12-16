@@ -5,6 +5,7 @@ import difflib
 import hashlib
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 import yaml
@@ -317,6 +318,35 @@ def _is_null_branch(spec: dict, branch: Any) -> bool:
     return isinstance(res, dict) and res.get("type") == "null"
 
 
+def _sunset_passed(obj: Any) -> bool:
+    """`deprecated: true` with an `x-sunset` date already reached: an announced, sanctioned removal."""
+    if not isinstance(obj, dict) or obj.get("deprecated") is not True:
+        return False
+    try:
+        # RFC 3339 / ISO date or date-time (YAML may already give a date); compared by calendar day.
+        return date.fromisoformat(str(obj.get("x-sunset"))[:10]) <= date.today()
+    except ValueError:
+        return False
+
+
+def _server_fills(spec: dict, schema: Any, ctx: "DiffContext") -> bool:
+    """A required request property clients need not send: readOnly (server-set) or with a default."""
+    s = _normalize_schema(spec, schema, norm_cache=ctx.norm_cache)
+    return s.get("readOnly") is True or "default" in s
+
+
+def _is_nullable(spec: dict, schema: Any) -> bool:
+    """OpenAPI 3.0 `nullable: true`, a 3.1 `type` list with "null", or a null anyOf/oneOf branch."""
+    s = _resolve_ref(spec, schema)
+    if not isinstance(s, dict):
+        return False
+    if s.get("nullable") is True or (isinstance(s.get("type"), list) and "null" in s["type"]):
+        return True
+    return any(
+        _is_null_branch(spec, b) for key in ("anyOf", "oneOf") if isinstance(s.get(key), list) for b in s[key]
+    )
+
+
 def _branch_identity(spec: dict, branch: Any, visited: set[str] | None = None) -> Any:
     """Canonical comparable key for a union branch (supports local $ref and inline schemas)."""
     if isinstance(branch, dict):
@@ -614,7 +644,7 @@ def _diff_parameters(
     norm_cache = getattr(ctx, "norm_cache", None) if ctx else None
 
     for (name, loc), old_p in old_map.items():
-        if loc in ("query", "path", "header") and (name, loc) not in new_map:
+        if loc in ("query", "path", "header") and (name, loc) not in new_map and not _sunset_passed(old_p):
             changes.append(
                 BreakingChange(
                     change_type=ChangeType.PARAMETER_REMOVED,
@@ -1225,8 +1255,23 @@ def _diff_request_schema(
             )
         ]
 
+    # Request side: clients sending null break once null is no longer accepted.
+    request_nullability: list[BreakingChange] = []
+    if _is_nullable(old_spec, old_schema) and not _is_nullable(new_spec, new_schema):
+        request_nullability.append(
+            BreakingChange(
+                change_type=ChangeType.REQUEST_FIELD_TYPE_CHANGED,
+                method=method,
+                path=path,
+                field_path=prefix or None,
+                old_value=f"{old_type or 'value'} | null",
+                new_value=str(new_type or "value"),
+                summary=f"Request field '{prefix or 'body'}' no longer accepts null{req_ctx}",
+            )
+        )
+
     if old_type == "array" or new_type == "array":
-        array_changes: list[BreakingChange] = []
+        array_changes: list[BreakingChange] = list(request_nullability)
         array_label = f"request field '{prefix}'" if prefix else "request body"
         array_changes.extend(
             _check_constraints_tightened(
@@ -1256,7 +1301,7 @@ def _diff_request_schema(
         )
         return array_changes
 
-    changes: list[BreakingChange] = []
+    changes: list[BreakingChange] = list(request_nullability)
     req_label = f"request field '{prefix}'" if prefix else "request schema"
     changes.extend(
         _check_enum_removal(
@@ -1328,10 +1373,12 @@ def _diff_request_schema(
         )
     changes[_rename_start:] = _inferred(changes[_rename_start:], INFERRED_RENAME_NOTE)
 
-    # Remaining removed properties
+    # Remaining removed properties (readOnly ones were never sent by clients)
     for old_name in sorted(removed_names - renamed_old):
         f_path = f"{prefix}.{old_name}" if prefix else old_name
         old_sub = _normalize_schema(old_spec, old_props[old_name], norm_cache=ctx.norm_cache)
+        if old_sub.get("readOnly") is True or _sunset_passed(old_sub):
+            continue
         changes.append(
             BreakingChange(
                 change_type=ChangeType.REQUEST_FIELD_REMOVED,
@@ -1344,9 +1391,9 @@ def _diff_request_schema(
             )
         )
 
-    # Remaining added properties (only breaking if required)
+    # Remaining added properties (only breaking if required, client-supplied and without a default)
     for new_name in sorted(added_names - renamed_new):
-        if new_name in new_req:
+        if new_name in new_req and not _server_fills(new_spec, new_props[new_name], ctx):
             f_path = f"{prefix}.{new_name}" if prefix else new_name
             changes.append(
                 BreakingChange(
@@ -1360,10 +1407,12 @@ def _diff_request_schema(
                 )
             )
 
-    # Common properties
+    # Common properties (a property that was readOnly was never sent, so its changes cannot break requests)
     for prop in sorted(common_names):
         f_path = f"{prefix}.{prop}" if prefix else prop
-        if prop not in old_req and prop in new_req:
+        if _normalize_schema(old_spec, old_props[prop], norm_cache=ctx.norm_cache).get("readOnly") is True:
+            continue
+        if prop not in old_req and prop in new_req and not _server_fills(new_spec, new_props[prop], ctx):
             changes.append(
                 BreakingChange(
                     change_type=ChangeType.REQUIRED_REQUEST_FIELD_ADDED,
@@ -1509,9 +1558,24 @@ def _diff_response_schema(
             )
         ]
 
+    # Response side: clients that never expected null break once it can be returned.
+    response_nullability: list[BreakingChange] = []
+    if _is_nullable(new_spec, new_schema) and not _is_nullable(old_spec, old_schema):
+        response_nullability.append(
+            BreakingChange(
+                change_type=ChangeType.RESPONSE_FIELD_TYPE_CHANGED,
+                method=method,
+                path=path,
+                field_path=prefix or None,
+                old_value=str(old_type or "value"),
+                new_value=f"{new_type or 'value'} | null",
+                summary=f"Response field '{prefix or 'body'}' can now be null in {status_code} response",
+            )
+        )
+
     if old_type == "array" or new_type == "array":
         array_prefix = f"{prefix}[]" if prefix else "[]"
-        return _diff_response_schema(
+        return response_nullability + _diff_response_schema(
             old_spec,
             new_spec,
             method,
@@ -1524,7 +1588,7 @@ def _diff_response_schema(
             ctx=ctx,
         )
 
-    changes: list[BreakingChange] = []
+    changes: list[BreakingChange] = list(response_nullability)
     resp_label = f"response field '{prefix}'" if prefix else f"{status_code} response schema"
     changes.extend(
         _check_enum_removal(
@@ -1536,6 +1600,34 @@ def _diff_response_schema(
             target_label=resp_label,
         )
     )
+    # Only success (2xx) responses reach this function. A new enum value can break clients with
+    # exhaustive handling, unless the API declares the enum extensible (x-extensible-enum).
+    old_enum, new_enum = old_s.get("enum"), new_s.get("enum")
+    if (
+        isinstance(old_enum, list)
+        and isinstance(new_enum, list)
+        and "x-extensible-enum" not in old_s
+        and "x-extensible-enum" not in new_s
+    ):
+        old_keys = {_val_key(v) for v in old_enum}
+        added_values = [v for v in new_enum if _val_key(v) not in old_keys]
+        if added_values:
+            added_str = ", ".join(map(str, added_values))
+            changes.append(
+                BreakingChange(
+                    change_type=ChangeType.RESPONSE_ENUM_VALUE_ADDED,
+                    method=method,
+                    path=path,
+                    field_path=prefix or None,
+                    old_value=", ".join(map(str, old_enum)) or None,
+                    new_value=added_str,
+                    summary=(
+                        f"Enum value(s) [{added_str}] added to {resp_label}; exhaustive client handling "
+                        "may need a new branch (review)"
+                    ),
+                    requires_review=True,
+                )
+            )
 
     old_props = old_s.get("properties", {})
     new_props = new_s.get("properties", {})
@@ -1590,10 +1682,12 @@ def _diff_response_schema(
         )
     changes[_rename_start:] = _inferred(changes[_rename_start:], INFERRED_RENAME_NOTE)
 
-    # Remaining removed response properties
+    # Remaining removed response properties (writeOnly ones were never returned to clients)
     for old_name in sorted(removed_names - renamed_old):
         f_path = f"{prefix}.{old_name}" if prefix else old_name
         old_sub = _normalize_schema(old_spec, old_props[old_name], norm_cache=ctx.norm_cache)
+        if old_sub.get("writeOnly") is True or _sunset_passed(old_sub):
+            continue
         changes.append(
             BreakingChange(
                 change_type=ChangeType.RESPONSE_FIELD_REMOVED,
@@ -1606,9 +1700,11 @@ def _diff_response_schema(
             )
         )
 
-    # Common properties
+    # Common properties (a property that was writeOnly was never returned, so its changes cannot break reads)
     for prop in sorted(common_names):
         f_path = f"{prefix}.{prop}" if prefix else prop
+        if _normalize_schema(old_spec, old_props[prop], norm_cache=ctx.norm_cache).get("writeOnly") is True:
+            continue
         changes.extend(
             _diff_response_schema(
                 old_spec,
@@ -1815,6 +1911,8 @@ def _diff_component_schema(
     for old_name in sorted(removed_names):
         f_path = f"{prefix}.{old_name}" if prefix else old_name
         old_sub = _normalize_schema(old_spec, old_props[old_name], norm_cache=ctx.norm_cache)
+        if _sunset_passed(old_sub):
+            continue
         changes.append(
             BreakingChange(
                 change_type=ChangeType.SCHEMA_FIELD_REMOVED,
@@ -2113,7 +2211,7 @@ def _diff_operation_contract(
             if isinstance(new_resp_obj, dict) and isinstance(new_resp_obj.get("content"), dict)
             else {}
         )
-        if old_resp_content:
+        if old_resp_content and not target_code.startswith(("4", "5")):
             remaining_resp_mt = ", ".join(sorted(new_resp_content.keys())) or None
             for mt in sorted(old_resp_content.keys()):
                 if mt not in new_resp_content:
@@ -2312,7 +2410,7 @@ def diff_openapi_specs(
                         )
                         if not matched_by_operation_id:
                             changes[move_start:] = _inferred(changes[move_start:], INFERRED_MATCH_NOTE)
-                    else:
+                    elif not _sunset_passed(old_op):
                         changes.append(
                             BreakingChange(
                                 change_type=ChangeType.ENDPOINT_REMOVED,
@@ -2364,7 +2462,7 @@ def diff_openapi_specs(
                     if method_inferred:
                         method_change = _inferred([method_change], INFERRED_MATCH_NOTE)[0]
                     changes.append(method_change)
-                else:
+                elif not _sunset_passed(old_op):
                     changes.append(
                         BreakingChange(
                             change_type=ChangeType.ENDPOINT_REMOVED,

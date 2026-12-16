@@ -2266,23 +2266,26 @@ class JobRepository:
         now: datetime | None = None,
         spec_sha256: str | None = None,
         error: str | None = None,
+        http_cache: tuple[str | None, str | None] | None = None,
     ) -> dict[str, Any] | None:
         """Records a poll: last_polled_at, the newest spec hash (when given) and the error (None
-        clears it). Clears poll_requested_at. Never touches the source's other settings."""
+        clears it). Clears poll_requested_at. http_cache=(etag, last_modified) stores the HTTP
+        validators of the response just processed (None values clear them). Never touches the
+        source's other settings."""
         now_ts = _to_ts(now or _utc_now())
+        sets = ["last_polled_at = ?", "poll_requested_at = NULL", "last_poll_error = ?"]
+        params: list[Any] = [now_ts, sanitize_text(error) if error else None]
+        if spec_sha256 is not None:
+            sets.append("last_spec_sha256 = ?")
+            params.append(spec_sha256)
+        if http_cache is not None:
+            sets += ["etag = ?", "last_modified = ?"]
+            params += [value[:512] if value else None for value in http_cache]
         with self.db.transaction() as tx:
-            if spec_sha256 is not None:
-                row = tx.fetchone(
-                    "UPDATE api_sources SET last_polled_at = ?, poll_requested_at = NULL, last_poll_error = ?, "
-                    "last_spec_sha256 = ?, updated_at = ? WHERE id = ? RETURNING *",
-                    (now_ts, sanitize_text(error) if error else None, spec_sha256, now_ts, source_id),
-                )
-            else:
-                row = tx.fetchone(
-                    "UPDATE api_sources SET last_polled_at = ?, poll_requested_at = NULL, last_poll_error = ?, "
-                    "updated_at = ? WHERE id = ? RETURNING *",
-                    (now_ts, sanitize_text(error) if error else None, now_ts, source_id),
-                )
+            row = tx.fetchone(
+                f"UPDATE api_sources SET {', '.join(sets)}, updated_at = ? WHERE id = ? RETURNING *",
+                (*params, now_ts, source_id),
+            )
             return dict(row) if row is not None else None
 
     def count_tenant_jobs_last_24h(

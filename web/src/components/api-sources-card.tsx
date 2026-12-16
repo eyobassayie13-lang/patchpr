@@ -114,6 +114,16 @@ function PickerNote({ picker, manual, onToggle }: { picker: Picker; manual: bool
 
 // --- Add API source ----------------------------------------------------------------------------
 
+// Public OpenAPI specs verified 2026-12-16 through PatchPR's own poller fetch (HTTPS 200, valid
+// OpenAPI, under the 5 MiB snapshot cap). Stripe, GitHub REST and Cloudflare are omitted: their
+// published specs exceed that cap, so every poll would fail.
+const PRESET_APIS = [
+  { name: "OpenAI API", spec_url: "https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml" },
+  { name: "Discord HTTP API", spec_url: "https://raw.githubusercontent.com/discord/discord-api-spec/main/specs/openapi.json" },
+  { name: "Twilio Messaging v1", spec_url: "https://raw.githubusercontent.com/twilio/twilio-oai/main/spec/json/twilio_messaging_v1.json" },
+  { name: "Swagger Petstore (demo)", spec_url: "https://petstore3.swagger.io/api/v3/openapi.json" },
+] as const;
+
 const EMPTY_SOURCE = { name: "", repo: "", spec_path: "openapi.json", base_branch: "", spec_url: "", interval: 60 };
 
 function AddSourceForm({ picker, onSignedOut, onCreated }: {
@@ -227,6 +237,22 @@ function AddSourceForm({ picker, onSignedOut, onCreated }: {
         </>
       ) : (
         <>
+          <Field label="Preset API (optional)" className="col-span-2">
+            <Select
+              value={PRESET_APIS.find((p) => p.spec_url === form.spec_url.trim())?.spec_url ?? ""}
+              onChange={(e) => {
+                const preset = PRESET_APIS.find((p) => p.spec_url === e.target.value);
+                if (preset) setForm({ ...form, name: preset.name, spec_url: preset.spec_url });
+              }}
+            >
+              <option value="">Custom URL</option>
+              {PRESET_APIS.map((p) => (
+                <option key={p.spec_url} value={p.spec_url}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
           <Field label="Name" className="col-span-2 sm:col-span-1">
             <Input
               placeholder="Payments API"

@@ -829,7 +829,9 @@ def test_openapi_31_nullable_no_false_positive_type_changed():
                                     "type": "object",
                                     "properties": {
                                         "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                                        "description": {"type": "string"},
+                                        # Still nullable: narrowing a request field to non-null is now a
+                                        # (separately tested) breaking change, not part of this case.
+                                        "description": {"type": ["string", "null"]},
                                     },
                                 }
                             }
@@ -856,7 +858,7 @@ def test_openapi_31_nullable_no_false_positive_type_changed():
                                     "type": "object",
                                     "properties": {
                                         "name": {"type": ["integer", "null"]},
-                                        "description": {"type": "string"},
+                                        "description": {"type": ["string", "null"]},
                                     },
                                 }
                             }

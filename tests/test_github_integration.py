@@ -241,20 +241,15 @@ def test_end_to_end_verified_pr_creation(tmp_path: Path):
     assert "ghs_super_secret_token_12345" not in pr_payload["body"]
 
 
-def test_failed_verification_prevents_push_and_pr(tmp_path: Path):
-    """Asserts status is NEEDS_REVIEW, zero branches pushed, and zero PR API calls
-
-    when verification fails in the sandbox.
-    """
+def _run_failing_repo(tmp_path: Path, **kwargs):
     bare_path, _, seed_head_sha = create_test_git_repo(tmp_path, test_passes=False)
-
     pr_calls: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/failing-repo/pulls":
             if request.method == "POST":
                 pr_calls.append(json.loads(request.content.decode("utf-8")))
-                return httpx.Response(201, json={"number": 1, "html_url": "url"})
+                return httpx.Response(201, json={"number": 7, "html_url": "https://github.com/acme/failing-repo/pull/7"})
             return httpx.Response(200, json=[])
         return httpx.Response(404)
 
@@ -262,15 +257,14 @@ def test_failed_verification_prevents_push_and_pr(tmp_path: Path):
         token="ghs_secret_tok",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-
     mock_edits = [
         PatchEdit(
             file_path="client.py",
             search_block='    return requests.get("https://api.example.com/v1/users")',
             replace_block='    return requests.get("https://api.example.com/v2/users")',
+            rationale="Move the users call to /v2/users",
         )
     ]
-
     with patch("patchpr.pipeline.generate_patches", return_value=mock_edits):
         result = run_github_pr_migration(
             old_spec_source=OLD_SPEC,
@@ -282,24 +276,53 @@ def test_failed_verification_prevents_push_and_pr(tmp_path: Path):
             clone_url_override=str(bare_path),
             client=mock_client,
             sandbox_mode="local",
+            **kwargs,
         )
-
-    # 1. Status is NEEDS_REVIEW
-    assert result.status == GitHubRunStatus.NEEDS_REVIEW
-    assert result.error_stage == "verification"
-    assert result.pr_url is None
-
-    # 2. Assert zero migration branches were pushed to bare repo
-    branches_proc = subprocess.run(
+    branches = subprocess.run(
         ["git", "-C", str(bare_path), "branch", "--list", "patchpr/*"],
         check=True,
         capture_output=True,
         text=True,
-    )
-    assert branches_proc.stdout.strip() == ""
+    ).stdout.split()
+    return result, pr_calls, branches
 
-    # 3. Assert zero PR API calls were made
-    assert len(pr_calls) == 0
+
+def test_failed_verification_opens_only_a_draft_pr(tmp_path: Path):
+    """Phase: verification failed with an applied edit -> NEEDS_REVIEW plus a GitHub *draft* PR.
+
+    (Previously: zero branches and zero PRs. Unverified work is now reviewable as a draft; it is
+    never a ready PR, never PR_CREATED, and never on a patchpr/api-migration-* branch.)
+    """
+    result, pr_calls, branches = _run_failing_repo(tmp_path)
+
+    assert result.status == GitHubRunStatus.NEEDS_REVIEW
+    assert result.error_stage == "verification"
+    assert result.is_draft is True
+    assert result.pr_url == "https://github.com/acme/failing-repo/pull/7"
+    assert result.migration_branch is not None and result.migration_branch.startswith("patchpr/draft-")
+    assert branches == [result.migration_branch]  # no patchpr/api-migration-* branch
+    # The repo's test failed before the patch too: the baseline says so honestly.
+    assert result.migration_result is not None
+    assert result.migration_result.baseline_verdict == "still_failing"
+    assert [c.status for c in result.migration_result.baseline_checks] == ["failed"]
+
+    assert len(pr_calls) == 1
+    payload = pr_calls[0]
+    assert payload["draft"] is True
+    assert payload["title"].startswith("[Draft / Needs Review] fix(api):")
+    assert "What's left before merging" in payload["body"]
+    assert "Pre-patch baseline" in payload["body"]
+    assert "ghs_secret_tok" not in payload["body"]
+
+
+def test_failed_verification_without_drafts_prevents_push_and_pr(tmp_path: Path):
+    """With draft PRs turned off, failed verification pushes nothing and opens no PR."""
+    result, pr_calls, branches = _run_failing_repo(tmp_path, open_draft_prs=False)
+    assert result.status == GitHubRunStatus.NEEDS_REVIEW
+    assert result.error_stage == "verification"
+    assert result.pr_url is None and result.is_draft is False
+    assert branches == []
+    assert pr_calls == []
 
 
 def test_push_failure_and_pr_failure_are_distinct_states(tmp_path: Path):

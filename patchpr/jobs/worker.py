@@ -317,6 +317,12 @@ class MigrationWorker:
                     ),
                 }
             )
+            if mr.baseline_checks:
+                details["baseline_checks"] = [c.model_dump(mode="json") for c in mr.baseline_checks]
+            if mr.baseline_verdict:
+                details["baseline_verdict"] = mr.baseline_verdict
+            if mr.baseline_summary:
+                details["baseline_summary"] = mr.baseline_summary
             if mr.old_spec_sha256:
                 details["old_spec_sha256"] = mr.old_spec_sha256
             if mr.new_spec_sha256:
@@ -615,6 +621,15 @@ class MigrationWorker:
             if (result.error_stage or "").startswith("dependency_prep"):
                 reason = f"{reason}{WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE}"
                 details["dependency_install"] = "disabled"
+            draft: dict[str, Any] | None = None
+            if result.is_draft and result.pr_url and result.migration_branch:
+                draft = {
+                    "branch_name": result.migration_branch,
+                    "github_pr_url": result.pr_url,
+                    "pr_number": result.pr_number,
+                }
+            elif result.draft_pr_error:
+                details["draft_pr_error"] = result.draft_pr_error
             return self.manager.mark_needs_review(
                 job.id,
                 reason=reason,
@@ -627,6 +642,8 @@ class MigrationWorker:
                 old_spec_sha256=old_sha,
                 new_spec_sha256=new_sha,
                 spec_retrieved_at=retrieved_at,
+                migration_branch=result.migration_branch if draft else None,
+                draft_pull_request=draft,
             )
 
         raise ValueError(f"Unsupported GitHubRunStatus: {result.status}")

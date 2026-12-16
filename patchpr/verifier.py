@@ -17,6 +17,11 @@ import yaml
 from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER, locate_affected_targets
 from patchpr.budget import TokenBudgetExceededError
 from patchpr.models import (
+    BASELINE_COVERAGE_CAVEAT,
+    BASELINE_FAILED_BEFORE_PASSED_AFTER,
+    BASELINE_PASSED_BEFORE_AND_AFTER,
+    BASELINE_REGRESSED,
+    BASELINE_STILL_FAILING,
     BreakingChange,
     CheckResult,
     CodeTarget,
@@ -767,6 +772,99 @@ def _summarize_check_output(output: str, max_chars: int = 2000) -> Optional[str]
     return f"{trimmed[:half]}\n...[truncated]...\n{trimmed[-half:]}"
 
 
+
+def _run_baseline_checks(
+    resolved_repo: Path,
+    mode: str,
+    executor: SandboxExecutor,
+    explicit_cmd: str | None,
+    active_targets: list[CodeTarget] | None,
+    command_timeout_cap: int,
+) -> tuple[list[CheckResult], str | None]:
+    """Runs the verification command(s) against the UNPATCHED repository.
+
+    Uses its own fresh sandbox copy (never the workspace the patch is verified in, so caches or
+    build output from this run cannot influence the post-patch run) and the same command
+    selection as the post-patch run. The result is evidence only and never raises: if the
+    baseline cannot run, verification proceeds without it. Returns (checks, error_note).
+    """
+    try:
+        ws = SandboxWorkspace(resolved_repo, mode=mode)
+        with ws as sandbox_path:
+            ws.enforce_lifetime("sandbox_baseline")
+            if explicit_cmd:
+                verifiers = [(".", sandbox_path, explicit_cmd)]
+            else:
+                verifiers = detect_verifiers(
+                    sandbox_path,
+                    targets=active_targets,
+                    sandbox_mode=mode,
+                    repo_path=resolved_repo,
+                )
+            checks: list[CheckResult] = []
+            for name, cwd, cmd in verifiers:
+                remaining_s = ws.enforce_lifetime("sandbox_baseline")
+                exec_timeout = max(1, min(command_timeout_cap, int(remaining_s)))
+                print(f"   🧪 Running pre-patch baseline [{name}]: {cmd}...", flush=True)
+                t0 = time.perf_counter()
+                exec_res = executor.execute(cmd, cwd, sandbox_path=sandbox_path, timeout=exec_timeout)
+                duration = round(time.perf_counter() - t0, 4)
+                if exec_res.timed_out:
+                    status: Literal["passed", "failed", "timed_out", "skipped"] = "timed_out"
+                elif exec_res.returncode == 0:
+                    status = "passed"
+                else:
+                    status = "failed"
+                checks.append(
+                    CheckResult(
+                        name=name,
+                        status=status,
+                        command=cmd,
+                        duration_seconds=duration,
+                        output_summary=_summarize_check_output(exec_res.output),
+                    )
+                )
+                print(f"   {'✅' if status == 'passed' else '❌'} Pre-patch baseline [{name}] {status.upper()}.", flush=True)
+            return checks, None
+    except Exception as exc:  # noqa: BLE001 - the baseline is evidence only; it never blocks verification
+        note = redact_for_llm(str(exc)).strip()[:300] or type(exc).__name__
+        print(f"   ⚠️  Pre-patch baseline could not run: {note}", flush=True)
+        return [], f"Pre-patch baseline could not run: {note}"
+
+
+def compare_baseline(
+    baseline: list[CheckResult], post: list[CheckResult]
+) -> tuple[str | None, str | None]:
+    """Compares pre-patch and post-patch command results: (verdict, human-readable summary).
+
+    Only checks that ran a command count; skipped checks prove nothing either way. Returns
+    (None, None) when either side has no such check. The verdict describes the test commands
+    only; it never changes whether the migration counts as verified.
+    """
+    before = [c for c in baseline if c.command and c.status != "skipped"]
+    after = [c for c in post if c.command and c.status != "skipped"]
+    if not before or not after:
+        return None, None
+    before_failed = sum(1 for c in before if c.status != "passed")
+    after_failed = sum(1 for c in after if c.status != "passed")
+    if after_failed == 0 and before_failed:
+        return BASELINE_FAILED_BEFORE_PASSED_AFTER, (
+            f"Pre-patch: {before_failed} of {len(before)} check(s) failed against the unpatched code. "
+            f"Post-patch: all {len(after)} check(s) passed."
+        )
+    if after_failed == 0:
+        return BASELINE_PASSED_BEFORE_AND_AFTER, BASELINE_COVERAGE_CAVEAT
+    if before_failed == 0:
+        return BASELINE_REGRESSED, (
+            f"Pre-patch: all {len(before)} check(s) passed. Post-patch: {after_failed} of {len(after)} "
+            "check(s) failed, so the patch introduced failures."
+        )
+    return BASELINE_STILL_FAILING, (
+        f"Pre-patch: {before_failed} of {len(before)} check(s) already failed before PatchPR changed "
+        f"anything. Post-patch: {after_failed} of {len(after)} check(s) still fail."
+    )
+
+
 def verify_in_sandbox(
     repo_path: Path,
     edits: list[PatchEdit],
@@ -779,8 +877,14 @@ def verify_in_sandbox(
     sandbox_mode: Optional[str] = None,
     dependency_prep: Optional[DependencyPrepResult] = None,
     creds: Optional[ProviderCredentials] = None,
+    run_baseline: bool = False,
 ) -> MigrationResult:
-    """Verifies edits inside an isolated sandbox with automatic 1-shot retry on failure."""
+    """Verifies edits inside an isolated sandbox with automatic 1-shot retry on failure.
+
+    With run_baseline, the same verification command(s) first run against the unpatched
+    repository (in a separate sandbox), so the result records before -> after evidence. Skipped
+    when there are no edits or verification cannot run (e.g. dependency preparation failed).
+    """
     resolved_repo = Path(repo_path).resolve()
     mode = resolve_sandbox_mode(sandbox_mode)
     executor = create_executor(mode)
@@ -850,6 +954,13 @@ def verify_in_sandbox(
                 output_summary=_summarize_check_output(dependency_prep.summary),
             )
         ]
+
+    baseline_checks: list[CheckResult] = []
+    baseline_note: str | None = None
+    if run_baseline and should_verify and current_edits:
+        baseline_checks, baseline_note = _run_baseline_checks(
+            resolved_repo, mode, executor, explicit_cmd, active_targets, command_timeout_cap
+        )
 
     while should_verify and attempt <= max_retries:
         try:
@@ -1382,6 +1493,19 @@ def verify_in_sandbox(
             else c
             for c in last_checks
         ]
+    if baseline_checks:
+        if secret_scan is None:
+            secret_scan = scan_repository_secrets(resolved_repo, max_files=get_max_file_count())
+        known = secret_scan.values | cmd_secret_values
+        baseline_checks = [
+            c.model_copy(update={"output_summary": redact_for_llm(c.output_summary, known)})
+            if c.output_summary
+            else c
+            for c in baseline_checks
+        ]
+    baseline_verdict, baseline_summary = compare_baseline(baseline_checks, last_checks)
+    if baseline_summary is None and baseline_note:
+        baseline_summary = baseline_note
 
     return MigrationResult(
         changes=changes or [],
@@ -1393,4 +1517,7 @@ def verify_in_sandbox(
         outcome=last_outcome,
         checks=last_checks,
         unapplied_errors=last_edit_errors,
+        baseline_checks=baseline_checks,
+        baseline_verdict=baseline_verdict,
+        baseline_summary=baseline_summary,
     )

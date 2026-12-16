@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   describeApiError,
   pickPullRequest,
+  sanitizeBaselineChecks,
   sanitizeArray,
   sanitizeJob,
   sanitizeJobDetail,
@@ -80,7 +81,26 @@ describe("job sanitizer", () => {
     for (const secret of ["secret-fencing-token", "deeper-secret", "worker-host-1234", "worker-old-99"]) {
       expect(text).not.toContain(secret);
     }
-    expect(detail.pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, branch_name: "patchpr/x" });
+    expect(detail.pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, branch_name: "patchpr/x", status: "open" });
+  });
+
+  it("keeps only known PR statuses and baseline verdicts", () => {
+    const pr = { github_pr_url: "https://github.com/a/b/pull/1", pr_number: 1, branch_name: "b" };
+    expect(pickPullRequest({ ...pr, status: "draft" })?.status).toBe("draft");
+    expect(pickPullRequest({ ...pr, status: "<script>" })?.status).toBe("open");
+    expect(pickPullRequest({ ...pr })?.status).toBe("open");
+    expect(pickPullRequest({ ...pr, github_pr_url: "javascript:alert(1)", status: "draft" })).toBeNull();
+    const detail = sanitizeJobDetail({
+      job: {},
+      events: [{ id: "e", event_type: "x", created_at: "t", details: { baseline_verdict: "made_up", baseline_summary: "s".repeat(5000), baseline_checks: "nope" } }],
+    });
+    const details = detail.events[0].details as Record<string, unknown>;
+    expect(details).toMatchObject({ baseline_verdict: null, baseline_checks: [] });
+    expect(String(details.baseline_summary).length).toBe(1000);
+    const big = sanitizeBaselineChecks(Array.from({ length: 50 }, () => ({ status: "passed", output_summary: "o".repeat(10000), duration_seconds: Number.NaN })));
+    expect(big).toHaveLength(20);
+    expect(String(big[0].output_summary).length).toBe(4000);
+    expect(big[0].duration_seconds).toBeNull();
   });
 
   it("handles malformed payloads without throwing", () => {

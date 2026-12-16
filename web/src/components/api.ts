@@ -74,7 +74,12 @@ export interface PullRequest {
   github_pr_url: string;
   pr_number: number | null;
   branch_name: string;
+  /** "draft": a GitHub draft PR for needs_review (unverified) work. */
+  status?: "open" | "draft";
 }
+
+/** Pre-patch baseline vs post-patch verdict (baseline_verdict in event details). */
+export type BaselineVerdict = "failed_before_passed_after" | "passed_before_and_after" | "still_failing" | "regressed";
 
 export interface Job {
   id: string;

@@ -6,7 +6,9 @@ from typing import Any, Optional
 from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import locate_affected_targets
 from patchpr.models import (
+    BreakingChange,
     CheckResult,
+    CodeTarget,
     DependencyPrepResult,
     MigrationOutcome,
     MigrationResult,
@@ -21,6 +23,19 @@ YELLOW = "\033[93m"
 CYAN = "\033[96m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
+
+
+def _file_change_links(changes: list[BreakingChange], targets: list[CodeTarget]) -> dict[str, list[int]]:
+    """Maps each affected file to the indices of the breaking changes located in it."""
+    links: dict[str, list[int]] = {}
+    for target in targets:
+        for matched in target.matched_changes:
+            if matched in changes:
+                index = changes.index(matched)
+                bucket = links.setdefault(target.file_path, [])
+                if index not in bucket:
+                    bucket.append(index)
+    return {path: sorted(indices) for path, indices in links.items()}
 
 
 def run_pipeline(
@@ -154,6 +169,9 @@ def run_pipeline(
         "apply_to_repo": apply and not has_review_only_changes,
         "sandbox_mode": sandbox_mode,
         "dependency_prep": dependency_prep,
+        # Before -> after evidence: the same checks against the unpatched code (skipped by the
+        # verifier when there are no edits or verification cannot run).
+        "run_baseline": bool(initial_edits),
     }
     if creds is not None:
         verify_kwargs["creds"] = creds
@@ -161,8 +179,17 @@ def run_pipeline(
         update={
             "old_spec_sha256": old_spec_sha256,
             "new_spec_sha256": new_spec_sha256,
+            "file_change_links": _file_change_links(changes, targets),
         }
     )
+    if result.baseline_summary:
+        result = result.model_copy(
+            update={
+                "verification_output": (
+                    f"{result.verification_output}\n\nPre-patch baseline: {result.baseline_summary}"
+                ).strip()
+            }
+        )
 
     if has_review_only_changes and result.outcome == MigrationOutcome.VERIFIED:
         review_note = (

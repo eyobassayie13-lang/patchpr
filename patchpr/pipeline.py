@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
-from patchpr.locator import locate_affected_targets
+from patchpr.locator import filter_low_confidence_targets, locate_affected_targets
 from patchpr.models import (
     BreakingChange,
     CheckResult,
@@ -76,7 +76,9 @@ def run_pipeline(
 
     # Step 2: Multi-Language AST Locator
     print(f"\n{CYAN}{BOLD}📍 [Step 2/3] Locating affected call sites and models via AST...{RESET}")
-    targets = locate_affected_targets(resolved_repo, changes)
+    targets, noise = filter_low_confidence_targets(locate_affected_targets(resolved_repo, changes))
+    if noise:
+        print(f"   Filtered {noise} low-confidence noise match(es).")
     print(f"   Located {len(targets)} affected code target(s).")
     for t in targets:
         sym = f" [{t.symbol_name}]" if t.symbol_name else ""

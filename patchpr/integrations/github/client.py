@@ -430,9 +430,20 @@ class GitHubClient:
             stream_kwargs["params"] = params
         return client.stream("GET", pinned_url, **stream_kwargs)
 
-    def _fetch_spec_url(self, url: str) -> str:
-        """Fetches an external HTTPS spec URL with IP pinning, strict port check, and direct egress."""
+    def _fetch_spec_url(
+        self,
+        url: str,
+        *,
+        conditional: dict[str, str] | None = None,
+        validators: dict[str, str | None] | None = None,
+    ) -> str | None:
+        """Fetches an external HTTPS spec URL with IP pinning, strict port check, and direct egress.
+
+        conditional: If-None-Match / If-Modified-Since headers sent on every hop; a 304 answer then
+        returns None. validators: filled with the ETag / Last-Modified of the 200 response.
+        """
         current_url = url
+        conditional = conditional or {}
         api_host = (urlparse(self.api_base).hostname or "").lower()
 
         for hop in range(MAX_SPEC_REDIRECTS + 1):
@@ -444,7 +455,7 @@ class GitHubClient:
             if raw_match is not None:
                 owner, repo, ref, file_path = raw_match
                 api_url = f"{self.api_base}/repos/{owner}/{repo}/contents/{file_path}"
-                headers = {"Accept": "application/vnd.github.raw+json"}
+                headers = {"Accept": "application/vnd.github.raw+json", **conditional}
                 if "Authorization" not in self._client.headers:
                     headers["Authorization"] = f"Bearer {self.token}"
                 if self._owned_client:
@@ -473,7 +484,7 @@ class GitHubClient:
                 and not parsed.username
                 and not parsed.password
             ):
-                headers = {}
+                headers = dict(conditional)
                 if parsed.path.startswith("/repos/") and "/contents/" in parsed.path:
                     headers["Accept"] = "application/vnd.github.raw+json"
                 if self.token and "Authorization" not in self._client.headers:
@@ -504,10 +515,14 @@ class GitHubClient:
                     host,
                     port,
                     pinned_ip,
+                    headers=conditional,
                 )
 
             try:
                 with stream_cm as resp:
+                    # Before the redirect check: httpx counts 304 as a redirect status.
+                    if resp.status_code == 304 and conditional:
+                        return None
                     if resp.is_redirect:
                         if hop >= MAX_SPEC_REDIRECTS:
                             raise ValueError(
@@ -520,12 +535,42 @@ class GitHubClient:
                         continue
 
                     resp.raise_for_status()
-                    return self._read_bounded_response(resp)
+                    text = self._read_bounded_response(resp)
+                    if validators is not None:
+                        validators["etag"] = resp.headers.get("etag")
+                        validators["last_modified"] = resp.headers.get("last-modified")
+                    return text
             finally:
                 if plain_client is not None:
                     plain_client.close()
 
         raise ValueError(f"Exceeded maximum redirect hops ({MAX_SPEC_REDIRECTS}) while fetching spec")
+
+    def _fetch_spec_url_redacted(self, url: str, **kwargs: Any) -> str | None:
+        """_fetch_spec_url with credentials redacted from every error message."""
+        try:
+            return self._fetch_spec_url(url, **kwargs)
+        except ValueError as exc:
+            err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
+            raise ValueError(err_msg) from exc
+        except Exception as exc:
+            safe_source = redact_secret(url, secrets_for_redaction(self.token))
+            err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
+            raise RuntimeError(f"Failed to fetch spec from {safe_source}: {err_msg}") from exc
+
+    def fetch_spec_conditional(
+        self, url: str, *, etag: str | None = None, last_modified: str | None = None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Conditional GET of an HTTPS spec URL (same SSRF protection as fetch_spec).
+
+        Returns (text, etag, last_modified); text is None when the server answers 304 Not Modified.
+        """
+        conditional = {
+            name: value for name, value in (("If-None-Match", etag), ("If-Modified-Since", last_modified)) if value
+        }
+        validators: dict[str, str | None] = {}
+        text = self._fetch_spec_url_redacted(url, conditional=conditional, validators=validators)
+        return text, validators.get("etag"), validators.get("last_modified")
 
     def fetch_spec(self, source: str, *, allow_local_files: bool = True) -> str:
         """Fetches OpenAPI spec from HTTPS URL, optionally reads local file, or returns raw content."""
@@ -535,15 +580,8 @@ class GitHubClient:
             or stripped.lower().startswith(("http:", "https:", "file:", "ftp:", "data:", "gopher:", "//"))
         )
         if is_url_like:
-            try:
-                return self._fetch_spec_url(stripped)
-            except ValueError as exc:
-                err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
-                raise ValueError(err_msg) from exc
-            except Exception as exc:
-                safe_source = redact_secret(source, secrets_for_redaction(self.token))
-                err_msg = redact_secret(str(exc), secrets_for_redaction(self.token))
-                raise RuntimeError(f"Failed to fetch spec from {safe_source}: {err_msg}") from exc
+            # Without conditional headers a 304 is an HTTP error, so the result is never None.
+            return self._fetch_spec_url_redacted(stripped) or ""
 
         # If already raw YAML or JSON string
         if "\n" in source or stripped.startswith(("{", "---", "openapi:", "swagger:")):

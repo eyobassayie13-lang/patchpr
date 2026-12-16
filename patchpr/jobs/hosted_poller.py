@@ -6,6 +6,8 @@ PATCHPR_ALLOWED_SPEC_HOSTS allowlist, DNS answers checked with is_disallowed_ip 
 IP pinned on every redirect hop, at most MAX_SPEC_REDIRECTS redirects, a timeout and a size cap).
 The fetched text is parsed, hashed and stored in spec_snapshots.
 
+- Conditional requests: the ETag / Last-Modified of the last 200 are sent back as If-None-Match /
+  If-Modified-Since; a 304 Not Modified skips download, hash and diff (counted as unchanged).
 - First poll: the spec becomes the baseline. No jobs.
 - Same hash as last time: nothing changed. No jobs.
 - New hash: the deterministic differ compares the stored baseline with the new spec before
@@ -42,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 POLL_EVENT_TYPE = "api_source_poll"
 SpecFetcher = Callable[[str], str]
+# (url, etag, last_modified) -> (text or None on 304, etag, last_modified)
+ConditionalSpecFetcher = Callable[[str, str | None, str | None], tuple[str | None, str | None, str | None]]
 
 
 def fetch_hosted_spec(url: str) -> str:
@@ -51,6 +55,18 @@ def fetch_hosted_spec(url: str) -> str:
     client = GitHubClient(token=None)
     try:
         return client.fetch_spec(normalized, allow_local_files=False)
+    finally:
+        client.close()
+
+
+def fetch_hosted_spec_conditional(
+    url: str, etag: str | None, last_modified: str | None
+) -> tuple[str | None, str | None, str | None]:
+    """fetch_hosted_spec with If-None-Match / If-Modified-Since; text is None on 304."""
+    normalized, _, _ = validate_https_url_syntax(url.strip())
+    client = GitHubClient(token=None)
+    try:
+        return client.fetch_spec_conditional(normalized, etag=etag, last_modified=last_modified)
     finally:
         client.close()
 
@@ -73,9 +89,17 @@ def poll_due_hosted_sources(
     manager: JobManager | None = None,
     now: datetime | None = None,
     limit: int = 20,
+    conditional_fetcher: ConditionalSpecFetcher | None = None,
 ) -> dict[str, int]:
-    """Polls every due hosted_url source once. Returns counts; never raises."""
-    fetch = fetcher or fetch_hosted_spec
+    """Polls every due hosted_url source once. Returns counts; never raises.
+
+    By default specs are fetched conditionally (ETag / Last-Modified). A plain `fetcher` (url ->
+    text) fetches unconditionally instead.
+    """
+    fetch: SpecFetcher | ConditionalSpecFetcher = (
+        fetcher or conditional_fetcher or fetch_hosted_spec_conditional
+    )
+    conditional = fetcher is None
     mgr = manager or JobManager(repository)
     counts = {"polled": 0, "errors": 0, "baselines": 0, "unchanged": 0, "non_breaking": 0, "breaking": 0, "jobs": 0}
     try:
@@ -86,7 +110,7 @@ def poll_due_hosted_sources(
     for source in sources:
         counts["polled"] += 1
         try:
-            outcome, queued = _poll_one(repository, mgr, source, fetch, now)
+            outcome, queued = _poll_one(repository, mgr, source, fetch, now, conditional=conditional)
             counts[outcome] += 1
             counts["jobs"] += queued
         except Exception as exc:  # noqa: BLE001 - record and move on to the next source
@@ -104,40 +128,55 @@ def _poll_one(
     repository: JobRepository,
     manager: JobManager,
     source: dict[str, Any],
-    fetch: SpecFetcher,
+    fetch: Any,
     now: datetime | None,
+    *,
+    conditional: bool = False,
 ) -> tuple[str, int]:
     source_id = str(source["id"])
-    text = fetch(str(source["spec_url"]))
+    old_sha = source.get("last_spec_sha256")
+    http_cache: tuple[str | None, str | None] | None = None
+    if conditional:
+        # Validators only make sense with a baseline to compare against; without one, re-download.
+        fetched, etag, last_modified = fetch(
+            str(source["spec_url"]),
+            source.get("etag") if old_sha else None,
+            source.get("last_modified") if old_sha else None,
+        )
+        if fetched is None:  # 304 Not Modified: nothing to download, hash or diff
+            repository.record_api_source_poll(source_id, now=now)
+            return "unchanged", 0
+        text, http_cache = fetched, (etag, last_modified)
+    else:
+        text = fetch(str(source["spec_url"]))
     if len(text.encode("utf-8")) > MAX_SPEC_SNAPSHOT_BYTES:
         # Larger specs cannot be stored in full, so jobs could not replay them exactly.
         raise ValueError(f"The spec is larger than {MAX_SPEC_SNAPSHOT_BYTES // (1024 * 1024)} MiB")
     new_spec = _parse_spec(text)
     new_sha = compute_spec_sha256(text)
-    old_sha = source.get("last_spec_sha256")
     retrieved_at = now or datetime.now(UTC)
 
     if old_sha == new_sha:
-        repository.record_api_source_poll(source_id, now=now)
+        repository.record_api_source_poll(source_id, now=now, http_cache=http_cache)
         return "unchanged", 0
 
     old_text = repository.get_spec_snapshot_text(old_sha) if old_sha else None
     if old_text is None or compute_spec_sha256(old_text) != old_sha:
         # First poll (or a lost baseline): remember this spec; nothing to compare against.
         repository.save_spec_snapshot(text, source_url=str(source["spec_url"]), sha256=new_sha, retrieved_at=retrieved_at)
-        repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha)
+        repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha, http_cache=http_cache)
         return "baselines", 0
 
     changes = diff_openapi_specs(_parse_spec(old_text), new_spec)
     repository.save_spec_snapshot(text, source_url=str(source["spec_url"]), sha256=new_sha, retrieved_at=retrieved_at)
     if not changes:
-        repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha)
+        repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha, http_cache=http_cache)
         return "non_breaking", 0
 
     queued = _fan_out(repository, manager, source, old_sha, new_sha, len(changes), retrieved_at)
     # Advance the baseline only after queuing, so a crash in between re-diffs on the next poll
     # (and the per-target delivery ids make that retry idempotent).
-    repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha)
+    repository.record_api_source_poll(source_id, now=now, spec_sha256=new_sha, http_cache=http_cache)
     return "breaking", queued
 
 

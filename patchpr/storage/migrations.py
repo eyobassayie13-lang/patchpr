@@ -571,6 +571,19 @@ def _apply_0015_api_sources_and_subscriptions(tx: Transaction, backend: str) -> 
         "ON api_source_targets (verification_status)"
     )
 
+
+def _apply_0016_hosted_source_http_cache(tx: Transaction, backend: str) -> None:
+    """HTTP validators from the last 200 response of a hosted spec URL, sent back as If-None-Match /
+    If-Modified-Since so an unchanged spec answers 304 without a download. Nullable; idempotent."""
+    if backend == "postgres":
+        for column in ("etag", "last_modified"):
+            tx.execute(f"ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS {column} TEXT")
+    else:
+        existing = {str(row["name"]) for row in tx.fetchall("PRAGMA table_info(api_sources)")}
+        for column in ("etag", "last_modified"):
+            if column not in existing:
+                tx.execute(f"ALTER TABLE api_sources ADD COLUMN {column} TEXT")
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version="0001_initial_automation_schema",
@@ -646,6 +659,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version="0015_api_sources_and_subscriptions",
         description="Add api_sources (GitHub repo or polled hosted URL) and api_source_targets subscriptions",
         apply=_apply_0015_api_sources_and_subscriptions,
+    ),
+    SchemaMigration(
+        version="0016_hosted_source_http_cache",
+        description="Add api_sources.etag/last_modified for conditional (304) hosted spec polling",
+        apply=_apply_0016_hosted_source_http_cache,
     ),
 )
 

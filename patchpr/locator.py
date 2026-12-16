@@ -933,3 +933,41 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             )
 
     return sorted(target_map.values(), key=lambda x: (x.file_path, x.start_line, x.end_line))
+
+
+# Field names so common that matching a model attribute by name alone says nothing.
+GENERIC_FIELD_NAMES = frozenset({
+    "id", "status", "name", "type", "data", "code", "value", "key", "message", "error", "result",
+    "results", "items", "url", "state", "kind", "label", "description", "created", "updated",
+})
+
+
+def _field_leaf(change: BreakingChange) -> str:
+    return re.split(r"[.\[\]]+", (change.field_path or "").strip(".[]"))[-1]
+
+
+def filter_low_confidence_targets(targets: list[CodeTarget]) -> tuple[list[CodeTarget], int]:
+    """Drops targets tied to their changes only by a generic field name (`id`, `status`, ...).
+
+    A change is a weak link when its field leaf is generic, no direct call site in the repo hits
+    its endpoint path, and, for schema changes, no target is named after the schema. A target is
+    dropped only when every one of its matched changes is a weak link. Direct endpoint call sites
+    are never dropped. Returns (kept_targets, filtered_count).
+    """
+    direct = [t for t in targets if not t.is_type_definition and not t.is_caller_reference]
+    hit_paths = {c.path for t in direct for c in t.matched_changes}
+    symbols = {t.symbol_name for t in targets if t.symbol_name}
+
+    def strong(change: BreakingChange) -> bool:
+        if not change.field_path or _field_leaf(change).lower() not in GENERIC_FIELD_NAMES:
+            return True
+        if change.path in hit_paths:
+            return True
+        return change.path.startswith("components.schemas.") and change.path.rsplit(".", 1)[-1] in symbols
+
+    kept = [
+        t for t in targets
+        if (not t.is_type_definition and not t.is_caller_reference) or any(strong(c) for c in t.matched_changes)
+    ]
+    return kept, len(targets) - len(kept)
+

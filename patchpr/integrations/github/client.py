@@ -590,15 +590,18 @@ class GitHubClient:
         head: str,
         base: str,
         body: str,
+        draft: bool = False,
     ) -> dict[str, Any]:
-        """Creates a pull request on GitHub."""
+        """Creates a pull request on GitHub (a draft PR when `draft`)."""
         url = f"{self.api_base}/repos/{repo_slug}/pulls"
-        payload = {
+        payload: dict[str, Any] = {
             "title": title,
             "head": head,
             "base": base,
             "body": body,
         }
+        if draft:
+            payload["draft"] = True
 
         try:
             resp = self._client.post(url, json=payload)

@@ -34,10 +34,51 @@ export function sanitizeJob(job: unknown): Json {
   return isObject(clean) ? clean : {};
 }
 
+export type PullRequestStatus = "open" | "draft";
+
 export interface PullRequestSummary {
   github_pr_url: string;
   pr_number: number | null;
   branch_name: string;
+  /** "draft" = a GitHub draft PR opened for needs_review work (never verified). */
+  status: PullRequestStatus;
+}
+
+const BASELINE_VERDICTS = new Set(["failed_before_passed_after", "passed_before_and_after", "still_failing", "regressed"]);
+const CHECK_STATUSES = new Set(["passed", "failed", "timed_out", "skipped"]);
+const MAX_BASELINE_CHECKS = 20;
+const MAX_CHECK_OUTPUT = 4000;
+const MAX_CHECK_TEXT = 500;
+
+function boundedText(value: unknown, max: number): string | null {
+  return typeof value === "string" ? value.slice(0, max) : null;
+}
+
+/** Pre-patch baseline checks: known fields only, bounded, unknown statuses dropped. */
+export function sanitizeBaselineChecks(value: unknown): Json[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(isObject)
+    .filter((check) => typeof check.status === "string" && CHECK_STATUSES.has(check.status))
+    .slice(0, MAX_BASELINE_CHECKS)
+    .map((check) => ({
+      name: boundedText(check.name, MAX_CHECK_TEXT) ?? "",
+      status: check.status,
+      command: boundedText(check.command, MAX_CHECK_TEXT),
+      duration_seconds: typeof check.duration_seconds === "number" && Number.isFinite(check.duration_seconds) ? check.duration_seconds : null,
+      output_summary: boundedText(check.output_summary, MAX_CHECK_OUTPUT),
+    }));
+}
+
+/** Event details: internal fields stripped; baseline proof fields shaped explicitly. */
+function sanitizeDetails(details: Json): Json {
+  const clean = sanitizeJob(details);
+  if ("baseline_checks" in clean) clean.baseline_checks = sanitizeBaselineChecks(clean.baseline_checks);
+  if ("baseline_verdict" in clean) {
+    clean.baseline_verdict = typeof clean.baseline_verdict === "string" && BASELINE_VERDICTS.has(clean.baseline_verdict) ? clean.baseline_verdict : null;
+  }
+  if ("baseline_summary" in clean) clean.baseline_summary = boundedText(clean.baseline_summary, MAX_CHECK_TEXT * 2);
+  return clean;
 }
 
 export function pickPullRequest(pr: unknown): PullRequestSummary | null {
@@ -46,6 +87,7 @@ export function pickPullRequest(pr: unknown): PullRequestSummary | null {
     github_pr_url: pr.github_pr_url,
     pr_number: typeof pr.pr_number === "number" ? pr.pr_number : null,
     branch_name: typeof pr.branch_name === "string" ? pr.branch_name : "",
+    status: pr.status === "draft" ? "draft" : "open",
   };
 }
 
@@ -54,7 +96,7 @@ function sanitizeEvent(event: unknown): Json | null {
   return {
     id: event.id,
     event_type: typeof event.event_type === "string" ? event.event_type : "event",
-    details: isObject(event.details) ? sanitizeJob(event.details) : {},
+    details: isObject(event.details) ? sanitizeDetails(event.details) : {},
     created_at: event.created_at,
   };
 }

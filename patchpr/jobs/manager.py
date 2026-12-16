@@ -345,12 +345,35 @@ class JobManager:
         old_spec_sha256: Optional[str] = None,
         new_spec_sha256: Optional[str] = None,
         spec_retrieved_at: Optional[datetime] = None,
+        draft_pull_request: dict[str, Any] | None = None,
     ) -> MigrationJob:
-        """Transitions a job to needs_review without creating a PR."""
+        """Transitions a job to needs_review.
+
+        draft_pull_request ({branch_name, github_pr_url, pr_number}) records a GitHub *draft* PR
+        opened for the unverified work; it is stored with status 'draft' and the job stays
+        needs_review (never pr_created).
+        """
         merged_details = dict(details or {})
         merged_details["reason"] = reason
         if stage:
             merged_details["stage"] = stage
+        pull_request = None
+        if draft_pull_request is not None:
+            if not draft_pull_request.get("github_pr_url") or not draft_pull_request.get("branch_name"):
+                raise ValueError("draft_pull_request needs github_pr_url and branch_name")
+            pull_request = {
+                "branch_name": draft_pull_request["branch_name"],
+                "github_pr_url": draft_pull_request["github_pr_url"],
+                "pr_number": draft_pull_request.get("pr_number"),
+                "status": "draft",
+            }
+            merged_details.update(
+                {
+                    "draft_pr_url": draft_pull_request["github_pr_url"],
+                    "draft_pr_number": draft_pull_request.get("pr_number"),
+                    "branch_name": draft_pull_request["branch_name"],
+                }
+            )
 
         return self.repository.transition_job(
             job_id=job_id,
@@ -365,6 +388,7 @@ class JobManager:
             old_spec_sha256=old_spec_sha256,
             new_spec_sha256=new_spec_sha256,
             spec_retrieved_at=spec_retrieved_at,
+            pull_request=pull_request,
             expected_claimed_by=expected_claimed_by,
             expected_claim_token=expected_claim_token,
             now=now,

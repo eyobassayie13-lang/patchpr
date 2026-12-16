@@ -9,6 +9,7 @@ const JOB_STATUSES = new Set([
 ]);
 const DEFAULT_LIMIT = 25; // job history shown on the dashboard
 const PR_LOOKUP_CONCURRENCY = 4;
+const PR_LOOKUP_STATUSES = new Set(["pr_created", "needs_review"]);
 const PR_LOOKUP_TIMEOUT_MS = 10_000;
 
 async function mapBounded<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -41,10 +42,11 @@ export async function GET(request: NextRequest) {
     }
     const list = sanitizeJobList(result.data);
 
-    // The list endpoint has no PR link: look it up only for the pr_created jobs on this page, a few
-    // at a time. A failed lookup marks that one job (pull_request_error) instead of failing the list.
+    // The list endpoint has no PR link: look it up only for pr_created jobs and needs_review jobs
+    // (which may have a draft PR) on this page, a few at a time. A failed lookup marks that one job
+    // (pull_request_error) instead of failing the list.
     const jobs: Json[] = await mapBounded(list.jobs, PR_LOOKUP_CONCURRENCY, async (job) => {
-      if (job.status !== "pr_created" || typeof job.id !== "string") return { ...job, pull_request: null };
+      if (!PR_LOOKUP_STATUSES.has(String(job.status)) || typeof job.id !== "string") return { ...job, pull_request: null };
       try {
         const detail = await upstream(`/jobs/${encodeURIComponent(job.id)}`, session.apiKey, {
           timeoutMs: PR_LOOKUP_TIMEOUT_MS,

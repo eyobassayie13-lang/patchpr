@@ -296,6 +296,25 @@ class MigrationResult(BaseModel):
     unapplied_errors: list[str] = Field(default_factory=list)
     old_spec_sha256: Optional[str] = None
     new_spec_sha256: Optional[str] = None
+    # The same verification command(s) run against the UNPATCHED repository, in a separate
+    # sandbox, before any edit (empty when no baseline ran). Evidence only: it never upgrades an
+    # outcome. baseline_verdict is one of the BASELINE_* constants below.
+    baseline_checks: list[CheckResult] = Field(default_factory=list)
+    baseline_verdict: str | None = None
+    baseline_summary: str | None = None
+    # Modified file -> indices into `changes` that the locator tied to code in that file.
+    file_change_links: dict[str, list[int]] = Field(default_factory=dict)
+
+
+# Pre-patch baseline vs post-patch verification (MigrationResult.baseline_verdict).
+BASELINE_FAILED_BEFORE_PASSED_AFTER = "failed_before_passed_after"
+BASELINE_PASSED_BEFORE_AND_AFTER = "passed_before_and_after"
+BASELINE_STILL_FAILING = "still_failing"
+BASELINE_REGRESSED = "regressed"
+BASELINE_COVERAGE_CAVEAT = (
+    "Baseline tests passed both before and after; no new failures were introduced, though "
+    "existing tests may not exercise the breaking change."
+)
 
 
 class GitHubRunStatus(str, Enum):
@@ -321,6 +340,10 @@ class GitHubMigrationResult(BaseModel):
     status: GitHubRunStatus
     pr_url: Optional[str] = None
     pr_number: Optional[int] = None
+    # True when pr_url is a GitHub *draft* PR opened for unverified (NEEDS_REVIEW) work.
+    is_draft: bool = False
+    # Why a draft PR could not be opened for NEEDS_REVIEW work (the job stays needs_review).
+    draft_pr_error: str | None = None
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
     migration_result: Optional[MigrationResult] = None

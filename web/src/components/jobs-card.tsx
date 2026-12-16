@@ -139,16 +139,24 @@ export function JobsCard({ refreshKey, onSignedOut }: { refreshKey: number; onSi
                       <td className="whitespace-nowrap py-2.5 pl-4 text-muted">{formatTime(job.created_at)}</td>
                       <td className="px-5 py-2.5">
                         <div className="flex items-center justify-end gap-1">
-                          {job.pull_request?.github_pr_url && (
-                            <a
-                              href={job.pull_request.github_pr_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="rounded-md px-2 py-1 font-medium text-accent hover:bg-accent/10"
-                            >
-                              PR{job.pull_request.pr_number ? ` #${job.pull_request.pr_number}` : ""} ↗
-                            </a>
-                          )}
+                          {job.pull_request?.github_pr_url && (() => {
+                            const draft = job.status === "needs_review" && job.pull_request.status === "draft";
+                            return (
+                              <a
+                                href={job.pull_request.github_pr_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={draft ? "Draft PR: unverified changes that need human review before merging" : undefined}
+                                className={cx(
+                                  "rounded-md px-2 py-1 font-medium",
+                                  draft ? "text-warn hover:bg-warn/10" : "text-accent hover:bg-accent/10",
+                                )}
+                              >
+                                {draft ? "Draft PR" : "PR"}
+                                {job.pull_request.pr_number ? ` #${job.pull_request.pr_number}` : ""} ↗
+                              </a>
+                            );
+                          })()}
                           {job.status === "pr_created" && !job.pull_request && job.pull_request_error && (
                             <span className="px-2 text-[11px] text-faint" title="The PR link could not be loaded. Refresh to retry.">
                               PR link unavailable
@@ -245,6 +253,7 @@ function JobDetails({ job, detail }: { job: Job; detail: JobDetail | string | un
   const result = latestResult(detail.events);
   const checks = (Array.isArray(result?.checks) ? result.checks : []).filter(isRecord) as CheckResult[];
   const changes = (Array.isArray(result?.changes) ? result.changes : []).filter(isRecord) as BreakingChange[];
+  const baselineChecks = (Array.isArray(result?.baseline_checks) ? result.baseline_checks : []).filter(isRecord) as CheckResult[];
   const files = (Array.isArray(result?.modified_files) ? result.modified_files : []).filter(
     (f): f is string => typeof f === "string",
   );
@@ -294,7 +303,14 @@ function JobDetails({ job, detail }: { job: Job; detail: JobDetail | string | un
           </div>
         </section>
       )}
-      {checks.length > 0 && <ChecksSection checks={checks} />}
+      {(checks.length > 0 || baselineChecks.length > 0) && (
+        <VerificationProof
+          baseline={baselineChecks}
+          checks={checks}
+          verdict={text(result?.baseline_verdict)}
+          summary={text(result?.baseline_summary)}
+        />
+      )}
     </div>
   );
 }
@@ -342,10 +358,39 @@ function ChangesSection({ changes }: { changes: BreakingChange[] }) {
   );
 }
 
-function ChecksSection({ checks }: { checks: CheckResult[] }) {
+const VERDICTS: Record<string, { label: string; tone: Tone }> = {
+  failed_before_passed_after: { label: "Before → After: failed → passed", tone: "green" },
+  passed_before_and_after: { label: "Before → After: passed → passed", tone: "green" },
+  still_failing: { label: "Before → After: failed → still failing", tone: "red" },
+  regressed: { label: "Before → After: passed → failing", tone: "red" },
+};
+
+function VerificationProof({ baseline, checks, verdict, summary }: {
+  baseline: CheckResult[];
+  checks: CheckResult[];
+  verdict: string | null;
+  summary: string | null;
+}) {
+  const badge = verdict ? VERDICTS[verdict] : undefined;
   return (
-    <section aria-label="Verification checks">
-      <h3 className="mb-1.5 text-[11px] font-medium text-muted">Sandbox checks</h3>
+    <section aria-label="Verification proof" className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-[11px] font-medium text-muted">Verification proof</h3>
+        {badge ? <Badge tone={badge.tone}>{badge.label}</Badge> : <Badge tone="gray">No pre-patch baseline</Badge>}
+      </div>
+      {summary && <p className="text-[11px] text-muted">{summary}</p>}
+      <div className="grid gap-3 lg:grid-cols-2">
+        {baseline.length > 0 && <ChecksSection title="Before: pre-patch baseline" checks={baseline} />}
+        {checks.length > 0 && <ChecksSection title="After: patched sandbox" checks={checks} />}
+      </div>
+    </section>
+  );
+}
+
+function ChecksSection({ checks, title = "Sandbox checks" }: { checks: CheckResult[]; title?: string }) {
+  return (
+    <section aria-label={title}>
+      <h3 className="mb-1.5 text-[11px] font-medium text-muted">{title}</h3>
       <ul className="space-y-2">
         {checks.map((check, i) => {
           const status = text(check.status) ?? "unknown";

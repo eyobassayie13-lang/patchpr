@@ -202,7 +202,7 @@ describe("GET /api/jobs", () => {
     created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z",
   });
 
-  it("sanitizes jobs, enriches only pr_created jobs, and survives a failed lookup", async () => {
+  it("sanitizes jobs, enriches only pr_created/needs_review jobs, and survives a failed lookup", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/jobs?")) {
         expect(url).toContain("limit=25"); // bounded history by default
@@ -220,10 +220,83 @@ describe("GET /api/jobs", () => {
     expect(text).not.toMatch(/claim_token|claimed_by|lease_expires_at|tok-|worker-1/);
     const body = JSON.parse(text);
     expect(body.jobs.map((j: { id: string }) => j.id)).toEqual(["a", "b", "c", "d"]);
-    expect(body.jobs[0].pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, branch_name: "patchpr/a" });
+    expect(body.jobs[0].pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/7", pr_number: 7, branch_name: "patchpr/a", status: "open" });
     expect(body.jobs[1].pull_request).toBeNull();
     expect(body.jobs[2]).toMatchObject({ pull_request: null, pull_request_error: true });
     expect(fetchMock).toHaveBeenCalledTimes(3); // list + 2 pr_created lookups only
+  });
+
+  it("enriches needs_review jobs with their draft PR, and tolerates needs_review jobs without one", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/jobs?")) {
+        return reply(200, { jobs: [job("n1", "needs_review"), job("n2", "needs_review"), job("n3", "needs_review"), job("q", "queued")], count: 4, next_cursor: null });
+      }
+      if (url.endsWith("/jobs/n1")) {
+        return reply(200, {
+          job: job("n1", "needs_review"),
+          events: [],
+          pull_request: { id: "pr-internal", job_id: "n1", branch_name: "patchpr/draft-1234", github_pr_url: "https://github.com/acme/client/pull/9", pr_number: 9, status: "draft", claim_token: "tok-pr" },
+        });
+      }
+      if (url.endsWith("/jobs/n2")) return reply(200, { job: job("n2", "needs_review"), events: [], pull_request: null });
+      if (url.endsWith("/jobs/n3")) return reply(500, { detail: "boom" });
+      throw new Error(`unexpected upstream call ${url}`);
+    });
+    const response = await listJobs(await req("/api/jobs", { cookie: await sessionCookie() }));
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).not.toMatch(/claim_token|claimed_by|tok-|worker-1|pr-internal/);
+    const body = JSON.parse(text);
+    expect(body.jobs[0].pull_request).toEqual({ github_pr_url: "https://github.com/acme/client/pull/9", pr_number: 9, branch_name: "patchpr/draft-1234", status: "draft" });
+    expect(body.jobs[1].pull_request).toBeNull();
+    expect(body.jobs[1]).not.toHaveProperty("pull_request_error");
+    expect(body.jobs[2]).toMatchObject({ pull_request: null, pull_request_error: true });
+    expect(body.jobs[3].pull_request).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(4); // list + 3 needs_review lookups; queued is not looked up
+  });
+
+  it("caps concurrent PR lookups at 4 for a page of needs_review jobs", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const ids = Array.from({ length: 10 }, (_, i) => `n${i}`);
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/jobs?")) return reply(200, { jobs: ids.map((id) => job(id, "needs_review")), count: 10, next_cursor: null });
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      return reply(200, { job: {}, events: [], pull_request: null });
+    });
+    const response = await listJobs(await req("/api/jobs", { cookie: await sessionCookie() }));
+    expect(response.status).toBe(200);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(fetchMock).toHaveBeenCalledTimes(11);
+  });
+
+  it("shapes baseline proof fields in job detail events", async () => {
+    fetchMock.mockResolvedValue(reply(200, {
+      job: job("a", "needs_review"),
+      events: [{
+        id: "e", job_id: "a", event_type: "job_needs_review", created_at: "t",
+        details: {
+          baseline_verdict: "still_failing",
+          baseline_summary: "Pre-patch: 1 of 1 check(s) already failed",
+          baseline_checks: [
+            { name: ".", status: "failed", command: "pytest -q", duration_seconds: 1.5, output_summary: "E assert False", claim_token: "tok-deep", extra: "dropped" },
+            { name: "x", status: "exploded", command: "rm -rf /" },
+            "garbage",
+          ],
+        },
+      }],
+      pull_request: { branch_name: "patchpr/draft-1", github_pr_url: "https://github.com/acme/client/pull/9", pr_number: 9, status: "draft" },
+    }));
+    const response = await jobDetail(await req("/api/jobs/a", { cookie: await sessionCookie() }), params({ jobId: "a" }));
+    const body = JSON.parse(await response.text());
+    expect(body.pull_request.status).toBe("draft");
+    expect(body.events[0].details.baseline_verdict).toBe("still_failing");
+    expect(body.events[0].details.baseline_checks).toEqual([
+      { name: ".", status: "failed", command: "pytest -q", duration_seconds: 1.5, output_summary: "E assert False" },
+    ]);
   });
 
   it("strips claim fields from job detail events", async () => {

@@ -1,5 +1,6 @@
 """Orchestration runner for GitHub PR Automator (Milestone 2B)."""
 
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -48,6 +49,106 @@ def _ensure_lease(lease_check: Optional[Callable[[], bool]], action: str) -> Non
         raise LeaseLostError(f"Worker lease lost before {action}; aborting.")
 
 
+
+REVIEW_ONLY_MESSAGE = (
+    "Checks passed, but detected changes include requires_review=True items that need human "
+    "sign-off before this migration can be trusted."
+)
+# NEEDS_REVIEW stages where the edits are a real, effective migration attempt worth a draft PR.
+_DRAFT_STAGES = {"verification", "incomplete_change_coverage", "requires_review"}
+
+
+def _needs_review_only_for_flagged_changes(result: MigrationResult) -> bool:
+    """True when every check passed and only requires_review changes kept this from VERIFIED."""
+    return (
+        result.outcome == MigrationOutcome.NEEDS_REVIEW
+        and any(c.requires_review for c in result.changes)
+        and bool(result.checks)
+        and all(c.status == "passed" for c in result.checks)
+        and bool(result.edits_applied)
+    )
+
+
+def _draft_eligible(result: MigrationResult, stage: str) -> bool:
+    """A draft PR is only for an attempted migration with at least one applied edit."""
+    return (
+        bool(result.edits_applied)
+        and result.outcome in (MigrationOutcome.NEEDS_REVIEW, MigrationOutcome.VERIFICATION_FAILED)
+        and stage in _DRAFT_STAGES
+    )
+
+
+def _open_draft_pull_request(
+    review: GitHubMigrationResult,
+    *,
+    gh_client: GitHubClient,
+    repo_path: Path,
+    resolved_token: str | None,
+    secrets_to_redact: list[str | None],
+    lease_check: Callable[[], bool] | None,
+    run_id: str | None,
+    test_cmd: str | None,
+) -> GitHubMigrationResult:
+    """Pushes unverified edits to patchpr/draft-* and opens a GitHub draft PR.
+
+    The status stays NEEDS_REVIEW either way. A failure here never fails the run: it is
+    recorded as draft_pr_error (redacted) and the work stays reviewable in the job.
+    """
+    mr = review.migration_result
+    assert mr is not None and review.base_commit_sha is not None
+    draft_branch = f"patchpr/draft-{(run_id or uuid.uuid4().hex)[:8]}"
+    pushed_branch: str | None = None
+    try:
+        _ensure_lease(lease_check, "git push")
+        pushed_branch = prepare_and_push_migration_branch(
+            workspace_path=repo_path,
+            base_commit_sha=review.base_commit_sha,
+            edits=mr.edits_applied,
+            repo_slug=review.repo_slug,
+            token=resolved_token,
+            branch_name_override=draft_branch,
+            lease_check=lease_check,
+            base_branch=review.base_branch,
+            run_id=run_id,
+        )
+        _ensure_lease(lease_check, "pull request creation")
+        verify_remote_base_commit(
+            workspace_path=repo_path,
+            base_branch=review.base_branch,
+            expected_base_sha=review.base_commit_sha,
+            token=resolved_token,
+        )
+        pr_number, pr_url = create_or_find_pull_request(
+            client=gh_client,
+            repo_slug=review.repo_slug,
+            migration_branch=pushed_branch,
+            base_branch=review.base_branch,
+            changes=mr.changes,
+            edits=mr.edits_applied,
+            test_cmd=test_cmd,
+            migration_result=mr,
+            draft=True,
+            secrets_to_redact=secrets_to_redact,
+        )
+    except LeaseLostError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a draft PR is best-effort; the job stays needs_review
+        return review.model_copy(
+            update={
+                "migration_branch": pushed_branch,
+                "draft_pr_error": redact_secret(str(exc), secrets_to_redact)[:500],
+            }
+        )
+    return review.model_copy(
+        update={
+            "migration_branch": pushed_branch,
+            "pr_url": pr_url,
+            "pr_number": pr_number,
+            "is_draft": True,
+        }
+    )
+
+
 def run_github_pr_migration(
     old_spec_source: str,
     new_spec_source: str,
@@ -73,6 +174,7 @@ def run_github_pr_migration(
     creds: Optional[ProviderCredentials] = None,
     installation_id: Optional[str] = None,
     require_installation: bool = False,
+    open_draft_prs: bool = True,
 ) -> GitHubMigrationResult:
     """Executes the full GitHub PR Automator lifecycle:
 
@@ -83,6 +185,10 @@ def run_github_pr_migration(
     5. Push migration branch (VERIFIED_PUSH_FAILED on push error).
     6. Open pull request (PUSHED_PR_FAILED on PR API error).
     7. Return PR_CREATED.
+
+    Unverified work (NEEDS_REVIEW with at least one applied edit) is pushed to its own
+    `patchpr/draft-*` branch and opened as a GitHub *draft* PR when open_draft_prs is set; the
+    status stays NEEDS_REVIEW (is_draft=True). Zero-edit, failed and no-impact runs open nothing.
     """
     resolved_test_cmd: Optional[str] = None
     if test_cmd is not None and test_cmd.strip():
@@ -173,6 +279,7 @@ def run_github_pr_migration(
             new_spec_content=new_spec_content,
             run_id=run_id,
             creds=creds,
+            open_draft_prs=open_draft_prs,
         )
     finally:
         if owns_client:
@@ -230,6 +337,7 @@ def _execute_github_pr_migration(
     run_id: Optional[str] = None,
     creds: Optional[ProviderCredentials] = None,
     installation_id: Optional[str] = None,
+    open_draft_prs: bool = True,
 ) -> GitHubMigrationResult:
     """Runs spec fetch/diff, clone, pipeline verification, push, and PR creation."""
 
@@ -451,7 +559,13 @@ def _execute_github_pr_migration(
                     failure_stage = check.name
                     failure_message = check.output_summary or failure_message
                     break
-            return GitHubMigrationResult(
+            else:
+                if _needs_review_only_for_flagged_changes(migration_res):
+                    failure_stage = "requires_review"
+                    failure_message = REVIEW_ONLY_MESSAGE
+                elif migration_res.baseline_summary and migration_res.edits_applied:
+                    failure_message = f"{failure_message} {migration_res.baseline_summary}"
+            review_result = GitHubMigrationResult(
                 repo_slug=repo_slug,
                 base_branch=resolved_base_branch,
                 base_commit_sha=base_commit_sha,
@@ -462,6 +576,18 @@ def _execute_github_pr_migration(
                 old_spec_sha256=old_spec_sha256,
                 new_spec_sha256=new_spec_sha256,
                 spec_retrieved_at=spec_retrieved_at,
+            )
+            if not (open_draft_prs and not dry_run and _draft_eligible(migration_res, failure_stage)):
+                return review_result
+            return _open_draft_pull_request(
+                review_result,
+                gh_client=gh_client,
+                repo_path=repo_path,
+                resolved_token=resolved_token,
+                secrets_to_redact=secrets_to_redact,
+                lease_check=lease_check,
+                run_id=run_id,
+                test_cmd=test_cmd,
             )
 
         # Step 5: Dry-run check
@@ -543,6 +669,8 @@ def _execute_github_pr_migration(
                 changes=migration_res.changes,
                 edits=migration_res.edits_applied,
                 test_cmd=test_cmd,
+                migration_result=migration_res,
+                secrets_to_redact=secrets_to_redact,
             )
         except LeaseLostError:
             raise

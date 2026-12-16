@@ -30,6 +30,7 @@ dev = ["pytest"]
 [project.scripts]
 patchpr = "patchpr.cli:main"
 patchpr-worker = "patchpr.jobs.worker:main"
+patchpr-mcp = "patchpr.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["patchpr*"]

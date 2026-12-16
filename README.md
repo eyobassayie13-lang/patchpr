@@ -144,6 +144,22 @@ Job statuses: `verified`, `pr_created`, `no_changes`, `no_impact`, `needs_review
 
 See [docs/deployment.md](docs/deployment.md): service image (`docker/Dockerfile.service`), reference stack (`deploy/compose.yaml`), worker-host security, scaling, metrics and the operations checklist.
 
+### 6. MCP server (Claude Code, Cursor)
+
+`patchpr-mcp` serves PatchPR over MCP (stdio). Tools: `patchpr_diff`, `patchpr_locate` (deterministic, no AI), `patchpr_patch` (AI patch; `dry_run=true` by default never writes to the repo) and `patchpr_verify` (allowlisted `test_cmd`, before/after sandbox run, Docker by default, `apply=false` by default). Specs are local files or HTTPS URLs (SSRF-protected fetch); results are secret-redacted.
+
+```bash
+claude mcp add patchpr -- patchpr-mcp
+```
+
+Cursor (`.cursor/mcp.json`):
+
+```json
+{ "mcpServers": { "patchpr": { "command": "patchpr-mcp" } } }
+```
+
+`patchpr_patch` and `patchpr_verify` use the AI provider configured in the environment (see [Environment Setup](#environment-setup)).
+
 ## Docker Verification Sandbox
 
 Build the hardened unprivileged verification image (`python:3.12.8-slim-bookworm` + Node 22 + TypeScript 5.9.3 + `pytest`, running as UID/GID `10001:10001`):

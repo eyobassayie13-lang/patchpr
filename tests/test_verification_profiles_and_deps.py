@@ -336,10 +336,12 @@ def test_dependency_prep_requires_package_lock_and_pinned_requirements(tmp_path:
         for c in res_lock.migration_result.checks
     )
 
-    # 2. Unpinned, custom index, VCS/URL, editable, and local-path requirements.txt entries fail closed
+    # 2. Custom index, VCS/URL, editable, include, direct-reference and local-path entries fail closed
+    # (version ranges such as `httpx>=0.28.0` are allowed: see test_dependency_prep_real_world.py)
     unsafe_reqs = [
-        "httpx>=0.28.0\n",
         "-e .\n",
+        "-r ../base.txt\n",
+        "pkg @ https://evil.example.com/pkg-1.0.tar.gz\n",
         "--extra-index-url https://evil.example.com/simple\nhttpx==0.28.1\n",
         "--find-links /tmp/wheels\nhttpx==0.28.1\n",
         "git+https://github.com/org/repo.git@main#egg=pkg\n",

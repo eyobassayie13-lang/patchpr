@@ -54,8 +54,20 @@ _UNSUPPORTED_DEPENDENCY_FILES: tuple[tuple[str, str], ...] = (
     ("uv.lock", "uv"),
 )
 
-_PINNED_REQUIREMENT_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9][A-Za-z0-9.*+!_-]*$"
+_SPECIFIER = r"(?:===|==|!=|~=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+# A PyPI requirement: name, optional extras, optional version specifiers, optional environment
+# marker (`requests>=2.31,<3`, `uvicorn[standard]~=0.30`, `audioop-lts; python_version>='3.13'`).
+# Never a URL, path, VCS reference, `name @ url` or pip option.
+_MARKER_WORDS = frozenset({
+    "python_version", "python_full_version", "os_name", "sys_platform", "platform_release",
+    "platform_system", "platform_version", "platform_machine", "platform_python_implementation",
+    "implementation_name", "implementation_version", "extra", "and", "or", "in", "not",
+})
+_REQUIREMENT_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?:\s*\[[A-Za-z0-9._,\s-]+\])?"
+    rf"(?:\s*{_SPECIFIER}(?:\s*,\s*{_SPECIFIER})*)?"
+    r"(?:\s*;\s*[A-Za-z0-9_.\s'\"<>=!~()]+)?$"
 )
 _RESTRICTED_META_HOSTS = frozenset({
     "metadata.google.internal",
@@ -270,51 +282,78 @@ def _validate_python_dep_configs(proj_dir: Path) -> Optional[DependencyPrepResul
     return None
 
 
-def validate_requirements_file(req_path: Path) -> Optional[str]:
-    """Validates every non-empty, non-comment line in requirements.txt for exact == pinning.
+def _unsafe_requirement(cleaned: str) -> bool:
+    """True for pip options, editable/VCS/URL/local-path entries and anything not a PyPI requirement."""
+    lowered = cleaned.lower()
+    return (
+        cleaned.startswith(("-", ".", "/", "~"))
+        or any(scheme in lowered for scheme in ("git+", "hg+", "svn+", "bzr+", "://", "file:"))
+        or "@" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _REQUIREMENT_RE.fullmatch(cleaned)
+        # outside quoted values, a marker may only use PEP 508 variables and operators
+        or not set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", re.sub(r"'[^']*'|\"[^\"]*\"", "", cleaned.partition(";")[2])))
+        <= _MARKER_WORDS
+    )
 
-    Rejects editable installs, custom index/find-links flags, VCS/HTTP(S)/file URLs, and local paths.
+
+def validate_requirements_file(req_path: Path) -> Optional[str]:
+    """Validates every non-empty, non-comment line in requirements.txt as a plain PyPI requirement.
+
+    Version ranges, extras and environment markers are allowed. Pip options (`-e`, `-r`, `-c`,
+    `--index-url`, ...), VCS/HTTP(S)/file URLs, `name @ url` and local paths are rejected.
     Returns None when valid, or a descriptive reason string on failure.
     """
+    if req_path.is_symlink():  # its lines are quoted in errors: never read through a symlink
+        return f"'{req_path.name}' must be a regular file, not a symlink."
     try:
         raw_lines = req_path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         return f"Failed to read '{req_path.name}': {exc}"
 
     for line_no, raw_line in enumerate(raw_lines, start=1):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        cleaned = re.sub(r"\s+#.*$", "", stripped).strip()
+        cleaned = re.sub(r"\s+#.*$", "", raw_line.strip()).strip()
         if not cleaned or cleaned.startswith("#"):
             continue
-
-        lowered = cleaned.lower()
-        if (
-            cleaned.startswith("-")
-            or any(opt in lowered for opt in ("--index-url", "--extra-index-url", "--find-links"))
-            or any(
-                scheme in lowered
-                for scheme in ("git+", "hg+", "svn+", "bzr+", "http://", "https://", "ssh://", "file:")
-            )
-            or " @ " in cleaned
-            or cleaned.startswith((".", "/", "~"))
-            or "/" in cleaned
-            or "\\" in cleaned
-        ):
+        if _unsafe_requirement(cleaned):
             return (
                 f"Unsafe or non-registry dependency entry in {req_path.name}:{line_no} ({cleaned!r}); "
-                "only PyPI packages with exact == version pinning are allowed."
-            )
-
-        if not _PINNED_REQUIREMENT_RE.fullmatch(cleaned):
-            return (
-                f"Unpinned or invalid dependency requirement in {req_path.name}:{line_no} ({cleaned!r}); "
-                "exact == version pinning is required."
+                "only PyPI requirements (name, extras, version specifiers, markers) are allowed."
             )
     return None
 
 
+def python_dependency_specs(proj_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """PyPI requirement specs to install: requirements.txt lines plus PEP 621 `[project].dependencies`.
+
+    Returns (specs, skipped, sources). requirements.txt must already pass validate_requirements_file;
+    pyproject entries that are not plain PyPI requirements (`pkg @ https://...`, paths) are skipped
+    and reported, never installed. The project itself is never built or installed.
+    """
+    specs: list[str] = []
+    skipped: list[str] = []
+    sources: list[str] = []
+    req_txt = proj_dir / "requirements.txt"
+    if req_txt.is_file() and not req_txt.is_symlink():
+        for raw_line in req_txt.read_text(encoding="utf-8").splitlines():
+            cleaned = re.sub(r"\s+#.*$", "", raw_line.strip()).strip()
+            if cleaned and not cleaned.startswith("#"):
+                (skipped if _unsafe_requirement(cleaned) else specs).append(cleaned)
+        sources.append("requirements.txt")
+    pyproject = proj_dir / "pyproject.toml"
+    if pyproject.is_file() and not pyproject.is_symlink():
+        try:
+            deps = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("dependencies")
+        except (tomllib.TOMLDecodeError, AttributeError, OSError, UnicodeDecodeError):
+            deps = None
+        if isinstance(deps, list) and deps:
+            for dep in deps:
+                cleaned = dep.strip() if isinstance(dep, str) else ""
+                if cleaned:
+                    (skipped if _unsafe_requirement(cleaned) else specs).append(cleaned)
+            sources.append("pyproject.toml")
+    return list(dict.fromkeys(specs)), skipped, sources
 def validate_dependency_manifests(repo_path: Path) -> Optional[DependencyPrepResult]:
     """Validates lockfiles, network restrictions, and pinned specs before any dependency install."""
     support = inspect_dependency_support(repo_path)
@@ -541,6 +580,12 @@ def inspect_dependency_support(repo_path: Path) -> DependencyPrepResult:
         if (proj_dir / "pyproject.toml").is_file():
             if "pyproject.toml" not in formats:
                 formats.append("pyproject.toml")
+            if (
+                not (proj_dir / ".patchpr_pydeps").exists()
+                and python_dependency_specs(proj_dir)[0]
+                and not (proj_dir / "requirements.txt").is_file()
+            ):
+                has_unprepared_manifest = True
 
     detected_format = "+".join(formats) if formats else None
     if not formats:

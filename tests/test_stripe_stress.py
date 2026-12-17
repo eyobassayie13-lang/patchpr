@@ -125,7 +125,7 @@ def test_stripe_ast_call_site_location():
 
 
 def test_stripe_filter_changes_relevance():
-    """Verify filter_changes isolates only the 4 breaking changes affecting client call sites from the 8 total changes."""
+    """Verify filter_changes isolates only the 3 breaking changes affecting client call sites from the 8 total changes."""
     old_spec = load_spec(STRIPE_V1_SPEC_PATH)
     new_spec = load_spec(STRIPE_V2_SPEC_PATH)
     changes = diff_openapi_specs(old_spec, new_spec)
@@ -134,12 +134,13 @@ def test_stripe_filter_changes_relevance():
     targets = locate_affected_targets(repo_path, changes)
 
     filtered = filter_changes(changes, targets)
-    assert len(filtered) == 4, f"Expected 4 filtered changes, got {len(filtered)}"
+    assert len(filtered) == 3, f"Expected 3 filtered changes, got {len(filtered)}"
 
     paths = {(c.method, c.path, c.field_path) for c in filtered}
     assert ("POST", "/v1/payment_intents", "card") in paths
     assert ("POST", "/v1/subscriptions", "trial_from_plan") in paths
-    assert ("POST", "/v1/invoices", "total") in paths
+    # The client only calls GET /v1/invoices/{id}; that URL is not a POST /v1/invoices call site.
+    assert ("POST", "/v1/invoices", "total") not in paths
     assert ("GET", "/v1/invoices/{invoice}", "total") in paths
 
     # Confirm unused charges and customer changes were filtered out

@@ -1,6 +1,7 @@
 """Tree-sitter multi-language AST locator for breaking API change call sites and data models."""
 
 from collections import defaultdict
+from collections.abc import Iterable
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,24 @@ def _walk_tree(node: Any):
         stack.extend(reversed(curr.children))
 
 
+def _is_test_file(file_path: str) -> bool:
+    """Returns True if the file path indicates a test file."""
+    p = Path(file_path)
+    stem = p.stem.lower()
+    name = p.name.lower()
+    posix_path = file_path.replace("\\", "/").lower()
+    return (
+        stem.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in name
+        or ".spec." in name
+        or "/tests/" in posix_path
+        or "/test/" in posix_path
+        or posix_path.startswith("tests/")
+        or posix_path.startswith("test/")
+    )
+
+
 def _build_path_pattern(openapi_path: str) -> re.Pattern:
     """Build a regex pattern to match parameterized OpenAPI paths in source strings."""
     parts = re.split(r"\{[^{}]+\}", openapi_path.strip())
@@ -58,9 +77,75 @@ def _build_path_pattern(openapi_path: str) -> re.Pattern:
     placeholder = r'(?:\{[^{}]*\}|\$\{[^{}]*\}|[^/"\'`\s?#]+)'
     escaped = [re.escape(p) for p in parts]
     pattern = placeholder.join(escaped)
-    boundary_end = r'(?=[/"\'`\s?#)}]|}|$)'
+    # The path must end at a segment boundary (optional trailing slash, then the end of the string,
+    # a query/fragment or a closing quote): `/messages` never matches `/messages/{id}/reactions`.
+    boundary_end = r'/?(?=["\'`\s?#)}]|$)'
     full_pattern = rf"(?:^|[^a-zA-Z0-9_-]|://[^/\s\"'`]+){pattern}{boundary_end}"
     return re.compile(full_pattern)
+
+
+_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+_VERSION_SEGMENT = r"v\d+(?:\.\d+)?"
+# A string literal that is, or ends with, an API version segment: "v1", "https://api.x.com/v1/".
+_VERSION_LITERAL_RE = re.compile(rf"""["'`](?:[^"'`\s]*/)?({_VERSION_SEGMENT})/?["'`]""")
+
+
+def _versioned_suffix(openapi_path: str) -> tuple[str, str] | None:
+    """`/v1/Tollfree/Verifications` -> ("v1", "/Tollfree/Verifications") for SDKs that keep the version
+    in the base URL.
+
+    Only remainders with two or more literal (non-parameter) segments qualify, so neither `/v1/messages`
+    nor `/v1/Services/{Sid}` falls back to a path every product of a multi-product SDK shares.
+    """
+    m = re.fullmatch(rf"/({_VERSION_SEGMENT})(/.+)", openapi_path.strip())
+    literal = [s for s in m.group(2).split("/") if s and not s.startswith("{")] if m else []
+    return (m.group(1), m.group(2)) if len(literal) >= 2 else None
+
+
+def _file_api_versions(rel_path: str, source_bytes: bytes) -> set[str]:
+    """Version segments a file is scoped to: its directories (`rest/messaging/v1/...`) or a base
+    URL / version string literal it sets (`"https://api.x.com/v1"`, `Version(domain, "v1")`)."""
+    found = {p for p in Path(rel_path).parts[:-1] if re.fullmatch(_VERSION_SEGMENT, p)}
+    return found | set(_VERSION_LITERAL_RE.findall(source_bytes.decode("utf-8", errors="replace")))
+
+
+def _visible_http_method(node: Any, source_bytes: bytes, lang: str) -> str | None:
+    """HTTP method visible at the call a URL string is passed to, else None: `requests.post(url)`,
+    `self._delete(url)`, `Route("POST", url)`, `request(url, method="PUT")`, `fetch(url, {method: "GET"})`."""
+    args = node.parent
+    if args is None or args.type not in ("argument_list", "arguments") or args.parent is None:
+        return None
+    called, _ = _call_target(args.parent, source_bytes, lang)
+    if called and called.lstrip("_").lower() in _HTTP_METHODS:
+        return called.lstrip("_").upper()
+    for arg in args.named_children:
+        value: Any = arg
+        if arg.type == "keyword_argument":
+            name = arg.child_by_field_name("name")
+            value = arg.child_by_field_name("value") if name is not None and _node_text(name, source_bytes) == "method" else None
+        elif arg.type in ("object", "dictionary"):
+            pair = next(
+                (
+                    p for p in arg.named_children
+                    if p.type == "pair" and p.child_by_field_name("key") is not None
+                    and _node_text(p.child_by_field_name("key"), source_bytes).strip("\"'") == "method"
+                ),
+                None,
+            )
+            value = pair.child_by_field_name("value") if pair is not None else None
+        text = _fold_string(value, source_bytes, {}) if value is not None and value.type == "string" else None
+        if text and text.lower() in _HTTP_METHODS:
+            return text.upper()
+    return None
+
+
+# Method names so common that a call by name alone says nothing about which API wrapper it hits:
+# `.create()` on any object in a 2,800-file SDK is not a caller of *our* `create`. Dunders
+# (`super().__init__()`) are treated the same way.
+GENERIC_METHOD_NAMES = frozenset({
+    "create", "get", "list", "post", "put", "patch", "delete", "update", "retrieve", "send",
+    "request", "run", "call",
+})
 
 
 def _is_executable_py(node: Any) -> bool:
@@ -509,6 +594,11 @@ def _call_matches_symbol(
     return receiver in module_aliases and (not kinds or "function" in kinds)
 
 
+def _unique(changes: Iterable[BreakingChange]) -> list[BreakingChange]:
+    """Order-preserving de-duplication by identity (hashing pydantic models dominated large runs)."""
+    return list({id(c): c for c in changes}.values())
+
+
 def _make_target(
     file_path: str,
     language: Lang,
@@ -536,29 +626,40 @@ def _make_target(
         end_line=end_line,
         imports_header=imports_header,
         snippet=snippet,
-        matched_changes=list(dict.fromkeys(matched_changes)),
+        matched_changes=_unique(matched_changes),
         is_caller_reference=is_caller_reference,
         is_type_definition=is_type_definition,
     )
 
 
-def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]) -> list[CodeTarget]:
+def locate_affected_targets(
+    repo_path: Path | str,
+    changes: list[BreakingChange],
+    max_targets: int | None = 50,
+) -> list[CodeTarget]:
     """
     Deterministically locate source code call sites and models affected by breaking changes.
 
     Pass 1: Direct endpoint URL matches in executable expressions and data model field matches.
-    Pass 2: Trace callers and test functions invoking the affected wrapper symbols.
+    Pass 2: Trace callers and test functions invoking the affected wrapper symbols (2 hops; test
+    files are traced into but never traced out of).
+    At most `max_targets` targets are returned (None: no cap), direct matches first.
     """
     if not changes:
         return []
+    changes = list(dict.fromkeys(changes))  # equal duplicates once, so identity de-dup below is exact
 
-    # Map paths to patterns and breaking changes
+    # Map paths to patterns and breaking changes; `/v1/...` paths also match version-less paths in
+    # files scoped to that version (SDKs that keep `/v1` in their base URL).
     path_to_changes: dict[str, list[BreakingChange]] = defaultdict(list)
     for ch in changes:
         path_to_changes[ch.path].append(ch)
-    path_patterns: list[tuple[re.Pattern, list[BreakingChange]]] = [
-        (_build_path_pattern(p), chs) for p, chs in path_to_changes.items()
-    ]
+    path_patterns: list[tuple[re.Pattern, list[BreakingChange], str | None]] = []
+    for p, chs in path_to_changes.items():
+        path_patterns.append((_build_path_pattern(p), chs, None))
+        versioned = _versioned_suffix(p)
+        if versioned:
+            path_patterns.append((_build_path_pattern(versioned[1]), chs, versioned[0]))
 
     # Map field names to breaking changes
     field_to_changes: dict[str, list[BreakingChange]] = defaultdict(list)
@@ -588,6 +689,8 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
     # Walk repository and parse supported files
     repo_dir = Path(repo_path).resolve()
     parsed_files: list[tuple[str, Lang, bytes, Any, str]] = []
+    file_versions: dict[str, set[str]] = {}
+    file_defs: dict[str, set[str]] = {}
     file_consts: dict[str, dict[str, str]] = {}
     file_aliases: dict[str, set[str]] = {}
     file_renames: dict[str, dict[str, str]] = {}
@@ -616,15 +719,33 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             file_consts[rel_path] = _collect_string_constants(tree.root_node, source_bytes, lang)
             file_aliases[rel_path] = _collect_module_aliases(tree.root_node, source_bytes, lang)
             file_renames[rel_path] = _collect_import_renames(tree.root_node, source_bytes, lang)
-            for name, kinds in _collect_symbol_kinds(tree.root_node, source_bytes, lang).items():
+            file_versions[rel_path] = _file_api_versions(rel_path, source_bytes)
+            kinds_here = _collect_symbol_kinds(tree.root_node, source_bytes, lang)
+            file_defs[rel_path] = set(kinds_here)
+            for name, kinds in kinds_here.items():
                 symbol_kinds[name].update(kinds)
 
-    def _match_paths(text: str) -> list[BreakingChange]:
+    def _match_paths(text: str, versions: set[str]) -> list[BreakingChange]:
         found: list[BreakingChange] = []
-        for pat, chs in path_patterns:
-            if pat.search(text):
+        for pat, chs, version in path_patterns:
+            if (version is None or version in versions) and pat.search(text):
                 found.extend(chs)
         return found
+
+    def _match_call_site(node: Any, rel_path: str, lang: str, source_bytes: bytes) -> list[BreakingChange]:
+        """Endpoint changes hit by a URL string/concatenation, minus those whose HTTP method differs
+        from one visible at the call (`Route("GET", ...)` is not a `POST` call site)."""
+        versions = file_versions[rel_path]
+        is_concat = node.type in ("binary_operator", "binary_expression")
+        matched = [] if is_concat else _match_paths(_node_text(node, source_bytes), versions)
+        if not matched:
+            folded = _fold_string(node, source_bytes, file_consts[rel_path])
+            if folded is not None and (is_concat or folded != _node_text(node, source_bytes)):
+                matched = _match_paths(folded, versions)
+        verb = _visible_http_method(node, source_bytes, lang) if matched else None
+        if verb:
+            matched = [c for c in matched if not c.method or c.method.upper() == verb]
+        return matched
 
     constant_symbols: set[str] = set()
 
@@ -638,11 +759,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                     and not (node.parent is not None and node.parent.type == "binary_operator")
                 )
                 if (node.type == "string" or is_concat) and _is_executable_py(node):
-                    matched = [] if is_concat else _match_paths(_node_text(node, source_bytes))
-                    if not matched:
-                        folded = _fold_string(node, source_bytes, file_consts[rel_path])
-                        if folded is not None and (is_concat or folded != _node_text(node, source_bytes)):
-                            matched = _match_paths(folded)
+                    matched = _match_call_site(node, rel_path, lang, source_bytes)
                     if matched:
                         enclosing, sym = _get_enclosing_definition(node, "python", source_bytes)
                         if sym is None:
@@ -708,11 +825,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                     and not (node.parent is not None and node.parent.type == "binary_expression")
                 )
                 if (node.type in ("string", "template_string") or is_concat) and _is_executable_ts(node):
-                    matched = [] if is_concat else _match_paths(_node_text(node, source_bytes))
-                    if not matched:
-                        folded = _fold_string(node, source_bytes, file_consts[rel_path])
-                        if folded is not None and (is_concat or folded != _node_text(node, source_bytes)):
-                            matched = _match_paths(folded)
+                    matched = _match_call_site(node, rel_path, lang, source_bytes)
                     if matched:
                         enclosing, sym = _get_enclosing_definition(node, "typescript", source_bytes)
                         if sym is None:
@@ -823,84 +936,99 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                     )
                 )
 
-    # Pass 2: Caller & Test Reference Tracing (transitive fixed-point search)
-    symbol_to_changes: dict[str, list[BreakingChange]] = defaultdict(list)
+    # Pass 2: Caller & Test Reference Tracing (transitive fixed-point search).
+    # Every file is walked once into a name -> references index; each hop is then a dict lookup.
+    symbol_to_changes: dict[str, dict[int, BreakingChange]] = defaultdict(dict)
     for t in targets:
-        if t.symbol_name:
-            symbol_to_changes[t.symbol_name].extend(t.matched_changes)
+        if t.symbol_name and not _is_test_file(t.file_path):  # never fan out from test files
+            symbol_to_changes[t.symbol_name].update((id(c), c) for c in t.matched_changes)
+
+    # name -> [(file index, node, kind, receiver, raw called name)]
+    refs: dict[str, list[tuple[int, Any, str, str | None, str]]] = defaultdict(list)
+    for file_idx, (rel_path, lang, source_bytes, tree, imports_header) in enumerate(parsed_files):
+        aliases = file_aliases[rel_path]
+        renames = file_renames[rel_path]
+        call_type = "call" if lang == "python" else "call_expression"
+        for node in _walk_tree(tree.root_node):
+            if node.type == call_type:
+                called, receiver = _call_target(node, source_bytes, lang)
+                if not called:
+                    continue
+                generic = called.lower() in GENERIC_METHOD_NAMES or (called.startswith("__") and called.endswith("__"))
+                if generic and not (
+                    receiver in aliases  # `api.get(...)` on an imported module
+                    if receiver is not None
+                    # bare `get(...)`: defined here or imported by name
+                    else called in file_defs[rel_path] or called in renames
+                    or re.search(rf"\b{re.escape(called)}\b", imports_header)
+                ):
+                    continue
+                refs[called].append((file_idx, node, "call", receiver, called))
+                renamed = renames.get(called) if receiver is None else None
+                if renamed and renamed != called:  # `from m import f as g; g()` (L-1)
+                    refs[renamed].append((file_idx, node, "call", None, called))
+            elif node.type == "identifier" and constant_symbols:
+                name = _node_text(node, source_bytes)
+                if name not in constant_symbols:
+                    continue
+                parent = node.parent
+                is_definition = parent is not None and (
+                    (parent.type == "assignment" and parent.child_by_field_name("left") == node)
+                    or (parent.type == "variable_declarator" and parent.child_by_field_name("name") == node)
+                )
+                visible = name in file_consts[rel_path] or re.search(rf"\b{re.escape(name)}\b", imports_header)
+                if not is_definition and visible:
+                    refs[name].append((file_idx, node, "const", None, name))
+            elif node.type in ("attribute", "member_expression") and constant_symbols:
+                attr = node.child_by_field_name("attribute" if lang == "python" else "property")
+                obj = node.child_by_field_name("object")
+                if attr is None or obj is None:
+                    continue
+                name = _node_text(attr, source_bytes)
+                is_call_fn = node.parent is not None and node.parent.type == call_type
+                if not is_call_fn and name in constant_symbols and _node_text(obj, source_bytes) in aliases:
+                    refs[name].append((file_idx, node, "const", None, name))
 
     known_symbols = set(symbol_to_changes.keys())
     symbols_to_search = set(symbol_to_changes.keys())
 
-    max_depth = 5
+    max_depth = 2
     for _ in range(max_depth):
         if not symbols_to_search:
             break
+        hits: list[tuple[int, int, int, int, str, Any]] = []
+        for name in symbols_to_search:
+            for file_idx, node, kind, receiver, raw in refs.get(name, ()):
+                if kind == "call":
+                    if raw != name and raw in symbols_to_search:
+                        continue  # the call's own name is traced; the import rename does not apply
+                    if name in constant_symbols or not _call_matches_symbol(
+                        name, receiver, symbol_kinds.get(name, set()), file_aliases[parsed_files[file_idx][0]]
+                    ):
+                        continue
+                hits.append((file_idx, node.start_byte, -node.end_byte, len(hits), name, node))
+
         new_targets: list[CodeTarget] = []
         new_symbols: set[str] = set()
-
-        for rel_path, lang, source_bytes, tree, imports_header in parsed_files:
-            aliases = file_aliases[rel_path]
-            renames = file_renames[rel_path]
-            call_type = "call" if lang == "python" else "call_expression"
-            for node in _walk_tree(tree.root_node):
-                referenced: Optional[str] = None
-                if node.type == call_type:
-                    called, receiver = _call_target(node, source_bytes, lang)
-                    if called and receiver is None and called not in symbols_to_search:
-                        called = renames.get(called, called)  # `from m import f as g; g()` (L-1)
-                    if (
-                        called
-                        and called in symbols_to_search
-                        and called not in constant_symbols
-                        and _call_matches_symbol(called, receiver, symbol_kinds.get(called, set()), aliases)
-                    ):
-                        referenced = called
-                elif node.type == "identifier" and constant_symbols & symbols_to_search:
-                    name = _node_text(node, source_bytes)
-                    if name in constant_symbols and name in symbols_to_search:
-                        parent = node.parent
-                        is_definition = parent is not None and (
-                            (parent.type == "assignment" and parent.child_by_field_name("left") == node)
-                            or (parent.type == "variable_declarator" and parent.child_by_field_name("name") == node)
-                        )
-                        visible = name in file_consts[rel_path] or re.search(
-                            rf"\b{re.escape(name)}\b", imports_header
-                        )
-                        if not is_definition and visible:
-                            referenced = name
-                elif node.type in ("attribute", "member_expression") and constant_symbols & symbols_to_search:
-                    attr = node.child_by_field_name("attribute" if lang == "python" else "property")
-                    obj = node.child_by_field_name("object")
-                    if attr is not None and obj is not None:
-                        name = _node_text(attr, source_bytes)
-                        is_call_fn = node.parent is not None and node.parent.type == call_type
-                        if (
-                            not is_call_fn
-                            and name in constant_symbols
-                            and name in symbols_to_search
-                            and _node_text(obj, source_bytes) in aliases
-                        ):
-                            referenced = name
-                if referenced is None:
-                    continue
-                enclosing, sym = _get_enclosing_definition(node, lang, source_bytes)
-                if enclosing is not None and _module_constant_name(enclosing, source_bytes, lang) == referenced:
-                    continue
-                t = _make_target(
-                    rel_path,
-                    lang,
-                    enclosing,
-                    sym,
-                    imports_header,
-                    source_bytes,
-                    symbol_to_changes[referenced],
-                    is_caller_reference=True,
-                )
-                new_targets.append(t)
-                if sym and sym not in known_symbols:
-                    new_symbols.add(sym)
-                    symbol_to_changes[sym].extend(symbol_to_changes[referenced])
+        for file_idx, _start, _end, _seq, referenced, node in sorted(hits, key=lambda h: h[:4]):
+            rel_path, lang, source_bytes, _tree, imports_header = parsed_files[file_idx]
+            enclosing, sym = _get_enclosing_definition(node, lang, source_bytes)
+            if enclosing is not None and _module_constant_name(enclosing, source_bytes, lang) == referenced:
+                continue
+            t = _make_target(
+                rel_path,
+                lang,
+                enclosing,
+                sym,
+                imports_header,
+                source_bytes,
+                list(symbol_to_changes[referenced].values()),
+                is_caller_reference=True,
+            )
+            new_targets.append(t)
+            if sym and sym not in known_symbols and not _is_test_file(rel_path):
+                new_symbols.add(sym)
+                symbol_to_changes[sym].update(symbol_to_changes[referenced])
 
         targets.extend(new_targets)
         known_symbols.update(new_symbols)
@@ -914,7 +1042,7 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
             target_map[key] = t
         else:
             existing = target_map[key]
-            merged_changes = list(dict.fromkeys(existing.matched_changes + t.matched_changes))
+            merged_changes = _unique(existing.matched_changes + t.matched_changes)
             # Direct site takes precedence over caller reference
             is_caller = existing.is_caller_reference and t.is_caller_reference
             is_type = existing.is_type_definition or t.is_type_definition
@@ -932,7 +1060,18 @@ def locate_affected_targets(repo_path: Path | str, changes: list[BreakingChange]
                 is_type_definition=is_type,
             )
 
-    return sorted(target_map.values(), key=lambda x: (x.file_path, x.start_line, x.end_line))
+    located = sorted(target_map.values(), key=lambda x: (x.file_path, x.start_line, x.end_line))
+    if max_targets is not None and len(located) > max_targets:
+        # Non-test code first; within it direct endpoint matches, then models, then callers.
+        ranked = sorted(located, key=lambda t: (_is_test_file(t.file_path), t.is_caller_reference, t.is_type_definition))
+        keep = {id(t) for t in ranked[:max_targets]}
+        print(
+            f"   ⚠️  Located {len(located)} affected code targets; keeping the {max_targets} highest-priority "
+            "ones (direct endpoint matches first, then non-test callers). The rest need manual review.",
+            flush=True,
+        )
+        located = [t for t in located if id(t) in keep]
+    return located
 
 
 # Field names so common that matching a model attribute by name alone says nothing.

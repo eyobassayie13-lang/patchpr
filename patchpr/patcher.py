@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 import httpx
 
-from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER
+from patchpr.locator import _PY_PARSER, _TS_PARSER, _TSX_PARSER, _is_test_file
 from patchpr.budget import TokenBudgetExceededError, estimate_tokens, min_output_tokens
 from patchpr.models import (
     DEFAULT_PROVIDER_MODELS,
@@ -956,24 +956,6 @@ def filter_changes(
     """Filters breaking changes to only those referenced by the provided targets."""
     target_changes = list(dict.fromkeys(c for t in targets for c in t.matched_changes))
     return target_changes if target_changes else changes
-
-
-def _is_test_file(file_path: str) -> bool:
-    """Returns True if the file path indicates a test file."""
-    p = Path(file_path)
-    stem = p.stem.lower()
-    name = p.name.lower()
-    posix_path = file_path.replace("\\", "/").lower()
-    return (
-        stem.startswith("test_")
-        or stem.endswith("_test")
-        or ".test." in name
-        or ".spec." in name
-        or "/tests/" in posix_path
-        or "/test/" in posix_path
-        or posix_path.startswith("tests/")
-        or posix_path.startswith("test/")
-    )
 
 
 def _apply_edits_to_snippet(snippet: str, edits: list[PatchEdit]) -> str:

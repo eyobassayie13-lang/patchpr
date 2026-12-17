@@ -1443,6 +1443,29 @@ def _diff_request_schema(
     return changes
 
 
+def _field_preserving_union_branch(
+    old_spec: dict, new_spec: dict, old_schema: Any, new_schema: Any, ctx: DiffContext
+) -> Any:
+    """Branch of a new multi-branch oneOf/anyOf that keeps every property of the old (non-union) object."""
+    old_res = _resolve_local_ref_only(old_spec, old_schema)
+    new_res = _resolve_local_ref_only(new_spec, new_schema)
+    if not isinstance(old_res, dict) or not isinstance(new_res, dict) or "oneOf" in old_res or "anyOf" in old_res:
+        return None
+    old_props = _normalize_schema(old_spec, old_schema, norm_cache=ctx.norm_cache).get("properties")
+    if not isinstance(old_props, dict) or not old_props:
+        return None
+    for union_key in ("oneOf", "anyOf"):
+        raw = new_res.get(union_key)
+        branches = [b for b in raw if not _is_null_branch(new_spec, b)] if isinstance(raw, list) else []
+        if len(branches) < 2:
+            continue
+        for branch in branches:
+            props = _normalize_schema(new_spec, branch, norm_cache=ctx.norm_cache).get("properties")
+            if isinstance(props, dict) and old_props.keys() <= props.keys():
+                return branch
+    return None
+
+
 def _diff_response_schema(
     old_spec: dict,
     new_spec: dict,
@@ -1497,6 +1520,14 @@ def _diff_response_schema(
     )
     if ambig:
         return ambig
+
+    # 2c. An object response widened into a union (e.g. oneOf[old, v2]): diff against the branch
+    # that still carries every old field instead of reporting each field as removed.
+    preserved = _field_preserving_union_branch(old_spec, new_spec, old_schema, new_schema, ctx)
+    if preserved is not None:
+        return _diff_response_schema(
+            old_spec, new_spec, method, path, status_code, old_schema, preserved, prefix, depth + 1, ctx=ctx
+        )
 
     # 3. Check memoization on $ref
     old_ref = old_schema.get("$ref") if isinstance(old_schema, dict) else None

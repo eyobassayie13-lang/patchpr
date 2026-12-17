@@ -59,9 +59,16 @@ logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., GitHubMigrationResult]
 DEFAULT_WORKER_CONCURRENCY = 1
-# Worker jobs never install repository dependencies until the package-manager, lockfile and
-# sandbox requirements in docs/security/dependency_installation.md are verified (finding 10).
-WORKER_ALLOW_DEPENDENCY_INSTALL = False
+
+
+def worker_allows_dependency_install(sandbox_mode: str) -> bool:
+    """Opt-in hardened dependency prep for worker jobs: PATCHPR_ALLOW_DEPENDENCY_INSTALL=true, and
+    only in the Docker sandbox (a `--sandbox local` worker would run npm/pip on its own host).
+    Off by default; see docs/security/dependency_installation.md (finding 10)."""
+    flag = os.environ.get("PATCHPR_ALLOW_DEPENDENCY_INSTALL", "").strip().lower() in ("1", "true", "yes", "on")
+    return flag and sandbox_mode == "docker"
+
+
 WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE = (
     " Dependency installation is disabled for automated worker jobs, so checks needing "
     "third-party packages cannot run; review the patch manually."
@@ -256,7 +263,7 @@ class MigrationWorker:
         ):
             kwargs["installation_id"] = job.installation_id
         if accepts_var_kw or "allow_dependency_install" in sig.parameters:
-            kwargs["allow_dependency_install"] = WORKER_ALLOW_DEPENDENCY_INSTALL
+            kwargs["allow_dependency_install"] = worker_allows_dependency_install(self.sandbox_mode)
         if job.tenant_id:
             if not (accepts_var_kw or "require_installation" in sig.parameters):
                 raise RuntimeError("Runner cannot enforce tenant installation scoping")
@@ -619,8 +626,11 @@ class MigrationWorker:
                 or "Safe automatic migration could not be established."
             )
             if (result.error_stage or "").startswith("dependency_prep"):
-                reason = f"{reason}{WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE}"
-                details["dependency_install"] = "disabled"
+                if worker_allows_dependency_install(self.sandbox_mode):
+                    details["dependency_install"] = "enabled"
+                else:
+                    reason = f"{reason}{WORKER_DEPENDENCY_INSTALL_DISABLED_NOTE}"
+                    details["dependency_install"] = "disabled"
             draft: dict[str, Any] | None = None
             if result.is_draft and result.pr_url and result.migration_branch:
                 draft = {

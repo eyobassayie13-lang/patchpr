@@ -1,39 +1,50 @@
 # Dependency installation policy
 
-**Status:** Dependency installation is **disabled for automated worker jobs** (`patchpr-worker`,
-webhook- and API-triggered jobs). It is available only as an explicit opt-in on the
-`patchpr github-pr --allow-dep-install` CLI path.
+**Status:** Dependency installation for automated worker jobs (`patchpr-worker`, webhook- and
+API-triggered jobs) is **off by default**. An operator can opt in with
+`PATCHPR_ALLOW_DEPENDENCY_INSTALL=true`, which takes effect only for a worker running the Docker
+sandbox. The `patchpr github-pr --allow-dep-install` CLI path is unchanged.
 
 ## Current behaviour
 
-- The worker always passes `allow_dependency_install=False` to the runner
-  (`WORKER_ALLOW_DEPENDENCY_INSTALL` in `patchpr/jobs/worker.py`). It does not rely on a default.
-- When a verification check fails because a third-party package is missing, the run ends
+- The worker always passes `allow_dependency_install` explicitly to the runner
+  (`worker_allows_dependency_install()` in `patchpr/jobs/worker.py`). It is `True` only when
+  `PATCHPR_ALLOW_DEPENDENCY_INSTALL` is `1`/`true`/`yes`/`on` **and** the worker's sandbox mode
+  is `docker`. A `--sandbox local` worker never installs dependencies.
+- With install off, a verification check that fails on a missing third-party package ends
   `needs_review` at stage `dependency_preparation`. The job's `error_message` states that
   dependency installation is disabled for worker jobs, and the job event records
-  `details.dependency_install = "disabled"`.
+  `details.dependency_install = "disabled"` (`"enabled"` when the opt-in is active).
 - Such a job is never marked `verified`: a check that could not run is not evidence.
 
-## Requirements before enabling it for worker jobs
+## What the opt-in runs
 
-All of the following must be verified, with tests, before `WORKER_ALLOW_DEPENDENCY_INSTALL`
-may change:
-
-1. **Package managers:** a closed list of supported managers and commands (`npm ci`,
-   `pip install --only-binary=:all: --require-hashes` or equivalent). Lifecycle scripts must be
-   disabled (`--ignore-scripts`), and sdists/builds refused.
-2. **Lockfiles:** installation proceeds only from a committed lockfile (`package-lock.json`,
-   fully pinned `requirements.txt` with hashes). Missing, unpinned, VCS, URL or local-path
-   requirements are refused (`dependency_prep_incomplete`).
+1. **Package managers:** `npm ci --ignore-scripts --no-audit --no-fund` from a committed
+   `package-lock.json`; `pip install --only-binary=:all: --target .patchpr_pydeps` from
+   `requirements.txt` and PEP 621 `[project].dependencies`. Lifecycle scripts never run, sdists
+   and builds are refused, and the project itself is never built. pnpm, yarn, poetry, uv,
+   pipenv and conda layouts are refused.
+2. **Requirements:** plain PyPI requirements only (version ranges, extras and PEP 508 markers are
+   allowed); VCS, URL, `name @ url`, editable, include (`-r`/`-c`) and local-path entries are
+   refused (`dependency_prep_incomplete`). Transitive dependencies are resolved from PyPI.
 3. **Registries:** only public registries; custom indexes, proxies, private, loopback,
-   link-local and metadata addresses are refused (already enforced by
-   `validate_dependency_manifests()`).
-4. **Sandbox:** fetching runs in a separate unprivileged, read-only, capability-dropped
-   container with bounded memory/CPU/PIDs (`PATCHPR_DOCKER_*`). Verification afterwards runs
-   with `--network=none`. Fetched artifacts are size- and file-count-limited
-   (`PATCHPR_MAX_WORKSPACE_BYTES`, `PATCHPR_MAX_FILE_COUNT`).
-5. **Tenancy:** fetch caches are never shared between tenants or jobs.
-6. **Auditability:** the job records which manager, lockfile and digest were installed.
+   link-local and metadata addresses are refused (`validate_dependency_manifests()`), and
+   `PIP_*` / npm proxy environment variables are not passed through.
+4. **Sandbox:** fetching runs in a separate unprivileged (UID 10001), read-only,
+   capability-dropped container with bounded memory/CPU/PIDs (`PATCHPR_DOCKER_*`) and a 180 s
+   timeout. Verification afterwards runs with `--network=none`. The workspace is size- and
+   file-count-limited (`PATCHPR_MAX_WORKSPACE_BYTES`, `PATCHPR_MAX_FILE_COUNT`). Files the
+   container leaves behind are removed by an ephemeral UID-10001 cleanup container.
+5. **Tenancy:** every job clones into its own temporary directory; no fetch cache is shared.
 
-Until then, repositories that need third-party packages to run their tests are reviewed by a
+## Known gaps (accepted with the opt-in)
+
+- **No hash pinning:** Python requirements need not be `==`-pinned or carry `--hash`, so the
+  newest matching release on PyPI is installed. Mitigations: wheels only (no install-time
+  code), installed into a `--target` directory on `PYTHONPATH` (no `.pth` startup hooks), tests
+  run offline.
+- **No install audit trail:** the job does not yet record the exact package versions or
+  digests that were installed.
+
+Repositories whose layout is refused, or whose packages have no wheels, are still reviewed by a
 person.

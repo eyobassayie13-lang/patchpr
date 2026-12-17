@@ -774,6 +774,45 @@ def copy_repo_to_sandbox(src: Path, dst: Path, mode: str = "local") -> None:
         _ensure_container_rw_permissions(dst_resolved)
 
 
+def remove_container_owned_files(workspace_dir: Path, image: str | None = None) -> None:
+    """Uses an isolated UID-10001 container to delete files created by container UID 10001.
+
+    Best effort: a missing Docker daemon or a failed run is ignored, and the caller's own
+    removal then reports what is left.
+    """
+    workspace_abs = workspace_dir.resolve()
+    image = (image or os.environ.get("PATCHPR_SANDBOX_IMAGE", "").strip() or DEFAULT_DOCKER_IMAGE).strip()
+    argv = [
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--user",
+        CONTAINER_UID_GID,
+        "-v",
+        f"{workspace_abs}:{CONTAINER_WORKSPACE}:rw",
+        image,
+        "sh",
+        "-c",
+        "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
+    ]
+    try:
+        subprocess.run(
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 class SandboxWorkspace:
     """Context manager creating and cleaning up an isolated disposable repository workspace."""
 
@@ -834,37 +873,7 @@ class SandboxWorkspace:
             raise
 
     def _cleanup_container_owned_files(self, workspace_dir: Path) -> None:
-        """Uses an isolated UID-10001 container to delete files created by container UID 10001."""
-        workspace_abs = workspace_dir.resolve()
-        argv = [
-            "docker",
-            "run",
-            "--rm",
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges:true",
-            "--user",
-            CONTAINER_UID_GID,
-            "-v",
-            f"{workspace_abs}:{CONTAINER_WORKSPACE}:rw",
-            self.image,
-            "sh",
-            "-c",
-            "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
-        ]
-        try:
-            subprocess.run(
-                argv,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        remove_container_owned_files(workspace_dir, self.image)
 
     def cleanup(self) -> None:
         root_dir = self._root_dir

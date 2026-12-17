@@ -64,6 +64,18 @@ _HOSTED_MAX_RETRY_WAIT_SECONDS = 20.0
 # when no fallback model is left.
 _RATE_LIMIT_MAX_RETRIES = 2
 _RATE_LIMIT_MAX_WAIT_SECONDS = 35.0
+# Failure context sent with a retry (~3k tokens): test logs and echoed search blocks can be huge,
+# and an oversized prompt is rejected outright (Groq HTTP 413) instead of being retried.
+_MAX_ERROR_CONTEXT_CHARS = 9000
+
+
+def clip_middle(text: str, limit: int) -> str:
+    """Keeps the head and tail of text within limit chars, marking what was cut."""
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    tail = limit - head
+    return f"{text[:head]}\n[... {len(text) - limit} chars truncated ...]\n{text[-tail:]}"
 
 _PATCH_SYSTEM_PROMPT = (
     "You are an expert automated code migration assistant. "
@@ -235,7 +247,7 @@ def _build_prompt_for_file(
         prompt_lines.extend([
             "",
             "CRITICAL: A PREVIOUS PATCH ATTEMPT FAILED THE TEST/COMPILATION SUITE:",
-            error_context,
+            clip_middle(error_context, _MAX_ERROR_CONTEXT_CHARS),
             "Carefully analyze this failure and output corrected search/replace blocks that resolve the error.",
         ])
 
@@ -679,6 +691,22 @@ def _invoke_groq(
                     raise ProviderAuthError(
                         provider="groq",
                         message=f"Groq API authentication failed ({status_code}): {combined_msg}",
+                    ) from e
+
+                if status_code == 413:
+                    # Prompt larger than the model accepts (Groq: request > TPM limit): retrying it
+                    # cannot succeed, so try the next model or stop with a clean error.
+                    if idx < len(models_to_try) - 1:
+                        print(
+                            f"   ⚠️  Groq {groq_model} rejected the prompt as too large (HTTP 413), "
+                            f"falling back to {models_to_try[idx + 1]}...",
+                            flush=True,
+                        )
+                        break
+                    raise RuntimeError(
+                        f"Groq rejected the request as too large (HTTP 413) on {groq_model}: the prompt is "
+                        f"about {prompt_tokens} tokens. Narrow the migration scope or use a plan or model "
+                        "with a higher tokens-per-minute limit."
                     ) from e
 
                 is_429 = (status_code == 429 or "429" in combined_msg)

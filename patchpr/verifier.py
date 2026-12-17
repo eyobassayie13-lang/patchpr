@@ -39,6 +39,7 @@ from patchpr.patcher import (
     _is_forbidden_or_sensitive_path,
     _is_test_file,
     apply_edits_safely,
+    clip_middle,
     generate_patches,
     resolve_contained_path,
     validate_patch_policy,
@@ -1206,6 +1207,7 @@ def verify_in_sandbox(
                 current_attempt = attempt + 1
                 attempt += 1
                 if attempt <= max_retries and (changes or active_targets or client is not None):
+                    affected_files: list[str] = []
                     if edit_errors:
                         affected_files = list(dict.fromkeys(e.file_path for e in current_edits if e not in applied))
                         if not affected_files:
@@ -1246,6 +1248,15 @@ def verify_in_sandbox(
                                 kept_edits = []
                                 failing_targets = active_targets
 
+                            # Checks passed and only some edits did not apply: regenerate just those
+                            # files, each with only its own errors, not every target with the whole
+                            # failure log (a mega-prompt the provider rejects with HTTP 413).
+                            unapplied_targets = [t for t in active_targets if t.file_path in affected_files]
+                            unapplied_only = bool(edit_errors) and not has_failed_check and bool(unapplied_targets)
+                            if unapplied_only:
+                                kept_edits = [e for e in current_edits if e.file_path not in affected_files]
+                                failing_targets = unapplied_targets
+
                             if not failing_targets:
                                 break
 
@@ -1278,6 +1289,28 @@ def verify_in_sandbox(
                                 last_output = f"{last_output}\n{skip_msg}".strip()
                                 break
                             repo_secret_values = secret_scan.values | cmd_secret_values
+                            base_kwargs: dict[str, Any] = {"changes": changes, "client": client}
+                            if creds is not None:
+                                base_kwargs["creds"] = creds
+                            if unapplied_only:
+                                new_edits = []
+                                for fp in dict.fromkeys(t.file_path for t in failing_targets):
+                                    mention = re.compile(rf"(?<![\w./-]){re.escape(fp)}(?![\w/-])")
+                                    file_errors = [
+                                        e for e in edit_errors if mention.search(e.split("\n", 1)[0])
+                                    ] or edit_errors
+                                    file_context = "Unapplied Edit Errors:\n" + "\n".join(
+                                        f"- {clip_middle(e, 1500)}" for e in file_errors
+                                    )
+                                    new_edits += generate_patches(
+                                        **base_kwargs,
+                                        targets=[t for t in failing_targets if t.file_path == fp],
+                                        error_context=redact_for_llm(file_context, repo_secret_values),
+                                    )
+                                if not new_edits:
+                                    break
+                                current_edits = kept_edits + list(new_edits)
+                                continue
                             referenced = _extract_referenced_repo_files(
                                 failure_context, sandbox_path, repo_secret_values
                             )
@@ -1299,15 +1332,9 @@ def verify_in_sandbox(
                                 retry_context = "\n".join(context_parts)
                             retry_context = redact_for_llm(retry_context, repo_secret_values)
 
-                            retry_kwargs: dict[str, Any] = {
-                                "changes": changes,
-                                "targets": failing_targets,
-                                "client": client,
-                                "error_context": retry_context,
-                            }
-                            if creds is not None:
-                                retry_kwargs["creds"] = creds
-                            retried_edits = generate_patches(**retry_kwargs)
+                            retried_edits = generate_patches(
+                                **base_kwargs, targets=failing_targets, error_context=retry_context
+                            )
                             if retried_edits:
                                 if hasattr(retried_edits, "edits"):
                                     new_edits = retried_edits.edits

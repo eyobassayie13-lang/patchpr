@@ -27,6 +27,10 @@ sandbox. The `patchpr github-pr --allow-dep-install` CLI path is unchanged.
 2. **Requirements:** plain PyPI requirements only (version ranges, extras and PEP 508 markers are
    allowed); VCS, URL, `name @ url`, editable, include (`-r`/`-c`) and local-path entries are
    refused (`dependency_prep_incomplete`). Transitive dependencies are resolved from PyPI.
+   Optional test requirements (`requirements-dev.txt`, `tests/requirements.txt`, read only next to
+   a runtime manifest) pass the same check, but an unsafe line or symlinked file there is skipped
+   and reported instead of failing; if they fail to install, the runtime requirements are
+   installed alone and the job notes it.
 3. **Registries:** only public registries; custom indexes, proxies, private, loopback,
    link-local and metadata addresses are refused (`validate_dependency_manifests()`), and
    `PIP_*` / npm proxy environment variables are not passed through.

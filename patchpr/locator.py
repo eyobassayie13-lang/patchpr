@@ -21,7 +21,9 @@ _PY_PARSER = Parser(_PY_LANGUAGE)
 _TS_PARSER = Parser(_TS_LANGUAGE)
 _TSX_PARSER = Parser(_TSX_LANGUAGE)
 
-IGNORED_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build"}
+# Dependency/vendor/build output, never client code. Hidden directories (`.git`, `.venv`,
+# `.patchpr_pydeps`, `.tox`, ...) are skipped as well.
+IGNORED_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build", ".patchpr_pydeps", "site-packages"}
 Lang = Literal["python", "typescript", "javascript"]
 # JavaScript (incl. JSX, ESM, CommonJS) is parsed with the TSX grammar, a syntactic superset of
 # JavaScript + JSX that uses the same node types (call_expression, member_expression, string,
@@ -697,14 +699,12 @@ def locate_affected_targets(
     symbol_kinds: dict[str, set[str]] = defaultdict(set)
 
     for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".git")]
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
         for file in sorted(files):
             ext = os.path.splitext(file)[1]
             if ext not in SUPPORTED_EXTS:
                 continue
             full_path = Path(root) / file
-            if any(part in IGNORED_DIRS for part in full_path.parts):
-                continue
             rel_path = full_path.relative_to(repo_dir).as_posix()
             lang, parser_type = SUPPORTED_EXTS[ext]
             source_bytes = full_path.read_bytes()

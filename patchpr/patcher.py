@@ -1,7 +1,9 @@
 """Constrained AI patcher (Groq, Gemini, OpenAI, Anthropic, OpenRouter) with safe search/replace."""
 
 from collections import defaultdict
+from datetime import UTC, datetime
 import difflib
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -58,6 +60,10 @@ _HOSTED_AUTH_STATUSES = {"openai": (401, 403), "anthropic": (401, 403), "openrou
 # Retried once on the same model (529: Anthropic overloaded).
 _HOSTED_RETRY_STATUSES = (408, 429, 500, 502, 503, 504, 529)
 _HOSTED_MAX_RETRY_WAIT_SECONDS = 20.0
+# Groq 429 (e.g. free-tier 8k TPM): retries of the same model, and the longest Retry-After honoured
+# when no fallback model is left.
+_RATE_LIMIT_MAX_RETRIES = 2
+_RATE_LIMIT_MAX_WAIT_SECONDS = 35.0
 
 _PATCH_SYSTEM_PROMPT = (
     "You are an expert automated code migration assistant. "
@@ -595,7 +601,9 @@ def _invoke_groq(
     raw_text: Optional[str] = None
     for idx, groq_model in enumerate(models_to_try):
         model_done = False
-        for attempt_in_model in range(2):
+        rate_limit_retries = 0
+        # first try + one json_validate_failed retry + _RATE_LIMIT_MAX_RETRIES 429 retries
+        for attempt_in_model in range(2 + _RATE_LIMIT_MAX_RETRIES):
             body = {
                 "model": groq_model,
                 "messages": [
@@ -674,13 +682,29 @@ def _invoke_groq(
                     ) from e
 
                 is_429 = (status_code == 429 or "429" in combined_msg)
-                wait_sec = _parse_groq_retry_after(combined_msg) if is_429 else None
+                wait_sec = None
+                if is_429:
+                    wait_sec = _retry_after_header(resp_obj)
+                    if wait_sec is None:
+                        wait_sec = _parse_groq_retry_after(combined_msg)
+                has_fallback_model = idx < len(models_to_try) - 1
 
-                # Smart Groq 429 TPM pacing: if wait <= 20s, retry same model once before fallback
-                if is_429 and wait_sec is not None and wait_sec <= 20.0 and attempt_in_model == 0:
+                # Groq 429 TPM pacing: short waits retry the same model; a longer wait (up to the
+                # cap) is honoured only when no fallback model is left to try instead.
+                if (
+                    is_429
+                    and wait_sec is not None
+                    and rate_limit_retries < _RATE_LIMIT_MAX_RETRIES
+                    and (wait_sec <= 20.0 or (not has_fallback_model and wait_sec <= _RATE_LIMIT_MAX_WAIT_SECONDS))
+                ):
+                    needed = prompt_tokens + min_output_tokens(groq_model)
+                    if budget is not None and budget.remaining < needed:
+                        raise TokenBudgetExceededError(budget.limit, budget.used, needed) from e
+                    rate_limit_retries += 1
                     sleep_time = wait_sec + 0.5
                     print(
-                        f"   ⏳ Groq 429 rate limit hit ({groq_model}): waiting {sleep_time:.2f}s before retrying once...",
+                        f"   ⏳ Groq 429 rate limit hit ({groq_model}): waiting {sleep_time:.2f}s before retry "
+                        f"{rate_limit_retries}/{_RATE_LIMIT_MAX_RETRIES}...",
                         flush=True,
                     )
                     time.sleep(sleep_time)
@@ -749,6 +773,13 @@ def _invoke_groq(
                         creds=active_creds,
                         session=session,
                     )
+                if is_429:
+                    wait_note = f"; provider asked to wait {wait_sec:.0f}s" if wait_sec is not None else ""
+                    raise RuntimeError(
+                        f"Groq rate limit (HTTP 429) on {groq_model} persisted after {rate_limit_retries} "
+                        f"retr{'y' if rate_limit_retries == 1 else 'ies'}{wait_note}. Try again later or use a "
+                        "plan or model with a higher tokens-per-minute limit."
+                    ) from e
                 raise
         if model_done:
             break
@@ -855,13 +886,25 @@ def _hosted_answer(provider: str, data: Any) -> tuple[str, int | None, str | Non
     return text, total, stop if isinstance(stop, str) else None
 
 
-def _retry_after_seconds(resp: Any) -> float:
+def _retry_after_header(resp: Any) -> float | None:
+    """Seconds from a `Retry-After` header (delta-seconds or HTTP date), or None."""
     headers = getattr(resp, "headers", None) or {}
+    raw = str(headers.get("retry-after", "") or "").strip()
+    if not raw:
+        return None
     try:
-        value = float(headers.get("retry-after", "") or 2.0)
+        return max(float(raw), 0.0)
+    except ValueError:
+        pass
+    try:
+        return max((parsedate_to_datetime(raw) - datetime.now(UTC)).total_seconds(), 0.0)
     except (TypeError, ValueError):
-        value = 2.0
-    return min(max(value, 0.5), _HOSTED_MAX_RETRY_WAIT_SECONDS)
+        return None
+
+
+def _retry_after_seconds(resp: Any) -> float:
+    value = _retry_after_header(resp)
+    return min(max(2.0 if value is None else value, 0.5), _HOSTED_MAX_RETRY_WAIT_SECONDS)
 
 
 def _invoke_hosted(

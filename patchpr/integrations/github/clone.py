@@ -22,10 +22,31 @@ from patchpr.sandbox.workspace import (
     get_max_workspace_lifetime_seconds,
     inspect_dependency_support,
     python_dependency_specs,
+    remove_container_owned_files,
     validate_dependency_manifests,
 )
 
 DEPENDENCY_PREP_FILENAME = "dependency_prep.json"
+
+
+class _CloneTempDir(tempfile.TemporaryDirectory):
+    """Clone workspace whose cleanup survives files owned by the sandbox container UID (10001).
+
+    Docker-mode dependency prep writes `.patchpr_pydeps` / `node_modules` as UID 10001, and a worker
+    running as another UID cannot unlink them: those are removed by an ephemeral UID-10001
+    container (no network, read-only, all capabilities dropped), then cleanup is retried.
+    """
+
+    def cleanup(self) -> None:
+        try:
+            super().cleanup()
+        except PermissionError:
+            repo = Path(self.name) / "repo"
+            if not repo.is_dir():
+                raise
+            remove_container_owned_files(repo)
+            super().cleanup()
+
 # Validated PyPI specs are written here (never passed through a shell); .patchpr_pydeps is never committed.
 _PY_REQUIREMENTS_NAME = "patchpr-requirements.txt"
 _PIP_SUMMARY = "pip install --only-binary=:all: (wheels only, dependencies resolved from PyPI)"
@@ -345,7 +366,7 @@ def clone_workspace(
     ):
         raise ValueError(f"Invalid base_branch: '{base_branch}'")
 
-    temp_dir = tempfile.TemporaryDirectory(prefix="patchpr-gh-")
+    temp_dir = _CloneTempDir(prefix="patchpr-gh-")
     repo_path = Path(temp_dir.name) / "repo"
 
     clean_url = clone_url_override if clone_url_override else f"https://github.com/{repo_slug}.git"

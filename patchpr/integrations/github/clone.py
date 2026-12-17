@@ -21,10 +21,14 @@ from patchpr.sandbox.workspace import (
     get_max_workspace_bytes,
     get_max_workspace_lifetime_seconds,
     inspect_dependency_support,
+    python_dependency_specs,
     validate_dependency_manifests,
 )
 
 DEPENDENCY_PREP_FILENAME = "dependency_prep.json"
+# Validated PyPI specs are written here (never passed through a shell); .patchpr_pydeps is never committed.
+_PY_REQUIREMENTS_NAME = "patchpr-requirements.txt"
+_PIP_SUMMARY = "pip install --only-binary=:all: (wheels only, dependencies resolved from PyPI)"
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 
 _DEP_SAFE_ENV_KEYS = frozenset({
@@ -99,13 +103,25 @@ def _install_controlled_dependencies(
 
     mode = resolve_sandbox_mode(sandbox_mode)
     needs_node = (repo_path / "package.json").is_file() and not (repo_path / "node_modules").exists()
-    needs_py = (repo_path / "requirements.txt").is_file() and not (repo_path / ".patchpr_pydeps").exists()
+    for manifest in ("requirements.txt", "pyproject.toml"):
+        if (repo_path / manifest).exists():
+            resolve_contained_path(repo_path, manifest)  # symlinks out of the repo are refused
+    py_specs, py_skipped, py_sources = (
+        python_dependency_specs(repo_path) if not (repo_path / ".patchpr_pydeps").exists() else ([], [], [])
+    )
+    needs_py = bool(py_specs)
+    py_fmt = "+".join(py_sources)
+    skipped_note = (
+        f" Skipped non-PyPI Python dependencies: {', '.join(py_skipped)}." if py_skipped else ""
+    )
 
     if needs_node:
         resolve_contained_path(repo_path, "package.json")
         resolve_contained_path(repo_path, "package-lock.json")
     if needs_py:
-        resolve_contained_path(repo_path, "requirements.txt")
+        pydeps_dir = repo_path / ".patchpr_pydeps"
+        pydeps_dir.mkdir(parents=True, exist_ok=True)
+        (pydeps_dir / _PY_REQUIREMENTS_NAME).write_text("\n".join(py_specs) + "\n", encoding="utf-8")
 
     installed_formats: list[str] = []
 
@@ -117,10 +133,10 @@ def _install_controlled_dependencies(
         if needs_py:
             container_cmds.append(
                 "python -m pip install --no-input --disable-pip-version-check "
-                "--no-deps --only-binary=:all: --target /workspace/.patchpr_pydeps "
-                "-r /workspace/requirements.txt"
+                "--only-binary=:all: --target /workspace/.patchpr_pydeps "
+                f"-r /workspace/.patchpr_pydeps/{_PY_REQUIREMENTS_NAME}"
             )
-            installed_formats.append("requirements.txt")
+            installed_formats.append(py_fmt)
 
         if container_cmds:
             fmt_summary = "+".join(installed_formats)
@@ -161,7 +177,7 @@ def _install_controlled_dependencies(
                 supported=True,
                 complete=True,
                 detected_format=fmt_summary,
-                summary=f"Containerized dependency preparation succeeded ({fmt_summary}).",
+                summary=f"Containerized dependency preparation succeeded ({fmt_summary}).{skipped_note}",
             )
         return DependencyPrepResult(
             supported=True,
@@ -209,9 +225,6 @@ def _install_controlled_dependencies(
         installed_formats.append(fmt)
 
     if needs_py:
-        req_file = resolve_contained_path(repo_path, "requirements.txt")
-        pydeps_dir = repo_path / ".patchpr_pydeps"
-        pydeps_dir.mkdir(parents=True, exist_ok=True)
         pip_cmd = [
             sys.executable,
             "-m",
@@ -219,12 +232,11 @@ def _install_controlled_dependencies(
             "install",
             "--no-input",
             "--disable-pip-version-check",
-            "--no-deps",
             "--only-binary=:all:",
             "--target",
             str(pydeps_dir),
             "-r",
-            str(req_file),
+            str(pydeps_dir / _PY_REQUIREMENTS_NAME),
         ]
         print("   📦 Installing Python wheel dependencies into .patchpr_pydeps...", flush=True)
         try:
@@ -243,24 +255,21 @@ def _install_controlled_dependencies(
             return DependencyPrepResult(
                 supported=True,
                 complete=False,
-                detected_format="requirements.txt",
-                summary=(
-                    "Controlled Python wheel preparation (pip install --no-deps --only-binary=:all:) "
-                    f"failed: {err}"
-                ),
+                detected_format=py_fmt,
+                summary=f"Controlled Python wheel preparation ({_PIP_SUMMARY}) failed: {err}",
             )
         if proc.returncode != 0:
             err = redact_secret(proc.stderr or proc.stdout)
             return DependencyPrepResult(
                 supported=True,
                 complete=False,
-                detected_format="requirements.txt",
+                detected_format=py_fmt,
                 summary=(
-                    "Controlled Python wheel preparation (pip install --no-deps --only-binary=:all:) "
+                    f"Controlled Python wheel preparation ({_PIP_SUMMARY}) "
                     f"failed (exit code {proc.returncode}): {err}"
                 ),
             )
-        installed_formats.append("requirements.txt")
+        installed_formats.append(py_fmt)
 
     if installed_formats:
         fmt_summary = "+".join(installed_formats)
@@ -268,7 +277,7 @@ def _install_controlled_dependencies(
             supported=True,
             complete=True,
             detected_format=fmt_summary,
-            summary=f"Controlled dependency preparation succeeded ({fmt_summary}).",
+            summary=f"Controlled dependency preparation succeeded ({fmt_summary}).{skipped_note}",
         )
     return DependencyPrepResult(
         supported=True,

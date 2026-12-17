@@ -203,7 +203,7 @@ Caller tracing follows what a symbol is: a function is traced through direct cal
   PATCHPR_TEST_DATABASE_URL="postgresql://..." pytest -m postgres_live -v
   ```
 - **Known Verification Constraints:**
-  - Dependency pre-installation requires `package-lock.json` (`npm ci`) or exact `==` pinned `requirements.txt`, rejects custom indexes or non-public/metadata registry URLs (`NEEDS_REVIEW`), and runs container verification offline (`--network=none`).
+  - Dependency pre-installation uses `package-lock.json` (`npm ci --ignore-scripts`), or PyPI requirements from `requirements.txt` and PEP 621 `[project].dependencies` (version ranges allowed; wheels only via `--only-binary=:all:`, dependencies of dependencies resolved, the project itself never built). It rejects custom indexes, VCS/URL/path/editable entries and non-public/metadata registry URLs (`NEEDS_REVIEW`), and runs container verification offline (`--network=none`).
   - Mid-worker Docker unavailability fails closed as `failed` (`error_stage="sandbox"`) with zero silent fallback to `--sandbox local`.
 
 ## License

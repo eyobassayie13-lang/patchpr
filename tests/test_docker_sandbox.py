@@ -805,7 +805,7 @@ def test_docker_workspace_preserves_controlled_deps_without_host_symlinks(
         npm_cmd, npm_env = dep_calls[0]
         assert npm_cmd == ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
         pip_cmd, pip_env = dep_calls[1]
-        assert "--no-deps" in pip_cmd
+        assert "--no-deps" not in pip_cmd  # transitive deps resolve (wheels only)
         assert "--only-binary=:all:" in pip_cmd
         assert "--target" in pip_cmd
 

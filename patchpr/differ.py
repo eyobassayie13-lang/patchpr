@@ -59,6 +59,20 @@ def compute_spec_sha256(raw_text: str) -> str:
     return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
 
+def parse_spec_text(text: str) -> Any:
+    """Parses spec text as JSON when it looks like JSON, else YAML.
+
+    JSON goes first: valid JSON with surrogate-pair escapes (an emoji such as \\ud83d\\udc4d)
+    is rejected by the YAML loader. Raises yaml.YAMLError when neither parser accepts the text.
+    """
+    if text.lstrip().startswith("{"):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass  # e.g. a YAML flow mapping: let the YAML loader decide
+    return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
 def load_spec_with_sha256(
     source: dict | str | Path, *, allow_local_files: bool = True
 ) -> tuple[dict, str]:
@@ -66,19 +80,18 @@ def load_spec_with_sha256(
     if isinstance(source, dict):
         canonical = json.dumps(source, sort_keys=True, separators=(",", ":"), default=str)
         return source, compute_spec_sha256(canonical)
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     if isinstance(source, Path):
         if not allow_local_files:
             raise ValueError("Local spec files are not allowed")
         raw_text = source.read_text(encoding="utf-8")
-        return yaml.load(raw_text, Loader=loader) or {}, compute_spec_sha256(raw_text)
+        return parse_spec_text(raw_text) or {}, compute_spec_sha256(raw_text)
     if isinstance(source, str):
         if allow_local_files and "\n" not in source and len(source) < 4096:
             path = Path(source)
             if path.is_file():
                 raw_text = path.read_text(encoding="utf-8")
-                return yaml.load(raw_text, Loader=loader) or {}, compute_spec_sha256(raw_text)
-        loaded = yaml.load(source, Loader=loader)
+                return parse_spec_text(raw_text) or {}, compute_spec_sha256(raw_text)
+        loaded = parse_spec_text(source)
         if isinstance(loaded, dict):
             return loaded, compute_spec_sha256(source)
         raise ValueError("Provided string did not parse into an OpenAPI spec dictionary.")

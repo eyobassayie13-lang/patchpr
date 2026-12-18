@@ -282,6 +282,34 @@ def _validate_python_dep_configs(proj_dir: Path) -> Optional[DependencyPrepResul
     return None
 
 
+def _lockfile_superseded_by_pep621(proj_dir: Path, lockfile: str) -> bool:
+    """True when a uv.lock / poetry.lock can be ignored: pyproject.toml lists clean PEP 621
+    `[project].dependencies`, which are installed with pip (wheels only) like any pyproject.toml.
+
+    Never when uv/poetry tables redirect packages (git, path, workspace or private index): pip would
+    then fetch the same names from public PyPI instead (dependency confusion).
+    """
+    pyproject = proj_dir / "pyproject.toml"
+    if lockfile not in ("uv.lock", "poetry.lock") or not pyproject.is_file() or pyproject.is_symlink():
+        return False
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError):
+        return False
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    uv = tool.get("uv") if isinstance(tool.get("uv"), dict) else {}
+    poetry = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
+    if "sources" in uv or "index" in uv or "source" in poetry:
+        return False
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    deps = project.get("dependencies")
+    return (
+        isinstance(deps, list)
+        and bool(deps)
+        and all(isinstance(d, str) and d.strip() and not _unsafe_requirement(d.strip()) for d in deps)
+    )
+
+
 def _unsafe_requirement(cleaned: str) -> bool:
     """True for pip options, editable/VCS/URL/local-path entries and anything not a PyPI requirement."""
     lowered = cleaned.lower()
@@ -579,7 +607,7 @@ def inspect_dependency_support(repo_path: Path) -> DependencyPrepResult:
 
     for proj_dir in _candidate_project_dirs(root):
         for filename, fmt in _UNSUPPORTED_DEPENDENCY_FILES:
-            if (proj_dir / filename).is_file():
+            if (proj_dir / filename).is_file() and not _lockfile_superseded_by_pep621(proj_dir, filename):
                 return DependencyPrepResult(
                     supported=False,
                     complete=False,

@@ -22,8 +22,11 @@ sandbox. The `patchpr github-pr --allow-dep-install` CLI path is unchanged.
 1. **Package managers:** `npm ci --ignore-scripts --no-audit --no-fund` from a committed
    `package-lock.json`; `pip install --only-binary=:all: --target .patchpr_pydeps` from
    `requirements.txt` and PEP 621 `[project].dependencies`. Lifecycle scripts never run, sdists
-   and builds are refused, and the project itself is never built. pnpm, yarn, poetry, uv,
-   pipenv and conda layouts are refused.
+   and builds are refused, and the project itself is never built. pnpm, yarn, bun, pipenv and
+   conda layouts are refused, and so are poetry and uv ones, except that a `uv.lock` or
+   `poetry.lock` is ignored when `pyproject.toml` has clean PEP 621 `[project].dependencies` and
+   no `tool.uv.sources`, `tool.uv.index` or `tool.poetry.source` (those would redirect packages
+   that pip would then fetch from public PyPI). The lockfile is never read or trusted.
 2. **Requirements:** plain PyPI requirements only (version ranges, extras and PEP 508 markers are
    allowed); VCS, URL, `name @ url`, editable, include (`-r`/`-c`) and local-path entries are
    refused (`dependency_prep_incomplete`). Transitive dependencies are resolved from PyPI.

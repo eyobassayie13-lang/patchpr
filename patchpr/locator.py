@@ -146,7 +146,7 @@ def _visible_http_method(node: Any, source_bytes: bytes, lang: str) -> str | Non
 # (`super().__init__()`) are treated the same way.
 GENERIC_METHOD_NAMES = frozenset({
     "create", "get", "list", "post", "put", "patch", "delete", "update", "retrieve", "send",
-    "request", "run", "call",
+    "request", "run", "call", "capture",
 })
 
 
@@ -702,7 +702,8 @@ def locate_affected_targets(
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
         for file in sorted(files):
             ext = os.path.splitext(file)[1]
-            if ext not in SUPPORTED_EXTS:
+            # Ambient declarations (often generated, e.g. worker-configuration.d.ts) hold no call sites.
+            if ext not in SUPPORTED_EXTS or file.endswith((".d.ts", ".d.mts", ".d.cts")):
                 continue
             full_path = Path(root) / file
             rel_path = full_path.relative_to(repo_dir).as_posix()

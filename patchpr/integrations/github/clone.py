@@ -22,6 +22,7 @@ from patchpr.sandbox.workspace import (
     get_max_workspace_lifetime_seconds,
     inspect_dependency_support,
     python_dependency_specs,
+    python_test_dependency_specs,
     remove_container_owned_files,
     validate_dependency_manifests,
 )
@@ -49,6 +50,11 @@ class _CloneTempDir(tempfile.TemporaryDirectory):
 
 # Validated PyPI specs are written here (never passed through a shell); .patchpr_pydeps is never committed.
 _PY_REQUIREMENTS_NAME = "patchpr-requirements.txt"
+_PY_TEST_REQUIREMENTS_NAME = "patchpr-test-requirements.txt"
+_TEST_REQS_FAILED_NOTE = (
+    " Test requirements could not be installed alongside the runtime ones; installed runtime"
+    " requirements only."
+)
 _PIP_SUMMARY = "pip install --only-binary=:all: (wheels only, dependencies resolved from PyPI)"
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 
@@ -127,10 +133,15 @@ def _install_controlled_dependencies(
     for manifest in ("requirements.txt", "pyproject.toml"):
         if (repo_path / manifest).exists():
             resolve_contained_path(repo_path, manifest)  # symlinks out of the repo are refused
-    py_specs, py_skipped, py_sources = (
-        python_dependency_specs(repo_path) if not (repo_path / ".patchpr_pydeps").exists() else ([], [], [])
+    pydeps_ready = (repo_path / ".patchpr_pydeps").exists()
+    py_specs, py_skipped, py_sources = python_dependency_specs(repo_path) if not pydeps_ready else ([], [], [])
+    test_specs, test_skipped, test_sources = (
+        python_test_dependency_specs(repo_path) if not pydeps_ready else ([], [], [])
     )
-    needs_py = bool(py_specs)
+    test_specs = [spec for spec in test_specs if spec not in py_specs]
+    py_skipped += test_skipped
+    py_sources += test_sources if test_specs else []
+    needs_py = bool(py_specs or test_specs)
     py_fmt = "+".join(py_sources)
     skipped_note = (
         f" Skipped non-PyPI Python dependencies: {', '.join(py_skipped)}." if py_skipped else ""
@@ -143,6 +154,8 @@ def _install_controlled_dependencies(
         pydeps_dir = repo_path / ".patchpr_pydeps"
         pydeps_dir.mkdir(parents=True, exist_ok=True)
         (pydeps_dir / _PY_REQUIREMENTS_NAME).write_text("\n".join(py_specs) + "\n", encoding="utf-8")
+        if test_specs:
+            (pydeps_dir / _PY_TEST_REQUIREMENTS_NAME).write_text("\n".join(test_specs) + "\n", encoding="utf-8")
 
     installed_formats: list[str] = []
 
@@ -152,11 +165,19 @@ def _install_controlled_dependencies(
             container_cmds.append("npm ci --ignore-scripts --no-audit --no-fund")
             installed_formats.append("package-lock.json")
         if needs_py:
-            container_cmds.append(
+            pip = (
                 "python -m pip install --no-input --disable-pip-version-check "
                 "--only-binary=:all: --target /workspace/.patchpr_pydeps "
                 f"-r /workspace/.patchpr_pydeps/{_PY_REQUIREMENTS_NAME}"
             )
+            if test_specs:
+                # pip --target moves files in only on success, so a failed combined install leaves
+                # nothing behind and the runtime-only install starts clean.
+                pip = (
+                    f"{{ {pip} -r /workspace/.patchpr_pydeps/{_PY_TEST_REQUIREMENTS_NAME} || "
+                    f"{{ echo PATCHPR_TEST_REQS_FAILED; {pip if py_specs else 'true'}; }}; }}"
+                )
+            container_cmds.append(pip)
             installed_formats.append(py_fmt)
 
         if container_cmds:
@@ -194,11 +215,14 @@ def _install_controlled_dependencies(
                         f"(exit code {exec_res.returncode}): {err}"
                     ),
                 )
+            test_note = _TEST_REQS_FAILED_NOTE if "PATCHPR_TEST_REQS_FAILED" in exec_res.output else ""
             return DependencyPrepResult(
                 supported=True,
                 complete=True,
                 detected_format=fmt_summary,
-                summary=f"Containerized dependency preparation succeeded ({fmt_summary}).{skipped_note}",
+                summary=(
+                    f"Containerized dependency preparation succeeded ({fmt_summary}).{skipped_note}{test_note}"
+                ),
             )
         return DependencyPrepResult(
             supported=True,
@@ -260,17 +284,23 @@ def _install_controlled_dependencies(
             str(pydeps_dir / _PY_REQUIREMENTS_NAME),
         ]
         print("   📦 Installing Python wheel dependencies into .patchpr_pydeps...", flush=True)
+        run_kwargs: dict = {
+            "cwd": repo_path,
+            "env": dep_env,
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "timeout": 180,
+        }
         try:
-            proc = subprocess.run(
-                pip_cmd,
-                cwd=repo_path,
-                env=dep_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
+            proc = None
+            if test_specs:
+                proc = subprocess.run([*pip_cmd, "-r", str(pydeps_dir / _PY_TEST_REQUIREMENTS_NAME)], check=False, **run_kwargs)
+                if proc.returncode != 0:
+                    skipped_note += _TEST_REQS_FAILED_NOTE
+                    proc = None
+            if proc is None and py_specs:
+                proc = subprocess.run(pip_cmd, check=False, **run_kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             err = redact_secret(str(exc))
             return DependencyPrepResult(
@@ -279,7 +309,7 @@ def _install_controlled_dependencies(
                 detected_format=py_fmt,
                 summary=f"Controlled Python wheel preparation ({_PIP_SUMMARY}) failed: {err}",
             )
-        if proc.returncode != 0:
+        if proc is not None and proc.returncode != 0:
             err = redact_secret(proc.stderr or proc.stdout)
             return DependencyPrepResult(
                 supported=True,

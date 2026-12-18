@@ -324,6 +324,9 @@ def validate_requirements_file(req_path: Path) -> Optional[str]:
     return None
 
 
+_OPTIONAL_PY_REQUIREMENT_FILES = ("requirements-dev.txt", "tests/requirements.txt")
+
+
 def python_dependency_specs(proj_dir: Path) -> tuple[list[str], list[str], list[str]]:
     """PyPI requirement specs to install: requirements.txt lines plus PEP 621 `[project].dependencies`.
 
@@ -354,6 +357,40 @@ def python_dependency_specs(proj_dir: Path) -> tuple[list[str], list[str], list[
                     (skipped if _unsafe_requirement(cleaned) else specs).append(cleaned)
             sources.append("pyproject.toml")
     return list(dict.fromkeys(specs)), skipped, sources
+
+
+def python_test_dependency_specs(proj_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """PyPI specs from the optional test requirement files (requirements-dev.txt, tests/requirements.txt).
+
+    Read only next to requirements.txt or pyproject.toml. Unlike requirements.txt they never fail
+    dependency prep: unsafe lines and symlinked or unreadable files are skipped and reported.
+    Returns (specs, skipped, sources) like python_dependency_specs.
+    """
+    specs: list[str] = []
+    skipped: list[str] = []
+    sources: list[str] = []
+    if (proj_dir / "requirements.txt").is_file() or (proj_dir / "pyproject.toml").is_file():
+        for rel in _OPTIONAL_PY_REQUIREMENT_FILES:
+            path = proj_dir / rel
+            if path.is_symlink() or path.parent.is_symlink():
+                skipped.append(f"{rel} (symlink, not read)")
+                continue
+            if not path.is_file():
+                continue
+            try:
+                raw_lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                skipped.append(f"{rel} (unreadable)")
+                continue
+            for raw_line in raw_lines:
+                cleaned = re.sub(r"\s+#.*$", "", raw_line.strip()).strip()
+                if cleaned and not cleaned.startswith("#"):
+                    if _unsafe_requirement(cleaned):
+                        skipped.append(f"{rel}: {cleaned}")
+                    else:
+                        specs.append(cleaned)
+            sources.append(rel)
+    return list(dict.fromkeys(specs)), skipped, sources
 def validate_dependency_manifests(repo_path: Path) -> Optional[DependencyPrepResult]:
     """Validates lockfiles, network restrictions, and pinned specs before any dependency install."""
     support = inspect_dependency_support(repo_path)
@@ -370,7 +407,10 @@ def validate_dependency_manifests(repo_path: Path) -> Optional[DependencyPrepRes
             return py_cfg_issue
 
         req_txt = proj_dir / "requirements.txt"
-        if req_txt.is_file() and not (proj_dir / ".patchpr_pydeps").exists():
+        # tests/requirements.txt next to a root manifest is read by python_test_dependency_specs,
+        # which skips and reports unsafe lines instead of failing the runtime install.
+        root_test_reqs = proj_dir == Path(repo_path) / "tests" and bool(python_test_dependency_specs(repo_path)[2])
+        if req_txt.is_file() and not (proj_dir / ".patchpr_pydeps").exists() and not root_test_reqs:
             req_error = validate_requirements_file(req_txt)
             if req_error is not None:
                 return DependencyPrepResult(
@@ -780,6 +820,9 @@ def remove_container_owned_files(workspace_dir: Path, image: str | None = None) 
     Best effort: a missing Docker daemon or a failed run is ignored, and the caller's own
     removal then reports what is left.
     """
+    # A failed first rmtree pass (tempfile's error handler) chmods host-owned dirs such as
+    # .patchpr_pydeps to 0700, which locks UID 10001 out of its own files: reopen them first.
+    _ensure_container_rw_permissions(workspace_dir)
     workspace_abs = workspace_dir.resolve()
     image = (image or os.environ.get("PATCHPR_SANDBOX_IMAGE", "").strip() or DEFAULT_DOCKER_IMAGE).strip()
     argv = [

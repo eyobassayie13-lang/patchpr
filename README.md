@@ -76,7 +76,7 @@ patchpr run \
 
 #### What "verified" means
 
-A run is `verified` only if every detected change is deterministic, a real test or typecheck harness ran and passed, and the applied edits actually change code. Inferred endpoint moves (no matching `operationId`), inferred method changes and field renames are `requires_review`, so those runs end `needs_review`. So do zero-edit and comment-only patches. `--apply` is all-or-nothing: if any edit cannot be applied, no file is changed.
+A run is `verified` only if every detected change is deterministic, a real test or typecheck harness ran and passed, and the applied edits actually change code. Inferred endpoint moves (no matching `operationId`), inferred method changes and field renames are `requires_review`, so those runs end `needs_review` (the attempted patch can still become a draft PR); a run where no code calls a changed endpoint is `no_impact`, unless a change is unsupported or ambiguous (such as an external `$ref`), which stays `needs_review`. So do zero-edit and comment-only patches. `--apply` is all-or-nothing: if any edit cannot be applied, no file is changed.
 
 ### 2. Automated GitHub Pull Request (`patchpr github-pr`)
 

@@ -2,7 +2,7 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.parse
 from typing import Any, Optional
 
 from patchpr.models import (
@@ -89,6 +90,17 @@ def _validate_dependency_url(raw_url: str, *, context: str) -> Optional[str]:
     if host in _RESTRICTED_META_HOSTS or host.endswith((".local", ".internal")):
         return f"Restricted internal/metadata host in {context}: {host}"
     return None
+
+
+def _is_npm_workspace_link(link: Any, resolved: str) -> bool:
+    """True for an npm workspace symlink entry: "link": true with a plain repo-relative directory."""
+    return (
+        link is True
+        and ":" not in resolved  # no scheme at all: https:, file:, git+ssh:, C:
+        and "\\" not in resolved
+        and not resolved.startswith(("/", "~"))
+        and ".." not in PurePosixPath(resolved).parts
+    )
 
 
 def _validate_node_manifests(proj_dir: Path) -> Optional[DependencyPrepResult]:
@@ -192,10 +204,20 @@ def _validate_node_manifests(proj_dir: Path) -> Optional[DependencyPrepResult]:
             curr = stack.pop()
             if isinstance(curr, dict):
                 resolved_url = curr.get("resolved")
-                if isinstance(resolved_url, str) and resolved_url.strip():
+                if (
+                    isinstance(resolved_url, str)
+                    and resolved_url.strip()
+                    and not _is_npm_workspace_link(curr.get("link"), resolved_url)
+                ):
                     url_err = _validate_dependency_url(
                         resolved_url, context=f"package-lock.json ({curr.get('name', 'package')})"
                     )
+                    # .npmrc registry overrides are denied, so npm ci may only fetch from the default registry.
+                    if not url_err and urllib.parse.urlsplit(resolved_url.strip()).hostname != "registry.npmjs.org":
+                        url_err = (
+                            f"Non-registry host in package-lock.json ({curr.get('name', 'package')}): "
+                            f"{resolved_url.strip()!r}; only https://registry.npmjs.org tarballs are allowed."
+                        )
                     if url_err:
                         return DependencyPrepResult(
                             supported=True,

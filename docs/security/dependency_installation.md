@@ -36,7 +36,10 @@ sandbox. The `patchpr github-pr --allow-dep-install` CLI path is unchanged.
    installed alone and the job notes it.
 3. **Registries:** only public registries; custom indexes, proxies, private, loopback,
    link-local and metadata addresses are refused (`validate_dependency_manifests()`), and
-   `PIP_*` / npm proxy environment variables are not passed through.
+   `PIP_*` / npm proxy environment variables are not passed through. Every `resolved` URL in
+   `package-lock.json` must be `https://registry.npmjs.org`; the only other entry allowed is an npm
+   workspace link (`"link": true` with a plain repo-relative directory: no scheme, `..`, leading
+   `/` or `~`).
 4. **Sandbox:** fetching runs in a separate unprivileged (UID 10001), read-only,
    capability-dropped container with bounded memory/CPU/PIDs (`PATCHPR_DOCKER_*`) and a 180 s
    timeout. Verification afterwards runs with `--network=none`. The workspace is size- and

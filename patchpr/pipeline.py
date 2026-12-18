@@ -7,6 +7,7 @@ from patchpr.differ import diff_openapi_specs, load_spec_with_sha256
 from patchpr.locator import filter_low_confidence_targets, locate_affected_targets
 from patchpr.models import (
     BreakingChange,
+    ChangeType,
     CheckResult,
     CodeTarget,
     DependencyPrepResult,
@@ -105,7 +106,9 @@ def run_pipeline(
                 old_spec_sha256=old_spec_sha256,
                 new_spec_sha256=new_spec_sha256,
             )
-        if any(c.requires_review for c in changes):
+        # No call site means no impact, even for inferred (review-flagged) changes; unsupported or
+        # ambiguous ones (external $ref, narrowed unions) still fail closed.
+        if any(c.change_type == ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE for c in changes):
             review_msg = (
                 "Manual review required: unsupported or ambiguous OpenAPI changes "
                 "(requires_review=True) have no safe auto-patch targets."
@@ -131,10 +134,12 @@ def run_pipeline(
             new_spec_sha256=new_spec_sha256,
         )
 
-    if all(c.requires_review for c in changes):
+    # Concrete review-flagged changes (inferred renames/moves, enum additions) still get an AI patch and
+    # sandbox run so the work can become a draft PR; the outcome is forced off VERIFIED below.
+    if all(c.change_type == ChangeType.UNSUPPORTED_OR_AMBIGUOUS_CHANGE for c in changes):
         review_msg = (
-            "Manual review required: all detected OpenAPI changes are flagged "
-            "requires_review=True and cannot be safely auto-migrated."
+            "Manual review required: all detected OpenAPI changes are unsupported or ambiguous "
+            "and cannot be safely auto-migrated."
         )
         print(f"{YELLOW}⚠️  {review_msg}{RESET}")
         return MigrationResult(

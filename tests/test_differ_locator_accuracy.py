@@ -89,22 +89,52 @@ LIVE_DEMO = Path(__file__).resolve().parent.parent / "examples" / "live_demo"
 
 def test_inferred_move_is_needs_review_under_strict_policy(tmp_path: Path):
     """The live_demo move with a different operationId (createCharge -> createPayment) has no
-    deterministic match: every change derived from it needs human review and no AI call is made."""
+    deterministic match: every change derived from it needs human review. The migration is still
+    attempted and verified (so the runner can open a draft PR), but even with passing checks the
+    outcome stays NEEDS_REVIEW and nothing is written to the repo, even with apply=True."""
     import json
     import shutil
 
+    from patchpr.integrations.github.runner import (
+        _draft_eligible,
+        _needs_review_only_for_flagged_changes,
+    )
+    from patchpr.models import PatchBatch, PatchEdit
     from patchpr.pipeline import run_pipeline
 
     repo = tmp_path / "repo"
     shutil.copytree(LIVE_DEMO / "client_repo", repo, ignore=shutil.ignore_patterns("__pycache__"))
+    original_client = (repo / "client.py").read_text(encoding="utf-8")
     inferred = json.loads((LIVE_DEMO / "openapi_v2.json").read_text(encoding="utf-8"))
     inferred["paths"]["/v2/payments"]["post"]["operationId"] = "createPayment"
     new_spec = tmp_path / "openapi_v2_inferred.json"
     new_spec.write_text(json.dumps(inferred), encoding="utf-8")
-    result = run_pipeline(LIVE_DEMO / "openapi_v1.json", new_spec, repo, sandbox_mode="local",
-                          client=lambda prompt: pytest.fail("no AI call when every change needs review"))
-    assert result.outcome == MigrationOutcome.NEEDS_REVIEW
+    migration = PatchEdit(
+        file_path="client.py",
+        search_block='        url = f"{self.base_url}/v1/charges"\n'
+                     '        payload = {\n'
+                     '            "payer": payer,\n'
+                     '            "amount": amount,\n',
+        replace_block='        url = f"{self.base_url}/v2/payments"\n'
+                      '        payload = {\n'
+                      '            "idempotency_key": f"{payer}-{amount}",\n'
+                      '            "payer": payer,\n'
+                      '            "amount_cents": round(amount * 100),\n',
+    )
+    prompts: list[str] = []
+
+    def fake_model(prompt: str) -> PatchBatch:
+        prompts.append(prompt)
+        return PatchBatch(edits=[migration] if "update 'client.py'" in prompt else [])
+
+    result = run_pipeline(LIVE_DEMO / "openapi_v1.json", new_spec, repo, apply=True, sandbox_mode="local",
+                          client=fake_model)
     assert result.changes and all(c.requires_review for c in result.changes)
+    assert prompts  # concrete review-flagged changes are now attempted
+    assert result.edits_applied and result.checks and all(c.status == "passed" for c in result.checks)
+    assert result.outcome == MigrationOutcome.NEEDS_REVIEW and not result.verification_passed
+    assert _needs_review_only_for_flagged_changes(result) and _draft_eligible(result, "requires_review")
+    assert (repo / "client.py").read_text(encoding="utf-8") == original_client
 
 
 def test_live_demo_is_an_unattended_breaking_change(tmp_path: Path):

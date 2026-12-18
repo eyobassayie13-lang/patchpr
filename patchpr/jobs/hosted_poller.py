@@ -29,7 +29,7 @@ from typing import Any
 
 import yaml
 
-from patchpr.differ import compute_spec_sha256, diff_openapi_specs
+from patchpr.differ import compute_spec_sha256, diff_openapi_specs, parse_spec_text
 from patchpr.integrations.github.client import GitHubClient
 from patchpr.jobs.manager import JobManager
 from patchpr.models import validate_https_url_syntax
@@ -72,9 +72,8 @@ def fetch_hosted_spec_conditional(
 
 
 def _parse_spec(text: str) -> dict[str, Any]:
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     try:
-        loaded = yaml.load(text, Loader=loader)  # JSON is a subset of YAML
+        loaded = parse_spec_text(text)
     except yaml.YAMLError as exc:
         raise ValueError("The fetched document is not valid JSON or YAML") from exc
     if not isinstance(loaded, dict) or not ("openapi" in loaded or "swagger" in loaded):

@@ -1,13 +1,44 @@
 # PatchPR benchmark — 19 December 2026
 
-One full run of PatchPR in Docker: 4 real open-source repositories (Track A) and 4 small
-repositories we wrote ourselves (Track B). **3 of the 7 cases with an expected result met it.**
-Results are reported as they came out, misses included.
+PatchPR running in Docker on 4 real open-source repositories (Track A) and 4 small repositories we
+wrote ourselves (Track B). Results are reported as they came out, misses included.
 
-> These results predate the fix for the three Track B misses. The fix has unit tests, but
-> **b1, b2 and b4 have not been re-run**, so they count as misses here.
+| Run | Cases | Met the expected result |
+|---|---|---|
+| Initial run | Tracks A and B | 3 of 7 (vibekit had no expected result) |
+| Re-run after a fix | Track B only | 3 of 4 |
 
-## Results
+Track A has not been re-run, so these are two separate scores, not one combined score.
+
+## Track B re-run
+
+The initial run failed b1, b2 and b4 because the AI had also proposed edits to code that does not
+exist. After [PR #22](https://github.com/eyobassayie13-lang/patchpr/pull/22) changed how those edits
+are handled, we ran Track B once more on the same day.
+
+| Case | Files | Changes | Targets | Edits applied | Before → after | Outcome | Expected | Met? | Tokens | Time |
+|---|---|---|---|---|---|---|---|---|---|---|
+| B: b1-python-multifile | 16 | – | – | 0 | not run | error: AI rate limit | `verified` | **no** | 15,320 | 87.4 s |
+| B: b2-typescript | 8 | 3 | 6 | 2 | `failed_before_passed_after` | `verified` | `verified` | yes | 10,331 | 16.6 s |
+| B: b3-noise-filter | 8 | 1 | 0 | 0 | not run | `no_impact` | `no_impact`, 0 tokens | yes | 0 | 3.0 s |
+| B: b4-review-draft-pr | 11 | 5 | 5 | 2 | `failed_before_passed_after` | `needs_review` | `needs_review`, ≥1 edit | yes | 5,544 | 15.9 s |
+
+Total: 31,195 tokens, 122.9 s of case time. No temporary files were left behind.
+
+- **b1 did not finish.** Groq's free tier allows 8,000 tokens per minute, and one request was still
+  refused (HTTP 429) after 2 retries. PatchPR stopped before testing any patch, so **b1 has never
+  reached `verified`**. The run recorded no changes or targets for it because it ended in an error.
+- **b2 is `verified`, but its patch has a type error.** Two proposed edits matched no code and were
+  reported as warnings, which is what PR #22 changed. The patch sends `idempotency_key` without
+  adding it to the `CreateUserRequest` type. Its test command, `node --test`, does not check types;
+  `tsc` would reject the patch. `verified` is only as strong as the test command.
+- **b4 qualifies for a draft PR.** It can never be `verified`, because its changes are inferred. This
+  time every proposed edit was applied, so it did not exercise the PR #22 change.
+- **b3** again found no affected code and made no AI call.
+
+## Initial run
+
+Kept for context. These results predate PR #22.
 
 | Case | Files | Changes | Targets | Edits applied | Before → after | Outcome | Expected | Met? | Tokens | Time |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -26,7 +57,7 @@ Total: 65,566 tokens, 318 s of case time. No temporary files were left behind.
 `needs_review` is the best possible result for an inferred change such as a field rename: PatchPR
 never marks those `verified`.
 
-## Track A: real repositories
+### Track A: real repositories
 
 | Repository | Commit | Dependencies | Test command |
 |---|---|---|---|
@@ -56,7 +87,7 @@ never marks those `verified`.
   `package.json` at this commit (missing `lightningcss-*` entries). PatchPR stopped before calling
   the AI. This case shows a safe stop, not a migration.
 
-## Track B: repositories we wrote
+### Track B: repositories we wrote
 
 | Case | Dependencies | Test command | API change |
 |---|---|---|---|
@@ -82,7 +113,8 @@ never marks those `verified`.
   waiting on that limit, but not the 65 s pause after each case that used the AI.
 - **Isolation:** dependencies were installed in a separate container, and tests ran in Docker with no
   network. Nothing was pushed and no pull requests were opened.
-- **Images:** `patchpr-service:staging` `54705edf4393`, `patchpr-sandbox:latest` `2279b5e043bd`.
-- **One run per case:** AI output varies, so a re-run may differ.
+- **Images:** `patchpr-service:staging` `54705edf4393` (initial run) and `d7547387a211` (re-run);
+  `patchpr-sandbox:latest` `2279b5e043bd` for both.
+- **One attempt per case in each run:** AI output varies, so another run may differ.
 - **Small, chosen sample:** we picked the Track A repositories and commands because PatchPR could
   find the affected code in them. This is not a success rate for arbitrary repositories.

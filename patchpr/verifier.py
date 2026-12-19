@@ -1154,9 +1154,24 @@ def verify_in_sandbox(
                     output_parts.append(f"[auto-detect] SKIPPED:\n{no_harness_msg}")
                     print(f"   ⚠️  {no_harness_msg}", flush=True)
 
+                # A search block that matches nothing is only a warning once the applied edits turned
+                # failing checks green. If the checks also passed before the patch, they cannot show
+                # whether a call site was missed: needs review. Every other edit error stays fatal.
+                unmatched_only = (
+                    bool(edit_errors)
+                    and bool(applied)
+                    and all_passed
+                    and all(e.startswith("Search block not found in ") for e in edit_errors)
+                )
+                proven = compare_baseline(baseline_checks, attempt_checks)[0] == BASELINE_FAILED_BEFORE_PASSED_AFTER
                 if edit_errors:
-                    all_passed = False
-                    err_summary = "Unapplied Edit Errors:\n" + "\n".join(f"- {e}" for e in edit_errors)
+                    all_passed = unmatched_only and proven
+                    label = (
+                        "Warning: unapplied edit(s), checks passed without them"
+                        if unmatched_only
+                        else "Unapplied Edit Errors"
+                    )
+                    err_summary = f"{label}:\n" + "\n".join(f"- {e}" for e in edit_errors)
                     output_parts.insert(0, err_summary)
                     for err in edit_errors:
                         for name in verifier_names:
@@ -1173,7 +1188,6 @@ def verify_in_sandbox(
                     and not has_skipped_check
                     and all(c.status == "passed" for c in attempt_checks)
                     and all_passed
-                    and (len(edit_errors) == 0)
                 )
                 if dep_incomplete_failure:
                     last_outcome = MigrationOutcome.NEEDS_REVIEW
@@ -1188,7 +1202,9 @@ def verify_in_sandbox(
                     last_outcome = MigrationOutcome.NEEDS_REVIEW
                 elif last_passed:
                     last_outcome = MigrationOutcome.VERIFIED
-                elif any("[POLICY VIOLATION]" in err for err in edit_errors) and not has_failed_check and not any_timed_out:
+                elif unmatched_only or (
+                    any("[POLICY VIOLATION]" in err for err in edit_errors) and not has_failed_check and not any_timed_out
+                ):
                     last_outcome = MigrationOutcome.NEEDS_REVIEW
                 else:
                     last_outcome = MigrationOutcome.VERIFICATION_FAILED
@@ -1198,6 +1214,8 @@ def verify_in_sandbox(
                 last_changed_lines = _effective_changed_lines(resolved_repo, sandbox_path, applied)
                 last_effective = bool(last_changed_lines)
 
+                # Includes proven runs with unmatched edits: a retry regenerates whole files and could
+                # break the patch that just turned the checks green.
                 if last_passed or any_timed_out:
                     break
                 if (not has_real_check or not has_failed_check) and not edit_errors:

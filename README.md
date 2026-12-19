@@ -6,6 +6,8 @@ PatchPR detects breaking changes between OpenAPI specifications deterministicall
 
 For architectural boundaries and design decisions, see [docs/architecture/README.md](docs/architecture/README.md) and [System Architecture Blueprint](docs/architecture/system_architecture_blueprint.md).
 
+Benchmark on real and synthetic repositories, misses included: [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
 ## Installation
 
 Core migration engine & CLI (Python 3.12+):
@@ -76,7 +78,7 @@ patchpr run \
 
 #### What "verified" means
 
-A run is `verified` only if every detected change is deterministic, a real test or typecheck harness ran and passed, and the applied edits actually change code. Inferred endpoint moves (no matching `operationId`), inferred method changes and field renames are `requires_review`, so those runs end `needs_review` (the attempted patch can still become a draft PR); a run where no code calls a changed endpoint is `no_impact`, unless a change is unsupported or ambiguous (such as an external `$ref`), which stays `needs_review`. So do zero-edit and comment-only patches. `--apply` is all-or-nothing: if any edit cannot be applied, no file is changed.
+A run is `verified` only if every detected change is deterministic, a real test or typecheck harness ran and passed, and the applied edits actually change code. Inferred endpoint moves (no matching `operationId`), inferred method changes and field renames are `requires_review`, so those runs end `needs_review` (the attempted patch can still become a draft PR); a run where no code calls a changed endpoint is `no_impact`, unless a change is unsupported or ambiguous (such as an external `$ref`), which stays `needs_review`. So do zero-edit and comment-only patches. A proposed edit whose search text matches nothing is only a warning (`unapplied_errors`, also listed in the pull request) when the applied edits turned failing checks green; if the checks also passed before the patch, the run ends `needs_review`. `--apply` writes the verified edits all-or-nothing: if any of them cannot be applied, no file is changed.
 
 ### 2. Automated GitHub Pull Request (`patchpr github-pr`)
 

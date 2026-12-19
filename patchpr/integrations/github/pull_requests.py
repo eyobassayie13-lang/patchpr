@@ -210,6 +210,15 @@ def build_pr_body(
     lines += _verification_section(migration_result, test_cmd, draft)
     if draft:
         lines += _whats_left(changes, migration_result)
+    elif migration_result and migration_result.unapplied_errors:
+        lines += [
+            "",
+            "### ⚠️ Proposed edits that were not applied",
+            "Their search text matched nothing. The checks went from failing to passing without them.",
+            "Check that no call site was missed:",
+            "",
+        ]
+        lines += [f"- {_text(error)}" for error in migration_result.unapplied_errors[:10]]
     lines += ["", "---", f"*{PERMISSIONS_FOOTER}*"]
     return "\n".join(lines)
 

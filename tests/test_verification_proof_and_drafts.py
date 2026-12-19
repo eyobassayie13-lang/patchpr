@@ -287,6 +287,25 @@ def test_needs_review_with_applied_edits_opens_a_draft_pr(tmp_path: Path):
     assert FAKE_TOKEN not in json.dumps(payload)
 
 
+UNMATCHED_EDIT = PatchEdit(file_path="client.py", search_block="invented_by_model()", replace_block="x()")
+
+
+def test_unmatched_edit_opens_a_ready_pr_only_when_the_tests_prove_the_fix(tmp_path: Path):
+    result, gh, _ = _run(tmp_path, TEST_NEEDS_V2, edits=[EDIT, UNMATCHED_EDIT])
+    assert result.status == GitHubRunStatus.PR_CREATED and result.is_draft is False
+    assert "Proposed edits that were not applied" in gh.posts[0]["body"]
+    assert "invented_by_model()" in gh.posts[0]["body"]
+
+
+def test_unmatched_edit_opens_a_draft_when_tests_already_passed(tmp_path: Path):
+    result, gh, branches = _run(tmp_path, TEST_ALWAYS_PASSES, edits=[EDIT, UNMATCHED_EDIT])
+    assert result.status == GitHubRunStatus.NEEDS_REVIEW and result.is_draft is True
+    assert result.migration_result.outcome == MigrationOutcome.NEEDS_REVIEW
+    assert result.error_message.startswith("Checks passed, but some proposed edits could not be applied")
+    assert branches == ["patchpr/draft-12345678"] and gh.posts[0]["draft"] is True
+    assert "Edit not applied" in gh.posts[0]["body"] and "invented_by_model()" in gh.posts[0]["body"]
+
+
 def test_draft_pr_failure_keeps_needs_review_and_never_falls_back_to_a_ready_pr(tmp_path: Path):
     result, gh, _ = _run(tmp_path, TEST_ALWAYS_FAILS, gh=FakeGitHub(status=422))
     assert result.status == GitHubRunStatus.NEEDS_REVIEW

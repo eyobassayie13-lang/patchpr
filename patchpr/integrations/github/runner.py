@@ -563,6 +563,16 @@ def _execute_github_pr_migration(
                 if _needs_review_only_for_flagged_changes(migration_res):
                     failure_stage = "requires_review"
                     failure_message = REVIEW_ONLY_MESSAGE
+                elif (
+                    migration_res.edits_applied
+                    and migration_res.unapplied_errors
+                    and migration_res.checks
+                    and all(c.status == "passed" for c in migration_res.checks)
+                ):
+                    failure_message = (
+                        "Checks passed, but some proposed edits could not be applied and the checks do not "
+                        "prove the migration is complete."
+                    )
                 elif migration_res.baseline_summary and migration_res.edits_applied:
                     failure_message = f"{failure_message} {migration_res.baseline_summary}"
             review_result = GitHubMigrationResult(
